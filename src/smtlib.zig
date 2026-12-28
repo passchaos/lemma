@@ -10,6 +10,7 @@ const quant_mod = @import("quant.zig");
 const arrays_mod = @import("arrays.zig");
 const omt_mod = @import("omt.zig");
 const dt_mod = @import("datatypes.zig");
+const str_mod = @import("strings.zig");
 
 pub const SmtLibError = smt_mod.Error || error{
     ParseError,
@@ -28,11 +29,13 @@ pub const Sort = union(enum) {
     uninterpreted: u32,
     array: arrays_mod.ArraySortId,
     datatype: dt_mod.DatatypeId,
+    string,
+    reglan,
 
     pub fn eql(a: Sort, b: Sort) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
-            .bool_, .int => true,
+            .bool_, .int, .string, .reglan => true,
             .bv => |w| w == b.bv,
             .uninterpreted => |id| id == b.uninterpreted,
             .array => |id| id == b.array,
@@ -91,6 +94,8 @@ const EvalVal = union(enum) {
     uf: struct { sort_id: u32, term: euf_mod.TermId },
     array: struct { sort_id: arrays_mod.ArraySortId, term: euf_mod.TermId },
     datatype: struct { sort_id: dt_mod.DatatypeId, term: euf_mod.TermId },
+    string: euf_mod.TermId,
+    reglan: str_mod.RegexId,
 
     fn deinit(self: *EvalVal, allocator: Allocator) void {
         if (self.* == .int) self.int.deinit(allocator);
@@ -104,6 +109,8 @@ const EvalVal = union(enum) {
             .uf => |u| .{ .uf = u },
             .array => |a| .{ .array = a },
             .datatype => |d| .{ .datatype = d },
+            .string => |s| .{ .string = s },
+            .reglan => |r| .{ .reglan = r },
         };
     }
 
@@ -115,6 +122,8 @@ const EvalVal = union(enum) {
             .uf => |u| .{ .uninterpreted = u.sort_id },
             .array => |a| .{ .array = a.sort_id },
             .datatype => |d| .{ .datatype = d.sort_id },
+            .string => .string,
+            .reglan => .reglan,
         };
     }
 };
@@ -141,11 +150,13 @@ const FunDecl = struct {
 
 const SExpr = union(enum) {
     atom: []const u8,
+    str_lit: []u8,
     list: []SExpr,
 
     fn deinit(self: *const SExpr, allocator: Allocator) void {
         switch (self.*) {
             .atom => {},
+            .str_lit => |s| allocator.free(s),
             .list => |items| {
                 for (items) |*item| item.deinit(allocator);
                 allocator.free(items);
@@ -215,12 +226,36 @@ const Parser = struct {
 
         if (c == '"') {
             self.pos += 1;
-            const start = self.pos;
-            while (self.pos < self.src.len and self.src[self.pos] != '"') self.pos += 1;
-            if (self.pos >= self.src.len) return error.ParseError;
-            const tok = self.src[start..self.pos];
-            self.pos += 1;
-            return .{ .atom = tok };
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(allocator);
+            while (self.pos < self.src.len) {
+                const ch = self.src[self.pos];
+                if (ch == '"') {
+                    self.pos += 1;
+                    // SMT-LIB 2.6 `""` inside a string literal escapes a single `"`!
+                    if (self.pos < self.src.len and self.src[self.pos] == '"') {
+                        try buf.append(allocator, '"');
+                        self.pos += 1;
+                        continue;
+                    }
+                    return .{ .str_lit = try buf.toOwnedSlice(allocator) };
+                }
+                if (ch == '\\' and self.pos + 3 < self.src.len and self.src[self.pos + 1] == 'u') {
+                    if (self.src[self.pos + 2] == '{') {
+                        var end_brace = self.pos + 3;
+                        while (end_brace < self.src.len and self.src[end_brace] != '}') end_brace += 1;
+                        if (end_brace < self.src.len) {
+                            const code = std.fmt.parseInt(u32, self.src[self.pos + 3 .. end_brace], 16) catch return error.ParseError;
+                            try buf.append(allocator, @truncate(code));
+                            self.pos = end_brace + 1;
+                            continue;
+                        }
+                    }
+                }
+                try buf.append(allocator, ch);
+                self.pos += 1;
+            }
+            return error.ParseError;
         }
 
         const start = self.pos;
@@ -473,6 +508,7 @@ pub const SmtLibRunner = struct {
             const dname = switch (sort_decl) {
                 .atom => |a| a,
                 .list => |l| if (l.len >= 1 and l[0] == .atom) l[0].atom else return error.ParseError,
+                .str_lit => return error.ParseError,
             };
             ids[idx] = try self.reserveDtName(dname);
         }
@@ -513,6 +549,7 @@ pub const SmtLibRunner = struct {
                     if (l.len == 0 or l[0] != .atom) return error.ParseError;
                     break :blk .{ l[0].atom, l[1..] };
                 },
+                .str_lit => return error.ParseError,
             };
             const sels = try self.allocator.alloc(ParsedSel, sel_sexprs.len);
             errdefer self.allocator.free(sels);
@@ -615,6 +652,7 @@ pub const SmtLibRunner = struct {
             .bool_ => .{ .selector_func_id = sel_fid, .kind = .bool_, .param = 0 },
             .array => |asid| .{ .selector_func_id = sel_fid, .kind = .array, .param = asid },
             .datatype => |dtid| .{ .selector_func_id = sel_fid, .kind = .datatype, .param = dtid },
+            .string, .reglan => .{ .selector_func_id = sel_fid, .kind = .uf, .param = std.math.maxInt(u32) },
         };
     }
 
@@ -623,6 +661,8 @@ pub const SmtLibRunner = struct {
             .uf => |u| u.term,
             .array => |a| a.term,
             .datatype => |d| d.term,
+            .string => |st| st,
+            .reglan => return error.UnsupportedTerm,
             .int => |*li| try self.intToEufTerm(li),
             .bv => |bv_val| blk: {
                 const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
@@ -675,6 +715,11 @@ pub const SmtLibRunner = struct {
                 try self.smt.registerSharedBvTerm(term, fresh);
                 break :blk .{ .bv = fresh };
             },
+            .string => blk: {
+                _ = try self.smt.registerStringTerm(term);
+                break :blk .{ .string = term };
+            },
+            .reglan => error.UnsupportedTerm,
         };
     }
 
@@ -691,9 +736,12 @@ pub const SmtLibRunner = struct {
 
     fn parseSort(self: *SmtLibRunner, s: SExpr) SmtLibError!Sort {
         switch (s) {
+            .str_lit => return error.ParseError,
             .atom => |a| {
                 if (std.mem.eql(u8, a, "Bool")) return .bool_;
                 if (std.mem.eql(u8, a, "Int")) return .int;
+                if (std.mem.eql(u8, a, "String")) return .string;
+                if (std.mem.eql(u8, a, "RegLan")) return .reglan;
                 if (self.dt_sorts.get(a)) |dt_id| return .{ .datatype = dt_id };
                 const sid = self.sorts.get(a) orelse try self.declareSort(a);
                 return .{ .uninterpreted = sid };
@@ -755,6 +803,12 @@ pub const SmtLibRunner = struct {
                     try self.smt.registerDatatypeTerm(et, dt_id);
                     decl.const_euf_term = et;
                 },
+                .string => {
+                    const et = try self.smt.mkEufConst(fid);
+                    _ = try self.smt.registerStringTerm(et);
+                    decl.const_euf_term = et;
+                },
+                .reglan => return error.UnsupportedCommand,
             }
         }
 
@@ -798,9 +852,13 @@ pub const SmtLibRunner = struct {
 
     fn evalTerm(self: *SmtLibRunner, s: SExpr) SmtLibError!EvalVal {
         switch (s) {
+            .str_lit => |bytes| return .{ .string = try self.smt.mkStrLiteral(bytes) },
             .atom => |a| {
                 if (std.mem.eql(u8, a, "true")) return .{ .bool_ = self.true_lit };
                 if (std.mem.eql(u8, a, "false")) return .{ .bool_ = sat.neg(self.true_lit) };
+                if (std.mem.eql(u8, a, "re.none")) return .{ .reglan = self.smt.strings.re.reNone() };
+                if (std.mem.eql(u8, a, "re.all")) return .{ .reglan = self.smt.strings.re.reAll() };
+                if (std.mem.eql(u8, a, "re.allchar")) return .{ .reglan = self.smt.strings.re.reAllChar() };
 
                 // Check let-bindings (innermost first).
                 var idx: usize = self.let_env.items.len;
@@ -843,6 +901,8 @@ pub const SmtLibRunner = struct {
                     .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
                     .array => |asid| .{ .array = .{ .sort_id = asid, .term = decl.const_euf_term.? } },
                     .datatype => |dt_id| .{ .datatype = .{ .sort_id = dt_id, .term = decl.const_euf_term.? } },
+                    .string => .{ .string = decl.const_euf_term.? },
+                    .reglan => error.UnsupportedTerm,
                 };
             },
             .list => |items| {
@@ -1018,6 +1078,15 @@ pub const SmtLibRunner = struct {
                             try self.smt.assertClause(&.{ cond, eq_e });
                             break :blk .{ .datatype = .{ .sort_id = td.sort_id, .term = res_t } };
                         },
+                        .string => |ts| blk: {
+                            const res_t = try self.smt.newStrVar();
+                            const eq_t = try self.smt.mkEufEq(res_t, ts);
+                            const eq_e = try self.smt.mkEufEq(res_t, e.string);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .string = res_t };
+                        },
+                        .reglan => return error.UnsupportedTerm,
                     };
                 }
 
@@ -1139,6 +1208,9 @@ pub const SmtLibRunner = struct {
                     return .{ .bool_ = lit };
                 }
 
+                // QF_S / QF_SLIA String & Regular Expression operators
+                if (try self.tryEvalStrRegexOp(op, args)) |str_eval| return str_eval;
+
                 // QF_BV operators
                 if (try self.tryEvalBvOp(op, args)) |bv_eval| return bv_eval;
 
@@ -1189,6 +1261,8 @@ pub const SmtLibRunner = struct {
                     try self.smt.registerDatatypeTerm(et, dt_id);
                     break :blk .{ .datatype = .{ .sort_id = dt_id, .term = et } };
                 },
+                .string => .{ .string = try self.smt.newStrVar() },
+                .reglan => return error.UnsupportedTerm,
             };
             errdefer sk_val.deinit(self.allocator);
             try self.let_env.append(self.allocator, .{ .name = bname, .val = sk_val });
@@ -1236,6 +1310,7 @@ pub const SmtLibRunner = struct {
 
     fn buildPatTerm(self: *SmtLibRunner, s: SExpr, bvars: []const []const u8) SmtLibError!quant_mod.PatTermId {
         switch (s) {
+            .str_lit => |bytes| return self.smt.quant.mkGround(try self.smt.mkStrLiteral(bytes)),
             .atom => |a| {
                 for (bvars, 0..) |bn, idx| {
                     if (std.mem.eql(u8, bn, a)) return self.smt.quant.mkBVar(@intCast(idx));
@@ -1247,6 +1322,7 @@ pub const SmtLibRunner = struct {
                     .uf => |u| u.term,
                     .datatype => |d| d.term,
                     .array => |ar| ar.term,
+                    .string => |st| st,
                     .int => |*li| try self.intToEufTerm(li),
                     else => return error.UnsupportedTerm,
                 };
@@ -1269,6 +1345,7 @@ pub const SmtLibRunner = struct {
 
     fn buildPatFormula(self: *SmtLibRunner, s: SExpr, bvars: []const []const u8) SmtLibError!quant_mod.PatFormulaId {
         switch (s) {
+            .str_lit => return error.UnsupportedTerm,
             .atom => |a| {
                 if (std.mem.eql(u8, a, "true")) return self.smt.quant.mkFConst(true);
                 if (std.mem.eql(u8, a, "false")) return self.smt.quant.mkFConst(false);
@@ -1435,6 +1512,173 @@ pub const SmtLibRunner = struct {
         return error.UnsupportedTerm;
     }
 
+    fn evalString(self: *SmtLibRunner, s: SExpr) SmtLibError!euf_mod.TermId {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .string) return error.TypeMismatch;
+        return v.string;
+    }
+
+    fn evalRegex(self: *SmtLibRunner, s: SExpr) SmtLibError!str_mod.RegexId {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .reglan) return error.TypeMismatch;
+        return v.reglan;
+    }
+
+    fn intToLiaVar(self: *SmtLibRunner, s: SExpr) SmtLibError!u32 {
+        var li = try self.evalInt(s);
+        defer li.deinit(self.allocator);
+        if (li.terms.items.len == 1 and li.terms.items[0].coeff == 1 and li.constant == 0) {
+            return li.terms.items[0].var_id;
+        }
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+        self.smt.sat.scope_lits.items.len = 0;
+        defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+        const pv = try self.smt.newIntVar();
+        var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+        defer eq_terms.deinit(self.allocator);
+        try eq_terms.append(self.allocator, .{ .var_id = pv, .coeff = 1 });
+        for (li.terms.items) |t| {
+            const nc = expr.checkedSub(0, t.coeff) orelse return error.Overflow;
+            try eq_terms.append(self.allocator, .{ .var_id = t.var_id, .coeff = nc });
+        }
+        const eq_lit = try self.smt.mkLiaEq(eq_terms.items, li.constant);
+        try self.smt.assertLit(eq_lit);
+        return pv;
+    }
+
+    fn liaVarToEvalInt(self: *SmtLibRunner, lv: u32) Allocator.Error!EvalVal {
+        var li: LinearInt = .{};
+        errdefer li.deinit(self.allocator);
+        try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+        return .{ .int = li };
+    }
+
+    fn tryEvalStrRegexOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!?EvalVal {
+        if (std.mem.eql(u8, op, "str.++")) {
+            if (args.len == 0) return .{ .string = try self.smt.mkStrLiteral("") };
+            const parts = try self.allocator.alloc(euf_mod.TermId, args.len);
+            defer self.allocator.free(parts);
+            for (args, 0..) |a, i| parts[i] = try self.evalString(a);
+            return .{ .string = try self.smt.mkStrConcat(parts) };
+        }
+        if (std.mem.eql(u8, op, "str.len")) {
+            if (args.len != 1) return error.ArityMismatch;
+            const lv = try self.smt.mkStrLen(try self.evalString(args[0]));
+            return try self.liaVarToEvalInt(lv);
+        }
+        if (std.mem.eql(u8, op, "str.substr")) {
+            if (args.len != 3) return error.ArityMismatch;
+            const src = try self.evalString(args[0]);
+            const off_v = try self.intToLiaVar(args[1]);
+            const req_v = try self.intToLiaVar(args[2]);
+            return .{ .string = try self.smt.mkStrSubstr(src, off_v, req_v) };
+        }
+        if (std.mem.eql(u8, op, "str.indexof")) {
+            if (args.len != 3) return error.ArityMismatch;
+            const s = try self.evalString(args[0]);
+            const sub = try self.evalString(args[1]);
+            const off_v = try self.intToLiaVar(args[2]);
+            const rv = try self.smt.mkStrIndexOf(s, sub, off_v);
+            return try self.liaVarToEvalInt(rv);
+        }
+        if (std.mem.eql(u8, op, "str.contains")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.mkStrPred(.contains, try self.evalString(args[0]), try self.evalString(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "str.prefixof")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.mkStrPred(.prefixof, try self.evalString(args[0]), try self.evalString(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "str.suffixof")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.mkStrPred(.suffixof, try self.evalString(args[0]), try self.evalString(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "str.replace")) {
+            if (args.len != 3) return error.ArityMismatch;
+            return .{ .string = try self.smt.mkStrReplace(
+                try self.evalString(args[0]),
+                try self.evalString(args[1]),
+                try self.evalString(args[2]),
+            ) };
+        }
+        if (std.mem.eql(u8, op, "str.to_int") or std.mem.eql(u8, op, "str.to.int")) {
+            if (args.len != 1) return error.ArityMismatch;
+            const rv = try self.smt.mkStrToInt(try self.evalString(args[0]));
+            return try self.liaVarToEvalInt(rv);
+        }
+        if (std.mem.eql(u8, op, "str.from_int") or std.mem.eql(u8, op, "str.from.int") or std.mem.eql(u8, op, "int.to.str")) {
+            if (args.len != 1) return error.ArityMismatch;
+            const nv = try self.intToLiaVar(args[0]);
+            return .{ .string = try self.smt.mkStrFromInt(nv) };
+        }
+        if (std.mem.eql(u8, op, "str.in_re") or std.mem.eql(u8, op, "str.in.re")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.mkStrInRe(try self.evalString(args[0]), try self.evalRegex(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "str.to_re") or std.mem.eql(u8, op, "str.to.re")) {
+            if (args.len != 1) return error.ArityMismatch;
+            if (args[0] != .str_lit) return error.UnsupportedTerm;
+            return .{ .reglan = try self.smt.strings.re.reLiteral(args[0].str_lit) };
+        }
+        if (std.mem.eql(u8, op, "re.none")) {
+            if (args.len != 0) return error.ArityMismatch;
+            return .{ .reglan = self.smt.strings.re.reNone() };
+        }
+        if (std.mem.eql(u8, op, "re.all")) {
+            if (args.len != 0) return error.ArityMismatch;
+            return .{ .reglan = self.smt.strings.re.reAll() };
+        }
+        if (std.mem.eql(u8, op, "re.allchar")) {
+            if (args.len != 0) return error.ArityMismatch;
+            return .{ .reglan = self.smt.strings.re.reAllChar() };
+        }
+        if (std.mem.eql(u8, op, "re.++")) {
+            if (args.len == 0) return .{ .reglan = self.smt.strings.re.reEps() };
+            var acc = try self.evalRegex(args[0]);
+            for (args[1..]) |a| acc = try self.smt.strings.re.reConcat(acc, try self.evalRegex(a));
+            return .{ .reglan = acc };
+        }
+        if (std.mem.eql(u8, op, "re.union")) {
+            if (args.len == 0) return .{ .reglan = self.smt.strings.re.reNone() };
+            var acc = try self.evalRegex(args[0]);
+            for (args[1..]) |a| acc = try self.smt.strings.re.reUnion(acc, try self.evalRegex(a));
+            return .{ .reglan = acc };
+        }
+        if (std.mem.eql(u8, op, "re.inter")) {
+            if (args.len == 0) return .{ .reglan = self.smt.strings.re.reAll() };
+            var acc = try self.evalRegex(args[0]);
+            for (args[1..]) |a| acc = try self.smt.strings.re.reInter(acc, try self.evalRegex(a));
+            return .{ .reglan = acc };
+        }
+        if (std.mem.eql(u8, op, "re.comp")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .reglan = try self.smt.strings.re.reComp(try self.evalRegex(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "re.*")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .reglan = try self.smt.strings.re.reStar(try self.evalRegex(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "re.+")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .reglan = try self.smt.strings.re.rePlus(try self.evalRegex(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "re.opt")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .reglan = try self.smt.strings.re.reOpt(try self.evalRegex(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "re.range")) {
+            if (args.len != 2 or args[0] != .str_lit or args[1] != .str_lit) return error.ParseError;
+            const lo_s = args[0].str_lit;
+            const hi_s = args[1].str_lit;
+            if (lo_s.len != 1 or hi_s.len != 1) return error.TypeMismatch;
+            return .{ .reglan = try self.smt.strings.re.reRange(lo_s[0], hi_s[0]) };
+        }
+        return null;
+    }
+
     fn tryEvalBvOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!?EvalVal {
         if (std.mem.eql(u8, op, "bvnot")) {
             if (args.len != 1) return error.ArityMismatch;
@@ -1581,6 +1825,8 @@ pub const SmtLibRunner = struct {
             .uf => |ua| try self.smt.mkEufEq(ua.term, b.uf.term),
             .array => |aa| try self.smt.mkEufEq(aa.term, b.array.term),
             .datatype => |da| try self.smt.mkEufEq(da.term, b.datatype.term),
+            .string => |sa| try self.smt.mkEufEq(sa, b.string),
+            .reglan => error.UnsupportedTerm,
             .bv => |ba| try self.smt.blastBvPred(try self.smt.bv.bvEq(ba, b.bv)),
             .int => |*ia| blk: {
                 var diff = try ia.clone(self.allocator);
@@ -1726,6 +1972,19 @@ pub const SmtLibRunner = struct {
                         rep,
                     });
                 },
+                .string => {
+                    const s_val = self.smt.getStringValue(decl.const_euf_term.?);
+                    try writer.print("  (define-fun {s} () String \"", .{decl.name});
+                    for (s_val) |ch| {
+                        if (ch == '"') {
+                            try writer.writeAll("\"\"");
+                        } else {
+                            try writer.print("{c}", .{ch});
+                        }
+                    }
+                    try writer.writeAll("\")\n");
+                },
+                .reglan => {},
             }
         }
         try writer.writeAll(")\n");

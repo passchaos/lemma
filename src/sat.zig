@@ -400,6 +400,7 @@ pub const SatSolver = struct {
         try self.watches.append(self.allocator, .empty);
         try self.watches.append(self.allocator, .empty);
         try self.trail.ensureTotalCapacity(self.allocator, self.assigns.items.len);
+        try self.order_heap.ensureTotalCapacity(self.allocator, self.assigns.items.len);
         try self.heapInsert(v);
         return v;
     }

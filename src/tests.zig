@@ -24,6 +24,10 @@ const nia = @import("nia.zig");
 const inprocess = @import("inprocess.zig");
 const datatypes = @import("datatypes.zig");
 const proof_io = @import("proof_io.zig");
+const strings = @import("strings.zig");
+const interpolant = @import("interpolant.zig");
+const chc = @import("chc.zig");
+const bv_sls = @import("bv_sls.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -2724,6 +2728,413 @@ test "oom: proof_io + unified smt proof exhaustive allocation failure safety" {
             defer allocator.free(txt);
             var b3 = try proof_io.deserializeText(allocator, txt);
             defer b3.deinit();
+        }
+    }.run, .{});
+}
+
+// ---------------------------------------------------------------------------
+// 20. Phase 6: QF_S/QF_SLIA Strings & Regex, Craig Interpolation, IC3/PDR CHC & BV SLS
+// ---------------------------------------------------------------------------
+
+test "strings: QF_S / QF_SLIA word equations, safetensors regex routing, substr/indexof/replace & int conversions" {
+    const gpa = testing.allocator;
+
+    // 1. Safetensors tensor-name routing (`QF_SLIA`):
+    //    `name == "model.layers." ++ str.from_int(layer) ++ ".self_attn." ++ proj ++ ".weight"`
+    //    matching regex `model\.layers\.[0-9]+\.self_attn\.(q_proj|k_proj|v_proj)\.weight`!
+    {
+        const script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const name String)
+            \\(declare-const proj String)
+            \\(declare-const layer Int)
+            \\(assert (and (<= 0 layer) (< layer 32)))
+            \\(assert (= name (str.++ "model.layers." (str.from_int layer) ".self_attn." proj ".weight")))
+            \\(assert (str.in_re name (re.++
+            \\  (str.to_re "model.layers.")
+            \\  (re.+ (re.range "0" "9"))
+            \\  (str.to_re ".self_attn.")
+            \\  (re.union (str.to_re "q_proj") (str.to_re "k_proj") (str.to_re "v_proj"))
+            \\  (str.to_re ".weight"))))
+            \\(push 1)
+            \\(assert (= proj "gate_proj"))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= layer 12))
+            \\(assert (= proj "q_proj"))
+            \\(check-sat)
+            \\(get-model)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "unsat\nsat\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "\"model.layers.12.self_attn.q_proj.weight\"") != null);
+    }
+
+    // 2. Unbounded Word Equations (Parikh multiset contradiction `x ++ "a" == "b" ++ x -> unsat`
+    //    vs satisfiable conjugate word equation `x ++ "ab" == "ab" ++ x` with `len(x) == 2 -> sat`)!
+    {
+        const script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const x String)
+            \\(push 1)
+            \\(assert (= (str.++ x "a") (str.++ "b" x)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= (str.++ x "ab") (str.++ "ab" x)))
+            \\(assert (= (str.len x) 2))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+
+    // 3. `str.substr`, `str.indexof`, `str.contains`, `str.prefixof`, `str.suffixof`, `str.replace`, `str.to_int`
+    //    AND unbounded Brzozowski regex intersection emptiness (`a* inter b+ == {} -> unsat`)!
+    {
+        const script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const s String)
+            \\(push 1)
+            \\(assert (str.in_re s (re.* (str.to_re "a"))))
+            \\(assert (str.in_re s (re.+ (str.to_re "b"))))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (str.prefixof "ker_" s))
+            \\(assert (str.suffixof "_fp8" s))
+            \\(assert (= (str.len s) 10))
+            \\(assert (= (str.to_int (str.substr s 4 2)) 16))
+            \\(assert (= (str.indexof s "16" 0) 4))
+            \\(assert (= (str.replace s "_fp8" "_bf16") "ker_16_bf16"))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+}
+
+test "interpolant: McMillan & Pudlak propositional RUP interpolants + Farkas/CG LIA Craig interpolants" {
+    const gpa = testing.allocator;
+
+    // 1. Propositional McMillan & Pudlák Craig Interpolants:
+    //    A (over a_local=0, s1=1, s2=2): `(a_local \/ s1) /\ (~a_local \/ s2)`  => entails `(s1 \/ s2)`!
+    //    B (over s1=1, s2=2, b_local=3): `(~s1 \/ b_local) /\ (~s1 \/ ~b_local) /\ (~s2)` => entails `(~s1 /\ ~s2)`!
+    {
+        var arena = ExprArena.init(gpa);
+        defer arena.deinit();
+        const va = try arena.varExpr(try arena.declareBoolVar("a_loc"));
+        const vs1 = try arena.varExpr(try arena.declareBoolVar("s1"));
+        const vs2 = try arena.varExpr(try arena.declareBoolVar("s2"));
+        const vb = try arena.varExpr(try arena.declareBoolVar("b_loc"));
+        const var_exprs = [_]expr.ExprId{ va, vs1, vs2, vb };
+
+        const a0 = [_]sat.Lit{ sat.posLit(0), sat.posLit(1) };
+        const a1 = [_]sat.Lit{ sat.negLit(0), sat.posLit(2) };
+        const a_cls = [_][]const sat.Lit{ &a0, &a1 };
+
+        const b0 = [_]sat.Lit{ sat.negLit(1), sat.posLit(3) };
+        const b1 = [_]sat.Lit{ sat.negLit(1), sat.negLit(3) };
+        const b2 = [_]sat.Lit{sat.negLit(2)};
+        const b_cls = [_][]const sat.Lit{ &b0, &b1, &b2 };
+
+        for ([_]interpolant.InterpMode{ .mcmillan, .pudlak }) |mode| {
+            const ires = try interpolant.computePropInterpolant(gpa, &arena, &a_cls, &b_cls, &var_exprs, mode);
+            try testing.expect(ires == .unsat);
+            const itp = ires.unsat;
+
+            // Brute-force verify over all 16 truth assignments of `(a_loc, s1, s2, b_loc)`:
+            // 1) `itp` depends ONLY on `(s1, s2)` (invariant to flipping `a_loc` or `b_loc`),
+            // 2) `A => itp`, and 3) `itp => ~B`!
+            const evalExpr = struct {
+                fn eval(ar: *const ExprArena, eid: expr.ExprId, bits: u4) bool {
+                    return switch (ar.node(eid)) {
+                        .bool_const => |b| b,
+                        .bool_var => |vid| ((bits >> @intCast(vid)) & 1) != 0,
+                        .bool_not => |sub| !eval(ar, sub, bits),
+                        .bool_and => |p| eval(ar, p.lhs, bits) and eval(ar, p.rhs, bits),
+                        .bool_or => |p| eval(ar, p.lhs, bits) or eval(ar, p.rhs, bits),
+                        else => unreachable,
+                    };
+                }
+            }.eval;
+
+            for (0..16) |mask_usize| {
+                const mask: u4 = @intCast(mask_usize);
+                const ba = (mask & 1) != 0;
+                const bs1 = (mask & 2) != 0;
+                const bs2 = (mask & 4) != 0;
+                const bb = (mask & 8) != 0;
+                const iv = evalExpr(&arena, itp, mask);
+                // Check independence from local vars `a_loc` (bit 0) and `b_loc` (bit 3)
+                try testing.expectEqual(iv, evalExpr(&arena, itp, mask ^ 0b0001));
+                try testing.expectEqual(iv, evalExpr(&arena, itp, mask ^ 0b1000));
+
+                const a_holds = (ba or bs1) and (!ba or bs2);
+                const b_holds = (!bs1 or bb) and (!bs1 or !bb) and (!bs2);
+                if (a_holds) try testing.expect(iv);
+                if (iv) try testing.expect(!b_holds);
+            }
+        }
+    }
+
+    // 2. Farkas + GCD Chvátal-Gomory LIA Craig Interpolant:
+    //    `A` (vars `x=0, y=1`, local `u=2`): `x - 2u <= 0` AND `u - y <= 3`  => entails `2u >= x, 2u <= 2y + 6 => x - 2y <= 6`!
+    //    `B` (vars `x=0, y=1`, local `v=3`): `y - v <= 0`, `v <= 2`, `-x <= -11` (`x >= 11, y <= 2 => x - 2y >= 7`)!
+    {
+        const a_c0 = [_]proof.Term{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 2, .coeff = -2 } };
+        const a_c1 = [_]proof.Term{ .{ .var_id = 2, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } };
+        const a_sys = [_]proof.LinearConstraint{
+            .{ .terms = &a_c0, .rhs = 0 },
+            .{ .terms = &a_c1, .rhs = 3 },
+        };
+
+        const b_c0 = [_]proof.Term{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 3, .coeff = -1 } };
+        const b_c1 = [_]proof.Term{.{ .var_id = 3, .coeff = 1 }};
+        const b_c2 = [_]proof.Term{.{ .var_id = 0, .coeff = -1 }};
+        const b_sys = [_]proof.LinearConstraint{
+            .{ .terms = &b_c0, .rhs = 0 },
+            .{ .terms = &b_c1, .rhs = 2 },
+            .{ .terms = &b_c2, .rhs = -11 },
+        };
+
+        const lres = try interpolant.computeLiaInterpolant(gpa, &a_sys, &b_sys);
+        try testing.expect(lres == .unsat);
+        defer lres.unsat.deinit(gpa);
+
+        try testing.expect(try interpolant.verifyLiaInterpolant(gpa, &a_sys, &b_sys, lres.unsat));
+    }
+}
+
+test "chc: IC3/PDR unbounded loop invariant synthesis & Blackwell ring-buffer/mbarrier safety" {
+    const gpa = testing.allocator;
+
+    // 1. Valid 4-stage Blackwell warp-specialized TMA -> MMA ring buffer (`forall k >= 0`):
+    //    Proves unbounded ring safety + mbarrier tx-byte balance AND checks ProofChecker verification!
+    {
+        var res = try chc.verifyUnboundedRingMbarrierProtocol(gpa, .{
+            .num_stages = 4,
+            .tx_bytes_per_step = 32768,
+            .rx_bytes_per_step = 32768,
+            .producer_wait_cap = 4,
+        });
+        defer res.deinit();
+        try testing.expect(res == .safe);
+        try testing.expect(res.safe.proof_checked);
+        try testing.expect(res.safe.clauses.len >= 3);
+    }
+
+    // 2. Buggy 4-stage ring buffer with off-by-one producer wait (`producer_wait_cap = 5 > num_stages = 4`):
+    //    Safe for `k = 0..4`, OVERFLOWS on step 5! `LiaPdr` finds exact 5-step counterexample trace!
+    {
+        var res = try chc.verifyUnboundedRingMbarrierProtocol(gpa, .{
+            .num_stages = 4,
+            .tx_bytes_per_step = 32768,
+            .rx_bytes_per_step = 32768,
+            .producer_wait_cap = 5,
+        });
+        defer res.deinit();
+        try testing.expect(res == .unsafe);
+        try testing.expectEqual(@as(usize, 5), res.unsafe.depth());
+        // Final bad state has `prod - cons == 5 > 4`!
+        const last = res.unsafe.states[res.unsafe.states.len - 1];
+        try testing.expectEqual(@as(i128, 5), last[0] - last[1]);
+    }
+
+    // 3. Buggy mbarrier expect_tx / consumer byte mismatch (`tx = 32768, rx = 49152`):
+    //    After 1 produce + 1 consume, `pending_tx_bytes == -16384 < 0`!
+    {
+        var res = try chc.verifyUnboundedRingMbarrierProtocol(gpa, .{
+            .num_stages = 4,
+            .tx_bytes_per_step = 32768,
+            .rx_bytes_per_step = 49152,
+            .producer_wait_cap = 4,
+        });
+        defer res.deinit();
+        try testing.expect(res == .unsafe);
+        try testing.expectEqual(@as(usize, 2), res.unsafe.depth());
+    }
+
+    // 4. Bit-Vector / Propositional IC3/PDR (`PropPdr`): Unbounded Blackwell `mbarrier` XOR phase-bit + TMEM bank-flip safety!
+    //    - Valid 4-stage (`flip_at_slot = 3`) -> `.safe` with `proof_checked == true` via RUP `ProofChecker`!
+    //    - Premature phase flip (`flip_at_slot = 2` on 4-stage ring) -> `.unsafe` on wraparound!
+    {
+        var ok_res = try chc.verifyUnboundedTmemPhaseFlipProtocol(gpa, 4, 3);
+        defer ok_res.deinit();
+        try testing.expect(ok_res == .safe);
+        try testing.expect(ok_res.safe.proof_checked);
+
+        var bug_res = try chc.verifyUnboundedTmemPhaseFlipProtocol(gpa, 4, 2);
+        defer bug_res.deinit();
+        try testing.expect(bug_res == .unsafe);
+        try testing.expect(bug_res.unsafe.depth >= 3);
+    }
+}
+
+test "bv_sls: 64-bit Propagation-Based Local Search (PropEngine) + Lazy Bit-Blasting Hybrid" {
+    const gpa = testing.allocator;
+
+    // 1. 64-bit Nonlinear Multiplier + Xor-Shift Inversion (`((x * 0xbf58476d1ce4e5b9) + 0x9e3779b97f4a7c15) == target`)!
+    {
+        var sls = bv_sls.BvSlsSolver.init(gpa);
+        defer sls.deinit();
+        const x = try sls.mkVar(64);
+        const c_mul = try sls.mkConst(64, 0xbf58476d1ce4e5b9);
+        const c_add = try sls.mkConst(64, 0x9e3779b97f4a7c15);
+        const c_tgt = try sls.mkConst(64, 0xdeadbeefcafebabe);
+        const expr_n = try sls.mkAdd(try sls.mkMul(x, c_mul), c_add);
+        try sls.assertTrue(try sls.mkEq(expr_n, c_tgt));
+
+        var res = try sls.solveHybrid(4_096);
+        defer res.deinit(gpa);
+        try testing.expect(res == .sat);
+        try testing.expect(!sls.used_bitblast_fallback);
+        const wx = res.sat[0];
+        try testing.expectEqual(@as(u64, 0xdeadbeefcafebabe), (wx *% 0xbf58476d1ce4e5b9) +% 0x9e3779b97f4a7c15);
+    }
+
+    // 2. 64-bit TMA Tensor Stride Aliasing + 16-Byte Alignment + Range Witness:
+    //    `x != 0`, `(x & 15) == 0`, `x < 65536`, `x * 192 + 128 == y * 64`, `y < 262144`!
+    {
+        var sls = bv_sls.BvSlsSolver.init(gpa);
+        defer sls.deinit();
+        const x = try sls.mkVar(64);
+        const y = try sls.mkVar(64);
+        try sls.assertTrue(try sls.mkNe(x, try sls.mkConst(64, 0)));
+        try sls.assertTrue(try sls.mkEq(try sls.mkAnd(x, try sls.mkConst(64, 15)), try sls.mkConst(64, 0)));
+        try sls.assertTrue(try sls.mkUlt(x, try sls.mkConst(64, 65536)));
+        try sls.assertTrue(try sls.mkUlt(y, try sls.mkConst(64, 262144)));
+        const lhs = try sls.mkAdd(try sls.mkMul(x, try sls.mkConst(64, 192)), try sls.mkConst(64, 128));
+        const rhs = try sls.mkMul(y, try sls.mkConst(64, 64));
+        try sls.assertTrue(try sls.mkEq(lhs, rhs));
+
+        var res = try sls.solveHybrid(8_192);
+        defer res.deinit(gpa);
+        try testing.expect(res == .sat);
+        const wx = res.sat[0];
+        const wy = res.sat[1];
+        try testing.expect(wx > 0 and wx < 65536 and (wx & 15) == 0);
+        try testing.expectEqual(wx *% 192 +% 128, wy *% 64);
+    }
+
+    // 3. Hybrid Lazy Bit-Blasting Fallback proving 16-bit universal identity UNSAT!
+    {
+        var sls = bv_sls.BvSlsSolver.init(gpa);
+        defer sls.deinit();
+        const x = try sls.mkVar(16);
+        const y = try sls.mkVar(16);
+        const lhs = try sls.mkAdd(try sls.mkXor(x, y), try sls.mkShl(try sls.mkAnd(x, y), try sls.mkConst(16, 1)));
+        const rhs = try sls.mkAdd(x, y);
+        try sls.assertTrue(try sls.mkNe(lhs, rhs));
+
+        var res = try sls.solveHybrid(128);
+        defer res.deinit(gpa);
+        try testing.expectEqual(bv_sls.SlsResult.unsat, res);
+    }
+
+    // 4. 64-lane Bit-Parallel SIMD-in-a-Register AIG Witness Finder (`Aig.trySimSat64`)
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        const a = try bvb.bvFresh(16);
+        const b = try bvb.bvFresh(16);
+        const sum = try bvb.bvAdd(a, b);
+        const cond = try bvb.bvUlt(try bv.BvBuilder.bvConst(16, 50000), sum);
+        if (try bvb.aig.trySimSat64(gpa, cond, 16)) |bits| {
+            defer gpa.free(bits);
+            try testing.expectEqual(@as(usize, 32), bits.len);
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "oom: strings exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const script =
+                \\(set-logic QF_SLIA)
+                \\(declare-const s String)
+                \\(assert (str.in_re s (re.+ (re.range "0" "9"))))
+                \\(assert (= (str.len s) 2))
+                \\(assert (= (str.to_int s) 42))
+                \\(check-sat)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n", out);
+        }
+    }.run, .{});
+}
+
+test "oom: interpolant exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var arena = ExprArena.init(allocator);
+            defer arena.deinit();
+            const v0 = try arena.varExpr(try arena.declareBoolVar("a"));
+            const v1 = try arena.varExpr(try arena.declareBoolVar("s"));
+            const vexprs = [_]expr.ExprId{ v0, v1 };
+            const ca0 = [_]sat.Lit{ sat.posLit(0), sat.posLit(1) };
+            const ca1 = [_]sat.Lit{ sat.negLit(0), sat.posLit(1) };
+            const cb0 = [_]sat.Lit{sat.negLit(1)};
+            const r = try interpolant.computePropInterpolant(allocator, &arena, &.{ &ca0, &ca1 }, &.{&cb0}, &vexprs, .mcmillan);
+            try testing.expect(r == .unsat);
+
+            const t0 = [_]proof.Term{.{ .var_id = 0, .coeff = 1 }};
+            const t1 = [_]proof.Term{.{ .var_id = 0, .coeff = -1 }};
+            const lr = try interpolant.computeLiaInterpolant(allocator, &.{.{ .terms = &t0, .rhs = 3 }}, &.{.{ .terms = &t1, .rhs = -5 }});
+            try testing.expect(lr == .unsat);
+            lr.unsat.deinit(allocator);
+        }
+    }.run, .{});
+}
+
+test "oom: chc pdr exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var pdr = chc.LiaPdr.init(allocator, 2, 0);
+            defer pdr.deinit();
+            try pdr.addInitEq(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+            try pdr.addInitEq(&.{.{ .var_id = 1, .coeff = 1 }}, 0);
+            const br = try pdr.newTransitionBranch();
+            try pdr.addTransLe(br, &.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } }, 1);
+            try pdr.addTransAssignOffset(br, 0, 1);
+            try pdr.addTransAssignOffset(br, 1, 0);
+            const bad = try pdr.newBadCube();
+            try pdr.addBadLe(bad, &.{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 0, .coeff = -1 } }, -3);
+            var res = try pdr.solve(8);
+            defer res.deinit();
+            try testing.expect(res == .safe);
+
+            var pp = chc.PropPdr.init(allocator, 2, 4);
+            defer pp.deinit();
+            try pp.addInitClause(&.{sat.negLit(0)});
+            try pp.addInitClause(&.{sat.negLit(1)});
+            try pp.addTransClause(&.{ sat.posLit(0), sat.negLit(2) });
+            try pp.addTransClause(&.{ sat.negLit(0), sat.posLit(2) });
+            try pp.addTransClause(&.{ sat.posLit(1), sat.negLit(3) });
+            try pp.addTransClause(&.{ sat.negLit(1), sat.posLit(3) });
+            try pp.addBadClause(&.{ sat.posLit(0), sat.posLit(1) });
+            var pr = try pp.solve(4);
+            defer pr.deinit();
+            try testing.expect(pr == .safe);
+        }
+    }.run, .{});
+}
+
+test "oom: bv_sls exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var sls = bv_sls.BvSlsSolver.init(allocator);
+            defer sls.deinit();
+            const x = try sls.mkVar(32);
+            const prod = try sls.mkMul(x, try sls.mkConst(32, 0x9e3779b9));
+            try sls.assertTrue(try sls.mkEq(prod, try sls.mkConst(32, 0x12345678)));
+            var res = try sls.solveSls(64, 42);
+            defer res.deinit(allocator);
+            try testing.expect(res == .sat);
         }
     }.run, .{});
 }

@@ -214,6 +214,69 @@ pub const Aig = struct {
         }
         return false;
     }
+
+    /// Bit-parallel 64-lane AIG simulator: evaluates 64 candidate input assignments per pass
+    /// (`rounds * 64` vectors) to find satisfying bit-vector witnesses without Tseitin bit-blasting!
+    pub fn trySimSat64(self: *const Aig, allocator: Allocator, root: AigLit, rounds: usize) Allocator.Error!?[]bool {
+        if (root == aig_false) return null;
+        if (root == aig_true) {
+            const m = try allocator.alloc(bool, self.num_inputs);
+            @memset(m, false);
+            return m;
+        }
+        const n_nodes = self.nodes.items.len;
+        const n_inps = self.num_inputs;
+        const sim = try allocator.alloc(u64, n_nodes);
+        defer allocator.free(sim);
+        const inp_words = try allocator.alloc(u64, n_inps);
+        defer allocator.free(inp_words);
+
+        var rng_state: u64 = 0x9e3779b97f4a7c15;
+        const nextRand = struct {
+            fn next(st: *u64) u64 {
+                st.* +%= 0x9e3779b97f4a7c15;
+                var z = st.*;
+                z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+                z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+                return z ^ (z >> 31);
+            }
+        }.next;
+
+        const root_nid = aigNode(root);
+        const root_inv = aigIsInv(root);
+
+        for (0..rounds) |r| {
+            for (0..n_inps) |ii| {
+                var w = nextRand(&rng_state);
+                if (r == 0) {
+                    // Seed lane 0 with all-0s and lane 1 with all-1s!
+                    w = (w & ~@as(u64, 3)) | @as(u64, 2);
+                }
+                inp_words[ii] = w;
+            }
+            sim[0] = 0;
+            for (self.nodes.items[1..], 1..) |node, nid| {
+                sim[nid] = switch (node) {
+                    .const_zero => 0,
+                    .input => |ii| inp_words[ii],
+                    .and_gate => |g| blk: {
+                        const lv = if (aigIsInv(g.lhs)) ~sim[aigNode(g.lhs)] else sim[aigNode(g.lhs)];
+                        const rv = if (aigIsInv(g.rhs)) ~sim[aigNode(g.rhs)] else sim[aigNode(g.rhs)];
+                        break :blk lv & rv;
+                    },
+                };
+            }
+            const out_w = if (root_inv) ~sim[root_nid] else sim[root_nid];
+            if (out_w != 0) {
+                const lane: u6 = @intCast(@ctz(out_w));
+                const bit: u64 = @as(u64, 1) << lane;
+                const witness = try allocator.alloc(bool, n_inps);
+                for (0..n_inps) |ii| witness[ii] = (inp_words[ii] & bit) != 0;
+                return witness;
+            }
+        }
+        return null;
+    }
 };
 
 /// Fixed-width Bit-Vector value represented as `width` (`1..64`) AIG bit literals (LSB at index 0).

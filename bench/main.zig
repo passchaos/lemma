@@ -14,6 +14,7 @@ fn printRow(writer: anytype, name: []const u8, iters: usize, ns: f64) !void {
         ns / 1000.0,
         ns,
     });
+    try writer.flush();
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1372,6 +1373,263 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
         try printRow(out, "Unified QF_UFLIA Solve+BinIO+ProofChecker", iters, nsPerOp(t0, t1, iters));
         try out.print("  -> Serialized binary unified SMT proof size: {d} bytes (100% verified by <650L ProofChecker!)\n", .{bin_bytes});
+    }
+
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 6: QF_SLIA Strings/Regex, Craig Interpolation, IC3/PDR CHC & 64-Bit BV SLS\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 33. Theory of Strings & Regular Expressions (`QF_S` / `QF_SLIA`)
+    {
+        const route_script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const name String)
+            \\(declare-const proj String)
+            \\(declare-const layer Int)
+            \\(assert (and (<= 0 layer) (< layer 32)))
+            \\(assert (= name (str.++ "model.layers." (str.from_int layer) ".self_attn." proj ".weight")))
+            \\(assert (str.in_re name (re.++
+            \\  (str.to_re "model.layers.")
+            \\  (re.+ (re.range "0" "9"))
+            \\  (str.to_re ".self_attn.")
+            \\  (re.union (str.to_re "q_proj") (str.to_re "k_proj") (str.to_re "v_proj"))
+            \\  (str.to_re ".weight"))))
+            \\(push 1)
+            \\(assert (= proj "gate_proj"))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= layer 12))
+            \\(assert (= proj "q_proj"))
+            \\(check-sat)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, route_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_SLIA Safetensors regex route (UNSAT+SAT)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const parikh_script =
+            \\(set-logic QF_S)
+            \\(declare-const x String)
+            \\(assert (= (str.++ x "a") (str.++ "b" x)))
+            \\(check-sat)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, parikh_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_S Parikh word-eq x++\"a\"==\"b\"++x (UNSAT)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const dfa_script =
+            \\(set-logic QF_S)
+            \\(declare-const s String)
+            \\(assert (str.in_re s (re.* (str.to_re "a"))))
+            \\(assert (str.in_re s (re.+ (str.to_re "b"))))
+            \\(check-sat)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, dfa_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_S Brzozowski DFA emptiness a* & b+ (UNSAT)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 34. Craig Interpolation (Propositional McMillan RUP + LIA Farkas/CG + ProofChecker)
+    {
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var arena = lemma.ExprArena.init(gpa);
+            defer arena.deinit();
+            const va = try arena.varExpr(try arena.declareBoolVar("a_loc"));
+            const vs1 = try arena.varExpr(try arena.declareBoolVar("s1"));
+            const vs2 = try arena.varExpr(try arena.declareBoolVar("s2"));
+            const vb = try arena.varExpr(try arena.declareBoolVar("b_loc"));
+            const vexprs = [_]lemma.ExprId{ va, vs1, vs2, vb };
+            const a0 = [_]lemma.sat.Lit{ lemma.sat.posLit(0), lemma.sat.posLit(1) };
+            const a1 = [_]lemma.sat.Lit{ lemma.sat.negLit(0), lemma.sat.posLit(2) };
+            const b0 = [_]lemma.sat.Lit{ lemma.sat.negLit(1), lemma.sat.posLit(3) };
+            const b1 = [_]lemma.sat.Lit{ lemma.sat.negLit(1), lemma.sat.negLit(3) };
+            const b2 = [_]lemma.sat.Lit{lemma.sat.negLit(2)};
+            const r = try lemma.interpolant.computePropInterpolant(gpa, &arena, &.{ &a0, &a1 }, &.{ &b0, &b1, &b2 }, &vexprs, .mcmillan);
+            sink +%= r.unsat;
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Craig Interpolant Propositional RUP McMillan", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const a_c0 = [_]lemma.proof.Term{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 2, .coeff = -2 } };
+        const a_c1 = [_]lemma.proof.Term{ .{ .var_id = 2, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } };
+        const a_sys = [_]lemma.proof.LinearConstraint{ .{ .terms = &a_c0, .rhs = 0 }, .{ .terms = &a_c1, .rhs = 3 } };
+        const b_c0 = [_]lemma.proof.Term{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 3, .coeff = -1 } };
+        const b_c1 = [_]lemma.proof.Term{.{ .var_id = 3, .coeff = 1 }};
+        const b_c2 = [_]lemma.proof.Term{.{ .var_id = 0, .coeff = -1 }};
+        const b_sys = [_]lemma.proof.LinearConstraint{ .{ .terms = &b_c0, .rhs = 0 }, .{ .terms = &b_c1, .rhs = 2 }, .{ .terms = &b_c2, .rhs = -11 } };
+
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const r = try lemma.interpolant.computeLiaInterpolant(gpa, &a_sys, &b_sys);
+            defer r.unsat.deinit(gpa);
+            sink +%= @intFromBool(try lemma.interpolant.verifyLiaInterpolant(gpa, &a_sys, &b_sys, r.unsat));
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Craig Interpolant LIA Farkas+ProofChecker", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 35. Unbounded (`forall k >= 0`) IC3/PDR CHC Invariant Synthesis (`LiaPdr` & `PropPdr`)
+    {
+        const iters: usize = 200;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var res = try lemma.chc.verifyUnboundedRingMbarrierProtocol(gpa, .{
+                .num_stages = 4,
+                .tx_bytes_per_step = 32768,
+                .rx_bytes_per_step = 32768,
+                .producer_wait_cap = 4,
+            });
+            sink +%= @intFromBool(res.safe.proof_checked);
+            res.deinit();
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "IC3/PDR LiaPdr Unbounded 4-stg mbarrier+Check", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const iters: usize = 10;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var res = try lemma.chc.verifyUnboundedTmemPhaseFlipProtocol(gpa, 4, 3);
+            sink +%= @intFromBool(res.safe.proof_checked);
+            res.deinit();
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "IC3/PDR PropPdr Unbounded BV phase-flip+RUP", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 36. Head-to-Head 64-Bit `QF_BV` Propagation-Based Local Search (`BvSlsSolver`) vs Bit-Blasted CDCL!
+    {
+        var sink: u64 = 0;
+
+        // A. 64-bit SplitMix-style Multiplier-Add Bijective Hash Inversion:
+        //    `(x * 0xbf58476d1ce4e5b9) + 0x9e3779b97f4a7c15 == 0xdeadbeefcafebabe`
+        const cdcl_hash_iters: usize = 5;
+        const t0_ch = Io.Clock.now(.awake, io);
+        for (0..cdcl_hash_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const x = try bvb.bvFresh(64);
+            const cm = try lemma.BvBuilder.bvConst(64, 0xbf58476d1ce4e5b9);
+            const ca = try lemma.BvBuilder.bvConst(64, 0x9e3779b97f4a7c15);
+            const ct = try lemma.BvBuilder.bvConst(64, 0xdeadbeefcafebabe);
+            const lhs = try bvb.bvAdd(try bvb.bvMul(x, cm), ca);
+            try bvb.aig.assertTrue(&s, try bvb.bvEq(lhs, ct));
+            _ = try s.solve();
+            sink +%= @intFromBool(s.modelValue(0));
+        }
+        const t1_ch = Io.Clock.now(.awake, io);
+        const ns_cdcl_hash = nsPerOp(t0_ch, t1_ch, cdcl_hash_iters);
+        try printRow(out, "QF_BV 64-bit MulAdd Hash Inv (Bit-Blast CDCL)", cdcl_hash_iters, ns_cdcl_hash);
+
+        const sls_hash_iters: usize = 10_000;
+        const t0_sh = Io.Clock.now(.awake, io);
+        for (0..sls_hash_iters) |_| {
+            var sls = lemma.BvSlsSolver.init(gpa);
+            defer sls.deinit();
+            const x = try sls.mkVar(64);
+            const cm = try sls.mkConst(64, 0xbf58476d1ce4e5b9);
+            const ca = try sls.mkConst(64, 0x9e3779b97f4a7c15);
+            const ct = try sls.mkConst(64, 0xdeadbeefcafebabe);
+            try sls.assertTrue(try sls.mkEq(try sls.mkAdd(try sls.mkMul(x, cm), ca), ct));
+            var r = try sls.solveSls(256, 0x736c735f6c656d6d);
+            sink +%= r.sat[0];
+            r.deinit(gpa);
+        }
+        const t1_sh = Io.Clock.now(.awake, io);
+        const ns_sls_hash = nsPerOp(t0_sh, t1_sh, sls_hash_iters);
+        try printRow(out, "QF_BV 64-bit MulAdd Hash Inv (Phase 6 BvSLS)", sls_hash_iters, ns_sls_hash);
+
+        // B. 64-bit TMA Tensor Strided Address Aliasing + 16B Alignment:
+        //    `x != 0 /\ (x & 15) == 0 /\ x < 65536 /\ y < 262144 /\ x * 192 + 128 == y * 64`
+        const cdcl_tma_iters: usize = 20;
+        const t0_ct = Io.Clock.now(.awake, io);
+        for (0..cdcl_tma_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const x = try bvb.bvFresh(64);
+            const y = try bvb.bvFresh(64);
+            try bvb.aig.assertTrue(&s, try bvb.bvNe(x, try lemma.BvBuilder.bvConst(64, 0)));
+            try bvb.aig.assertTrue(&s, try bvb.bvEq(try bvb.bvAnd(x, try lemma.BvBuilder.bvConst(64, 15)), try lemma.BvBuilder.bvConst(64, 0)));
+            try bvb.aig.assertTrue(&s, try bvb.bvUlt(x, try lemma.BvBuilder.bvConst(64, 65536)));
+            try bvb.aig.assertTrue(&s, try bvb.bvUlt(y, try lemma.BvBuilder.bvConst(64, 262144)));
+            const lhs = try bvb.bvAdd(try bvb.bvMul(x, try lemma.BvBuilder.bvConst(64, 192)), try lemma.BvBuilder.bvConst(64, 128));
+            const rhs = try bvb.bvMul(y, try lemma.BvBuilder.bvConst(64, 64));
+            try bvb.aig.assertTrue(&s, try bvb.bvEq(lhs, rhs));
+            _ = try s.solve();
+            sink +%= @intFromBool(s.modelValue(0));
+        }
+        const t1_ct = Io.Clock.now(.awake, io);
+        const ns_cdcl_tma = nsPerOp(t0_ct, t1_ct, cdcl_tma_iters);
+        try printRow(out, "QF_BV 64-bit TMA Stride Alias (Bit-Blast CDCL)", cdcl_tma_iters, ns_cdcl_tma);
+
+        const sls_tma_iters: usize = 2_000;
+        const t0_st = Io.Clock.now(.awake, io);
+        for (0..sls_tma_iters) |_| {
+            var sls = lemma.BvSlsSolver.init(gpa);
+            defer sls.deinit();
+            const x = try sls.mkVar(64);
+            const y = try sls.mkVar(64);
+            try sls.assertTrue(try sls.mkNe(x, try sls.mkConst(64, 0)));
+            try sls.assertTrue(try sls.mkEq(try sls.mkAnd(x, try sls.mkConst(64, 15)), try sls.mkConst(64, 0)));
+            try sls.assertTrue(try sls.mkUlt(x, try sls.mkConst(64, 65536)));
+            try sls.assertTrue(try sls.mkUlt(y, try sls.mkConst(64, 262144)));
+            const lhs = try sls.mkAdd(try sls.mkMul(x, try sls.mkConst(64, 192)), try sls.mkConst(64, 128));
+            const rhs = try sls.mkMul(y, try sls.mkConst(64, 64));
+            try sls.assertTrue(try sls.mkEq(lhs, rhs));
+            var r = try sls.solveSls(4_096, 0x736c735f6c656d6d);
+            sink +%= r.sat[0];
+            r.deinit(gpa);
+        }
+        const t1_st = Io.Clock.now(.awake, io);
+        const ns_sls_tma = nsPerOp(t0_st, t1_st, sls_tma_iters);
+        try printRow(out, "QF_BV 64-bit TMA Stride Alias (Phase 6 BvSLS)", sls_tma_iters, ns_sls_tma);
+
+        try out.print("  -> 64-bit MulAdd Hash Inv BvSLS speedup: {d:.1}x | 64-bit TMA Alias BvSLS speedup: {d:.1}x\n", .{
+            ns_cdcl_hash / ns_sls_hash,
+            ns_cdcl_tma / ns_sls_tma,
+        });
+        std.mem.doNotOptimizeAway(&sink);
     }
 
     try out.print("=======================================================================================\n", .{});

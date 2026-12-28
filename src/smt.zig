@@ -10,12 +10,15 @@ const proof_io = @import("proof_io.zig");
 const quant_mod = @import("quant.zig");
 const arrays_mod = @import("arrays.zig");
 const dt_mod = @import("datatypes.zig");
+const str_mod = @import("strings.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
 pub const ArraySolver = arrays_mod.ArraySolver;
 pub const ArraySortId = arrays_mod.ArraySortId;
 pub const ArraySortSpec = arrays_mod.ArraySortSpec;
 pub const DatatypeSolver = dt_mod.DatatypeSolver;
 pub const DatatypeId = dt_mod.DatatypeId;
+pub const StringSolver = str_mod.StringSolver;
+pub const RegexId = str_mod.RegexId;
 
 pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
@@ -74,6 +77,8 @@ pub const SmtSolver = struct {
     quant: QuantEngine,
     arrays: ArraySolver,
     datatypes: DatatypeSolver,
+    strings: StringSolver,
+    empty_str_term: ?TermId = null,
 
     // Mapping from SAT variable -> theory atom index (`maxInt(u32)` if pure boolean).
     var_to_euf_atom: std.ArrayList(u32) = .empty,
@@ -112,14 +117,18 @@ pub const SmtSolver = struct {
     quant_rounds: u32 = 0,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtSolver {
+        var bv_inst = try BvBuilder.init(allocator);
+        errdefer bv_inst.deinit();
+        const str_inst = try StringSolver.init(allocator);
         return .{
             .allocator = allocator,
             .sat = SatSolver.init(allocator),
             .euf = EufSolver.init(allocator),
-            .bv = try BvBuilder.init(allocator),
+            .bv = bv_inst,
             .quant = QuantEngine.init(allocator),
             .arrays = ArraySolver.init(allocator),
             .datatypes = DatatypeSolver.init(allocator),
+            .strings = str_inst,
         };
     }
 
@@ -148,6 +157,7 @@ pub const SmtSolver = struct {
         for (self.smt_steps.items) |*st| st.deinit(self.allocator);
         self.smt_steps.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
+        self.strings.deinit();
         self.datatypes.deinit();
         self.arrays.deinit();
         self.quant.deinit();
@@ -602,6 +612,423 @@ pub const SmtSolver = struct {
         return self.bv.evalModel(&self.sat, v);
     }
 
+    // --- Theory of Strings & Regular Expressions (`QF_S` / `QF_SLIA`) API ---
+
+    fn ensureEmptyStr(self: *SmtSolver) Error!TermId {
+        if (self.empty_str_term) |et| return et;
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        const lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, 0));
+        _ = try self.strings.registerLiteral(et, lv, "");
+        self.empty_str_term = et;
+        return et;
+    }
+
+    fn linkZeroLenToEmpty(self: *SmtSolver, term: TermId, len_var: u32) Error!void {
+        const emp = try self.ensureEmptyStr();
+        if (term == emp) return;
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+        const is_zero = try self.mkLiaEq(&.{.{ .var_id = len_var, .coeff = 1 }}, 0);
+        const eq_emp = try self.mkEufEq(term, emp);
+        try self.assertClause(&.{ sat.neg(is_zero), eq_emp });
+        try self.assertClause(&.{ sat.neg(eq_emp), is_zero });
+    }
+
+    pub fn mkStrLiteral(self: *SmtSolver, bytes: []const u8) Error!TermId {
+        if (bytes.len == 0) return self.ensureEmptyStr();
+        if (self.strings.findInternedLiteral(bytes)) |info| return info.euf_term;
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        const lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, @intCast(bytes.len)));
+
+        // Pairwise EUF disequality against all existing distinct string literals!
+        for (self.strings.terms.items) |other| {
+            if (other.kind == .literal and !std.mem.eql(u8, other.kind.literal, bytes)) {
+                try self.assertLit(sat.neg(try self.mkEufEq(et, other.euf_term)));
+            }
+        }
+        _ = try self.strings.registerLiteral(et, lv, bytes);
+        return et;
+    }
+
+    pub fn registerStringTerm(self: *SmtSolver, term: TermId) Error!u32 {
+        if (self.strings.lenVarOf(term)) |lv| return lv;
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = lv, .coeff = 1 }}, 0));
+        try self.strings.registerTerm(term, lv, .variable);
+        try self.linkZeroLenToEmpty(term, lv);
+        return lv;
+    }
+
+    pub fn newStrVar(self: *SmtSolver) Error!TermId {
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        _ = try self.registerStringTerm(et);
+        return et;
+    }
+
+    pub fn mkStrLen(self: *SmtSolver, term: TermId) Error!u32 {
+        return self.registerStringTerm(term);
+    }
+
+    pub fn mkStrConcat(self: *SmtSolver, raw_parts: []const TermId) Error!TermId {
+        // Flatten nested concats, drop `""`, and fold adjacent literals!
+        var flat: std.ArrayList(TermId) = .empty;
+        defer flat.deinit(self.allocator);
+        var lit_acc: std.ArrayList(u8) = .empty;
+        defer lit_acc.deinit(self.allocator);
+
+        const flushLit = struct {
+            fn run(s: *SmtSolver, acc: *std.ArrayList(u8), out: *std.ArrayList(TermId)) Error!void {
+                if (acc.items.len == 0) return;
+                const lt = try s.mkStrLiteral(acc.items);
+                try out.append(s.allocator, lt);
+                acc.clearRetainingCapacity();
+            }
+        }.run;
+
+        var stack: std.ArrayList(TermId) = .empty;
+        defer stack.deinit(self.allocator);
+        var k = raw_parts.len;
+        while (k > 0) {
+            k -= 1;
+            try stack.append(self.allocator, raw_parts[k]);
+        }
+        while (stack.pop()) |pt| {
+            _ = try self.registerStringTerm(pt);
+            const idx = self.strings.euf_to_idx.get(pt).?;
+            switch (self.strings.terms.items[idx].kind) {
+                .literal => |b| try lit_acc.appendSlice(self.allocator, b),
+                .concat => |sub_parts| {
+                    var j = sub_parts.len;
+                    while (j > 0) {
+                        j -= 1;
+                        try stack.append(self.allocator, sub_parts[j]);
+                    }
+                },
+                else => {
+                    try flushLit(self, &lit_acc, &flat);
+                    try flat.append(self.allocator, pt);
+                },
+            }
+        }
+        try flushLit(self, &lit_acc, &flat);
+
+        if (flat.items.len == 0) return self.ensureEmptyStr();
+        if (flat.items.len == 1) return flat.items[0];
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_t = try self.mkEufConst(self.newFuncSymbol());
+        const res_lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_lv, .coeff = 1 }}, 0));
+
+        // Exact additive length invariant: `len(res) - sum_i len(flat[i]) == 0`!
+        var lterms: std.ArrayList(lia_mod.Term) = .empty;
+        defer lterms.deinit(self.allocator);
+        try lterms.append(self.allocator, .{ .var_id = res_lv, .coeff = 1 });
+        for (flat.items) |pt| {
+            const plv = try self.registerStringTerm(pt);
+            // Merge duplicate vars in `lterms` cleanly (e.g. `str.++(x, x)` -> `len(res) - 2*len(x) == 0`)!
+            var merged = false;
+            for (lterms.items) |*lt| {
+                if (lt.var_id == plv) {
+                    lt.coeff -= 1;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) try lterms.append(self.allocator, .{ .var_id = plv, .coeff = -1 });
+        }
+        try self.assertLit(try self.mkLiaEq(lterms.items, 0));
+
+        const parts_owned = try self.allocator.dupe(TermId, flat.items);
+        errdefer self.allocator.free(parts_owned);
+        try self.strings.registerTerm(res_t, res_lv, .{ .concat = parts_owned });
+        try self.linkZeroLenToEmpty(res_t, res_lv);
+        return res_t;
+    }
+
+    pub fn mkStrSubstr(self: *SmtSolver, src: TermId, off_var: u32, req_len_var: u32) Error!TermId {
+        const src_lv = try self.registerStringTerm(src);
+        const emp = try self.ensureEmptyStr();
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_t = try self.mkEufConst(self.newFuncSymbol());
+        const res_lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_lv, .coeff = 1 }}, 0));
+        // `len(res) <= len(src)` always
+        try self.assertLit(try self.mkLiaLe(&.{ .{ .var_id = res_lv, .coeff = 1 }, .{ .var_id = src_lv, .coeff = -1 } }, 0));
+
+        const eq_emp = try self.mkEufEq(res_t, emp);
+        const off_neg = try self.mkLiaLt(&.{.{ .var_id = off_var, .coeff = 1 }}, 0);
+        const req_nonpos = try self.mkLiaLe(&.{.{ .var_id = req_len_var, .coeff = 1 }}, 0);
+        const off_oob = try self.mkLiaGe(&.{ .{ .var_id = off_var, .coeff = 1 }, .{ .var_id = src_lv, .coeff = -1 } }, 0);
+
+        // Out-of-bounds / non-positive length => `res == ""`
+        try self.assertClause(&.{ sat.neg(off_neg), eq_emp });
+        try self.assertClause(&.{ sat.neg(req_nonpos), eq_emp });
+        try self.assertClause(&.{ sat.neg(off_oob), eq_emp });
+
+        // In-bounds full slice `off >= 0 /\ req > 0 /\ off + req <= len(src) => len(res) == req`
+        const fits = try self.mkLiaLe(&.{
+            .{ .var_id = off_var, .coeff = 1 },
+            .{ .var_id = req_len_var, .coeff = 1 },
+            .{ .var_id = src_lv, .coeff = -1 },
+        }, 0);
+        const len_eq_req = try self.mkLiaEq(&.{
+            .{ .var_id = res_lv, .coeff = 1 },
+            .{ .var_id = req_len_var, .coeff = -1 },
+        }, 0);
+        try self.assertClause(&.{ off_neg, req_nonpos, sat.neg(fits), len_eq_req });
+
+        // Clamped tail slice `off >= 0 /\ req > 0 /\ off < len(src) /\ off + req > len(src) => len(res) == len(src) - off`
+        const len_eq_rem = try self.mkLiaEq(&.{
+            .{ .var_id = res_lv, .coeff = 1 },
+            .{ .var_id = off_var, .coeff = 1 },
+            .{ .var_id = src_lv, .coeff = -1 },
+        }, 0);
+        try self.assertClause(&.{ off_neg, req_nonpos, off_oob, fits, len_eq_rem });
+
+        try self.strings.registerTerm(res_t, res_lv, .{ .substr = .{
+            .src = src,
+            .off_var = off_var,
+            .req_len_var = req_len_var,
+        } });
+        try self.linkZeroLenToEmpty(res_t, res_lv);
+        return res_t;
+    }
+
+    pub fn mkStrIndexOf(self: *SmtSolver, s: TermId, sub: TermId, off_var: u32) Error!u32 {
+        const s_lv = try self.registerStringTerm(s);
+        const sub_lv = try self.registerStringTerm(sub);
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_v = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_v, .coeff = 1 }}, -1));
+        try self.assertLit(try self.mkLiaLe(&.{ .{ .var_id = res_v, .coeff = 1 }, .{ .var_id = s_lv, .coeff = -1 } }, 0));
+
+        const res_neg1 = try self.mkLiaEq(&.{.{ .var_id = res_v, .coeff = 1 }}, -1);
+        const off_neg = try self.mkLiaLt(&.{.{ .var_id = off_var, .coeff = 1 }}, 0);
+        const off_gt_len = try self.mkLiaGt(&.{ .{ .var_id = off_var, .coeff = 1 }, .{ .var_id = s_lv, .coeff = -1 } }, 0);
+        try self.assertClause(&.{ sat.neg(off_neg), res_neg1 });
+        try self.assertClause(&.{ sat.neg(off_gt_len), res_neg1 });
+
+        // When `res_v >= 0`: `res_v >= off_var` AND `res_v + len(sub) <= len(s)`!
+        const res_nonneg = try self.mkLiaGe(&.{.{ .var_id = res_v, .coeff = 1 }}, 0);
+        const ge_off = try self.mkLiaGe(&.{ .{ .var_id = res_v, .coeff = 1 }, .{ .var_id = off_var, .coeff = -1 } }, 0);
+        const fits = try self.mkLiaLe(&.{
+            .{ .var_id = res_v, .coeff = 1 },
+            .{ .var_id = sub_lv, .coeff = 1 },
+            .{ .var_id = s_lv, .coeff = -1 },
+        }, 0);
+        try self.assertClause(&.{ sat.neg(res_nonneg), ge_off });
+        try self.assertClause(&.{ sat.neg(res_nonneg), fits });
+
+        try self.strings.indexof_ops.append(self.allocator, .{
+            .s_term = s,
+            .sub_term = sub,
+            .off_var = off_var,
+            .res_var = res_v,
+        });
+        return res_v;
+    }
+
+    pub fn mkStrPred(self: *SmtSolver, kind: str_mod.PredKind, a: TermId, b: TermId) Error!sat.Lit {
+        const lv_a = try self.registerStringTerm(a);
+        const lv_b = try self.registerStringTerm(b);
+        const emp = try self.ensureEmptyStr();
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const lit = try self.newBoolVar();
+        // `contains(s, sub)`: `a = s, b = sub` => `lit => len(sub) <= len(s)`, `(sub == "") => lit`
+        // `prefixof/suffixof(p, s)`: `a = p, b = s` => `lit => len(p) <= len(s)`, `(p == "") => lit`
+        const needle = if (kind == .contains) b else a;
+        const hay_lv = if (kind == .contains) lv_a else lv_b;
+        const needle_lv = if (kind == .contains) lv_b else lv_a;
+
+        const len_ok = try self.mkLiaLe(&.{
+            .{ .var_id = needle_lv, .coeff = 1 },
+            .{ .var_id = hay_lv, .coeff = -1 },
+        }, 0);
+        const needle_emp = try self.mkEufEq(needle, emp);
+        try self.assertClause(&.{ sat.neg(lit), len_ok });
+        try self.assertClause(&.{ sat.neg(needle_emp), lit });
+
+        // Equal lengths + containment/prefix/suffix => strings are equal!
+        const same_len = try self.mkLiaEq(&.{
+            .{ .var_id = needle_lv, .coeff = 1 },
+            .{ .var_id = hay_lv, .coeff = -1 },
+        }, 0);
+        const same_str = try self.mkEufEq(a, b);
+        try self.assertClause(&.{ sat.neg(lit), sat.neg(same_len), same_str });
+        try self.assertClause(&.{ sat.neg(same_str), lit });
+
+        try self.strings.pred_atoms.append(self.allocator, .{
+            .lit = lit,
+            .kind = kind,
+            .a = a,
+            .b = b,
+        });
+        return lit;
+    }
+
+    pub fn mkStrReplace(self: *SmtSolver, src: TermId, pat: TermId, dst: TermId) Error!TermId {
+        const src_lv = try self.registerStringTerm(src);
+        const pat_lv = try self.registerStringTerm(pat);
+        const dst_lv = try self.registerStringTerm(dst);
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_t = try self.mkEufConst(self.newFuncSymbol());
+        const res_lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_lv, .coeff = 1 }}, 0));
+
+        const has_pat = try self.mkStrPred(.contains, src, pat);
+        // `~contains(src, pat) => res == src`
+        const eq_unchanged = try self.mkEufEq(res_t, src);
+        try self.assertClause(&.{ has_pat, eq_unchanged });
+        // `contains(src, pat) => len(res) == len(src) - len(pat) + len(dst)`
+        var lterms: std.ArrayList(lia_mod.Term) = .empty;
+        defer lterms.deinit(self.allocator);
+        const addTerm = struct {
+            fn add(alloc: Allocator, list: *std.ArrayList(lia_mod.Term), vid: u32, delta: i128) Allocator.Error!void {
+                for (list.items) |*t| if (t.var_id == vid) {
+                    t.coeff += delta;
+                    return;
+                };
+                try list.append(alloc, .{ .var_id = vid, .coeff = delta });
+            }
+        }.add;
+        try addTerm(self.allocator, &lterms, res_lv, 1);
+        try addTerm(self.allocator, &lterms, src_lv, -1);
+        try addTerm(self.allocator, &lterms, pat_lv, 1);
+        try addTerm(self.allocator, &lterms, dst_lv, -1);
+        const len_replaced = try self.mkLiaEq(lterms.items, 0);
+        try self.assertClause(&.{ sat.neg(has_pat), len_replaced });
+
+        try self.strings.registerTerm(res_t, res_lv, .{ .replace = .{ .src = src, .pat = pat, .dst = dst } });
+        try self.linkZeroLenToEmpty(res_t, res_lv);
+        return res_t;
+    }
+
+    pub fn mkStrToInt(self: *SmtSolver, s: TermId) Error!u32 {
+        _ = try self.registerStringTerm(s);
+        const emp = try self.ensureEmptyStr();
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_v = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_v, .coeff = 1 }}, -1));
+        const is_emp = try self.mkEufEq(s, emp);
+        const is_neg1 = try self.mkLiaEq(&.{.{ .var_id = res_v, .coeff = 1 }}, -1);
+        try self.assertClause(&.{ sat.neg(is_emp), is_neg1 });
+
+        try self.strings.to_int_ops.append(self.allocator, .{ .s_term = s, .res_var = res_v });
+        return res_v;
+    }
+
+    pub fn mkStrFromInt(self: *SmtSolver, n_var: u32) Error!TermId {
+        const emp = try self.ensureEmptyStr();
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const res_t = try self.mkEufConst(self.newFuncSymbol());
+        const res_lv = try self.newIntVar();
+        try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = res_lv, .coeff = 1 }}, 0));
+
+        const n_neg = try self.mkLiaLt(&.{.{ .var_id = n_var, .coeff = 1 }}, 0);
+        const eq_emp = try self.mkEufEq(res_t, emp);
+        try self.assertClause(&.{ sat.neg(n_neg), eq_emp });
+
+        // Exact decimal digit-count LIA bounds for `0 <= n <= 9999`!
+        const len_ge1 = try self.mkLiaGe(&.{.{ .var_id = res_lv, .coeff = 1 }}, 1);
+        try self.assertClause(&.{ n_neg, len_ge1 });
+
+        const le9 = try self.mkLiaLe(&.{.{ .var_id = n_var, .coeff = 1 }}, 9);
+        const len1 = try self.mkLiaEq(&.{.{ .var_id = res_lv, .coeff = 1 }}, 1);
+        try self.assertClause(&.{ n_neg, sat.neg(le9), len1 });
+        try self.assertClause(&.{ n_neg, sat.neg(len1), le9 });
+
+        const ge10 = sat.neg(le9);
+        const le99 = try self.mkLiaLe(&.{.{ .var_id = n_var, .coeff = 1 }}, 99);
+        const len2 = try self.mkLiaEq(&.{.{ .var_id = res_lv, .coeff = 1 }}, 2);
+        try self.assertClause(&.{ sat.neg(ge10), sat.neg(le99), len2 });
+        try self.assertClause(&.{ n_neg, sat.neg(len2), ge10 });
+        try self.assertClause(&.{ n_neg, sat.neg(len2), le99 });
+
+        try self.strings.registerTerm(res_t, res_lv, .{ .from_int = .{ .int_var = n_var } });
+        try self.linkZeroLenToEmpty(res_t, res_lv);
+        return res_t;
+    }
+
+    pub fn mkStrInRe(self: *SmtSolver, s: TermId, regex_id: RegexId) Error!sat.Lit {
+        const s_lv = try self.registerStringTerm(s);
+
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const lit = try self.newBoolVar();
+        if (regex_id == str_mod.RegexArena.id_none) {
+            try self.assertLit(sat.neg(lit));
+            return lit;
+        }
+        if (regex_id == str_mod.RegexArena.id_all) {
+            try self.assertLit(lit);
+            return lit;
+        }
+
+        // Propagate structural `[min_len, max_len]` bounds into LIA under `lit`!
+        const bnds = self.strings.re.lengthBounds(regex_id);
+        if (bnds.min_len > 0) {
+            const ge_min = try self.mkLiaGe(&.{.{ .var_id = s_lv, .coeff = 1 }}, bnds.min_len);
+            try self.assertClause(&.{ sat.neg(lit), ge_min });
+        }
+        if (bnds.max_len) |mx| {
+            const le_max = try self.mkLiaLe(&.{.{ .var_id = s_lv, .coeff = 1 }}, mx);
+            try self.assertClause(&.{ sat.neg(lit), le_max });
+        }
+
+        try self.strings.regex_atoms.append(self.allocator, .{
+            .lit = lit,
+            .s_term = s,
+            .regex_id = regex_id,
+        });
+        return lit;
+    }
+
+    pub fn getStringValue(self: *const SmtSolver, term: TermId) []const u8 {
+        return self.strings.getModelValue(&self.euf, term);
+    }
+
     pub fn getEufRep(self: *const SmtSolver, t: TermId) TermId {
         return self.euf.find(t);
     }
@@ -1014,7 +1441,7 @@ pub const SmtSolver = struct {
             }
         }
 
-        if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0) {
+        if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0 and !self.strings.hasStrings()) {
             return .ok;
         }
 
@@ -1133,6 +1560,44 @@ pub const SmtSolver = struct {
                     // No conflict yet; emit interface split so EUF & LIA synchronize cleanly on `ti == tj`.
                     return try self.emitInterfaceSplit(sat_solver, ti, tj);
                 }
+            }
+        }
+
+        // Theory of Strings & Regular Expressions (`QF_S` / `QF_SLIA`) check & model construction!
+        if (self.strings.hasStrings()) {
+            const lm_ptr: ?*const lia_mod.Model = if (self.last_lia_model) |*m| m else null;
+            const sres = try self.strings.checkAndBuildModel(self, sat_solver, &self.euf, lm_ptr);
+            switch (sres) {
+                .ok => {},
+                .need_len_bridge => |br| {
+                    const lv_a = self.strings.lenVarOf(br.a).?;
+                    const lv_b = self.strings.lenVarOf(br.b).?;
+                    sat_solver.backtrack(0);
+                    self.backtrack(0);
+                    const saved_scopes = sat_solver.scope_lits.items.len;
+                    sat_solver.scope_lits.items.len = 0;
+                    defer sat_solver.scope_lits.items.len = saved_scopes;
+                    const eq_ab = try self.mkEufEq(br.a, br.b);
+                    const eq_len = try self.mkLiaEq(&.{
+                        .{ .var_id = lv_a, .coeff = 1 },
+                        .{ .var_id = lv_b, .coeff = -1 },
+                    }, 0);
+                    try sat_solver.addBinary(sat.neg(eq_ab), eq_len);
+                    try self.syncVarTables();
+                    return .recheck;
+                },
+                .add_lemma => |raw_lits| {
+                    const copy = try self.allocator.dupe(sat.Lit, raw_lits);
+                    defer self.allocator.free(copy);
+                    sat_solver.backtrack(0);
+                    self.backtrack(0);
+                    const saved_scopes = sat_solver.scope_lits.items.len;
+                    sat_solver.scope_lits.items.len = 0;
+                    defer sat_solver.scope_lits.items.len = saved_scopes;
+                    try sat_solver.addClause(copy);
+                    try self.syncVarTables();
+                    return .recheck;
+                },
             }
         }
 

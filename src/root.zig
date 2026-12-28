@@ -32,6 +32,12 @@ pub const inprocess = @import("inprocess.zig");
 pub const datatypes = @import("datatypes.zig");
 pub const proof_io = @import("proof_io.zig");
 
+// Phase 6 Strings/Regex (QF_SLIA), Craig Interpolation, IC3/PDR CHC & 64-bit BV SLS modules
+pub const strings = @import("strings.zig");
+pub const interpolant = @import("interpolant.zig");
+pub const chc = @import("chc.zig");
+pub const bv_sls = @import("bv_sls.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;
@@ -78,6 +84,12 @@ pub const NraSolver = nia.NraSolver;
 
 pub const DatatypeSolver = datatypes.DatatypeSolver;
 pub const OwnedProofBundle = proof_io.OwnedProofBundle;
+
+pub const StringSolver = strings.StringSolver;
+pub const RegexArena = strings.RegexArena;
+pub const LiaPdr = chc.LiaPdr;
+pub const PropPdr = chc.PropPdr;
+pub const BvSlsSolver = bv_sls.BvSlsSolver;
 
 test {
     _ = @import("tests.zig");

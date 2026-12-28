@@ -1297,6 +1297,50 @@ pub const LiaSolver = struct {
         }
         return self.solve();
     }
+
+    /// Pure exact rational Simplex feasibility solver (`QF_LRA`, zero integer branch-and-bound).
+    /// Returns `out[0..num_out_vars]` (`Rat` values for external var IDs `0..num_out_vars-1`) if feasible, or `null` if infeasible.
+    pub fn solveRational(self: *const LiaSolver, num_out_vars: u32) Error!?[]Rat {
+        var ext_to_compact: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer ext_to_compact.deinit(self.allocator);
+        var compact_to_ext: std.ArrayList(u32) = .empty;
+        defer compact_to_ext.deinit(self.allocator);
+
+        for (self.ineqs.items) |c| {
+            if (c.terms.len == 0 and c.rhs < 0) return null;
+            for (c.terms) |t| try registerVar(self.allocator, &ext_to_compact, &compact_to_ext, t.var_id);
+        }
+        std.mem.sort(u32, compact_to_ext.items, {}, std.sort.asc(u32));
+        for (compact_to_ext.items, 0..) |ext_id, c_idx| {
+            try ext_to_compact.put(self.allocator, ext_id, @intCast(c_idx));
+        }
+        const n_vars: u32 = @intCast(compact_to_ext.items.len);
+        var tab = try SimplexTableau.init(self.allocator, n_vars);
+        defer tab.deinit();
+
+        for (self.ineqs.items, 0..) |c, idx| {
+            if (c.terms.len == 0) continue;
+            const remapped = try remapTerms(self.allocator, c.terms, &ext_to_compact);
+            defer self.allocator.free(remapped);
+            try tab.addRow(remapped, c.rhs, @intCast(idx));
+        }
+        switch (try tab.checkFeasible(self.max_pivots)) {
+            .unsat => |weights| {
+                self.allocator.free(weights);
+                return null;
+            },
+            .feasible => {},
+        }
+        const out = try self.allocator.alloc(Rat, num_out_vars);
+        for (0..num_out_vars) |i| {
+            if (ext_to_compact.get(@intCast(i))) |c_idx| {
+                out[i] = tab.vals.items[c_idx];
+            } else {
+                out[i] = Rat.zero;
+            }
+        }
+        return out;
+    }
 };
 
 /// Exact Fourier-Motzkin linear elimination of `elim_var_id` from a list of linear inequalities.

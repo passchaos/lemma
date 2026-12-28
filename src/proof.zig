@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Independent trusted proof-checking kernel for `lemma` (< 400 lines, stdlib-only).
+/// Independent trusted proof-checking kernel for `lemma` (< 500 lines, stdlib-only).
 /// Soundness of UNSAT verification depends solely on this file.
 pub const Term = struct { var_id: u32, coeff: i128 };
 pub const LinearConstraint = struct { terms: []const Term, rhs: i128 };
@@ -18,7 +18,16 @@ pub const Problem = struct {
     equalities: []const EqPair = &.{},
     disequality: ?EqPair = null,
     app_nodes: []const AppNode = &.{},
+    /// Original CNF clauses for DRAT/RUP verification (literals encoded as `(var << 1) | sign`).
+    clauses: []const []const u32 = &.{},
 };
+
+pub const RupStep = union(enum) {
+    add: []const u32,
+    delete: []const u32,
+};
+
+pub const RupCert = struct { steps: []const RupStep };
 
 pub const CuttingPlaneStep = union(enum) {
     farkas_combine: []const FarkasWeight,
@@ -73,6 +82,7 @@ pub const ProofCertificate = union(enum) {
     presburger: PresburgerNode,
     interval: IntervalCert,
     congruence: CongruenceCert,
+    rup: RupCert,
 
     pub fn deinit(self: *ProofCertificate, allocator: Allocator) void {
         switch (self.*) {
@@ -82,6 +92,13 @@ pub const ProofCertificate = union(enum) {
             .congruence => |c| {
                 for (c.steps) |st| if (st == .cong) allocator.free(st.cong.arg_steps);
                 allocator.free(c.steps);
+            },
+            .rup => |r| {
+                for (r.steps) |st| switch (st) {
+                    .add => |l| allocator.free(l),
+                    .delete => |l| allocator.free(l),
+                };
+                allocator.free(r.steps);
             },
         }
     }
@@ -102,6 +119,7 @@ pub const ProofChecker = struct {
             .presburger => |p| verifyPresburgerRoot(allocator, problem, &p),
             .interval => |iv| verifyInterval(problem, iv),
             .congruence => |cg| verifyCongruence(allocator, problem, cg),
+            .rup => |r| verifyRup(allocator, problem.clauses, r),
         };
     }
 
@@ -227,6 +245,87 @@ pub const ProofChecker = struct {
         }
         const last = derived.items[derived.items.len - 1];
         return (last.lhs == diseq.lhs and last.rhs == diseq.rhs) or (last.lhs == diseq.rhs and last.rhs == diseq.lhs);
+    }
+
+    fn verifyRup(allocator: Allocator, orig_clauses: []const []const u32, cert: RupCert) Allocator.Error!bool {
+        var active: std.ArrayList([]const u32) = .empty;
+        defer active.deinit(allocator);
+        try active.appendSlice(allocator, orig_clauses);
+
+        var max_var: u32 = 0;
+        for (orig_clauses) |c| for (c) |l| if ((l >> 1) > max_var) {
+            max_var = l >> 1;
+        };
+        for (cert.steps) |st| {
+            const lits = switch (st) {
+                .add => |l| l,
+                .delete => |l| l,
+            };
+            for (lits) |l| if ((l >> 1) > max_var) {
+                max_var = l >> 1;
+            };
+        }
+        const assigns = try allocator.alloc(u8, @as(usize, max_var) + 1);
+        defer allocator.free(assigns);
+
+        for (cert.steps) |st| switch (st) {
+            .delete => |del_lits| {
+                for (active.items, 0..) |c, idx| {
+                    if (std.mem.eql(u32, c, del_lits)) {
+                        _ = active.swapRemove(idx);
+                        break;
+                    }
+                }
+            },
+            .add => |clause| {
+                @memset(assigns, 0);
+                var conflict = false;
+                for (clause) |lit| {
+                    const v = lit >> 1;
+                    const want: u8 = if ((lit & 1) == 0) 2 else 1; // assign `lit` FALSE
+                    if (assigns[v] != 0 and assigns[v] != want) {
+                        conflict = true;
+                        break;
+                    }
+                    assigns[v] = want;
+                }
+                var changed = !conflict;
+                while (changed) {
+                    changed = false;
+                    for (active.items) |c| {
+                        var sat = false;
+                        var unass: usize = 0;
+                        var unit_lit: u32 = 0;
+                        for (c) |l| {
+                            const av = assigns[l >> 1];
+                            if (av == 0) {
+                                if (unass == 0 or unit_lit != l) {
+                                    unass += 1;
+                                    unit_lit = l;
+                                }
+                            } else if ((av == 1) == ((l & 1) == 0)) {
+                                sat = true;
+                                break;
+                            }
+                        }
+                        if (sat) continue;
+                        if (unass == 0) {
+                            conflict = true;
+                            changed = false;
+                            break;
+                        }
+                        if (unass == 1) {
+                            assigns[unit_lit >> 1] = if ((unit_lit & 1) == 0) 1 else 2;
+                            changed = true;
+                        }
+                    }
+                }
+                if (!conflict) return false;
+                if (clause.len == 0) return true;
+                try active.append(allocator, clause);
+            },
+        };
+        return false;
     }
 };
 

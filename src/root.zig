@@ -1,11 +1,19 @@
-//! `lemma` — Zero-dependency Zig 0.16 symbolic constraint & proof-producing SMT solver library.
+//! `lemma` — Zero-dependency Zig 0.16 symbolic constraint & proof-producing CDCL(T) SMT solver library.
 
+// Phase 1 modules
 pub const expr = @import("expr.zig");
 pub const analyzer = @import("analyzer.zig");
 pub const proof = @import("proof.zig");
 pub const lia = @import("lia.zig");
 pub const ilp = @import("ilp.zig");
 pub const compiler = @import("compiler.zig");
+
+// Phase 2 CDCL(T) SMT modules
+pub const sat = @import("sat.zig");
+pub const euf = @import("euf.zig");
+pub const bv = @import("bv.zig");
+pub const smt = @import("smt.zig");
+pub const smtlib = @import("smtlib.zig");
 
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
@@ -27,6 +35,13 @@ pub const LiaResult = lia.Result;
 
 pub const IlpSolver = ilp.IlpSolver;
 pub const IlpResult = ilp.IlpResult;
+
+pub const SatSolver = sat.SatSolver;
+pub const EufSolver = euf.EufSolver;
+pub const BvBuilder = bv.BvBuilder;
+pub const BvVal = bv.BvVal;
+pub const SmtSolver = smt.SmtSolver;
+pub const SmtLibRunner = smtlib.SmtLibRunner;
 
 test {
     _ = @import("tests.zig");

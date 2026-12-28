@@ -1,0 +1,1003 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const sat = @import("sat.zig");
+const euf_mod = @import("euf.zig");
+const lia_mod = @import("lia.zig");
+const bv_mod = @import("bv.zig");
+const smt_mod = @import("smt.zig");
+const expr = @import("expr.zig");
+
+pub const SmtLibError = smt_mod.Error || error{
+    ParseError,
+    UnknownSymbol,
+    TypeMismatch,
+    UnsupportedCommand,
+    UnsupportedTerm,
+    ArityMismatch,
+    NonLinearInt,
+};
+
+pub const Sort = union(enum) {
+    bool_,
+    int,
+    bv: u8,
+    uninterpreted: u32,
+
+    pub fn eql(a: Sort, b: Sort) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .bool_, .int => true,
+            .bv => |w| w == b.bv,
+            .uninterpreted => |id| id == b.uninterpreted,
+        };
+    }
+};
+
+const LinearInt = struct {
+    terms: std.ArrayList(lia_mod.Term) = .empty,
+    constant: i128 = 0,
+    euf_term: ?euf_mod.TermId = null, // non-null if directly represented as a single EUF term
+
+    fn deinit(self: *LinearInt, allocator: Allocator) void {
+        self.terms.deinit(allocator);
+    }
+
+    fn clone(self: *const LinearInt, allocator: Allocator) Allocator.Error!LinearInt {
+        var copy: LinearInt = .{ .constant = self.constant, .euf_term = self.euf_term };
+        errdefer copy.deinit(allocator);
+        try copy.terms.appendSlice(allocator, self.terms.items);
+        return copy;
+    }
+
+    fn addScaled(self: *LinearInt, allocator: Allocator, other: *const LinearInt, scale: i128) SmtLibError!void {
+        const c_scaled = expr.checkedMul(other.constant, scale) orelse return error.Overflow;
+        self.constant = expr.checkedAdd(self.constant, c_scaled) orelse return error.Overflow;
+        for (other.terms.items) |t| {
+            const sc = expr.checkedMul(t.coeff, scale) orelse return error.Overflow;
+            if (sc == 0) continue;
+            var found = false;
+            for (self.terms.items) |*dst| {
+                if (dst.var_id == t.var_id) {
+                    dst.coeff = expr.checkedAdd(dst.coeff, sc) orelse return error.Overflow;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                try self.terms.append(allocator, .{ .var_id = t.var_id, .coeff = sc });
+            }
+        }
+        self.euf_term = null;
+    }
+
+    fn isConst(self: *const LinearInt) ?i128 {
+        for (self.terms.items) |t| if (t.coeff != 0) return null;
+        return self.constant;
+    }
+};
+
+const EvalVal = union(enum) {
+    bool_: sat.Lit,
+    int: LinearInt,
+    bv: bv_mod.BvVal,
+    uf: struct { sort_id: u32, term: euf_mod.TermId },
+
+    fn deinit(self: *EvalVal, allocator: Allocator) void {
+        if (self.* == .int) self.int.deinit(allocator);
+    }
+
+    fn clone(self: *const EvalVal, allocator: Allocator) Allocator.Error!EvalVal {
+        return switch (self.*) {
+            .bool_ => |l| .{ .bool_ = l },
+            .int => |*li| .{ .int = try li.clone(allocator) },
+            .bv => |b| .{ .bv = b },
+            .uf => |u| .{ .uf = u },
+        };
+    }
+
+    fn sortOf(self: *const EvalVal) Sort {
+        return switch (self.*) {
+            .bool_ => .bool_,
+            .int => .int,
+            .bv => |b| .{ .bv = b.width },
+            .uf => |u| .{ .uninterpreted = u.sort_id },
+        };
+    }
+};
+
+const FunDecl = struct {
+    name: []u8,
+    arg_sorts: []Sort,
+    ret_sort: Sort,
+    func_id: u32,
+    // For 0-arity constants:
+    const_bool: ?sat.Lit = null,
+    const_int_var: ?u32 = null,
+    const_euf_term: ?euf_mod.TermId = null,
+    const_bv: ?bv_mod.BvVal = null,
+};
+
+const SExpr = union(enum) {
+    atom: []const u8,
+    list: []SExpr,
+
+    fn deinit(self: *const SExpr, allocator: Allocator) void {
+        switch (self.*) {
+            .atom => {},
+            .list => |items| {
+                for (items) |*item| item.deinit(allocator);
+                allocator.free(items);
+            },
+        }
+    }
+};
+
+const Parser = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn skipWs(self: *Parser) void {
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ';') {
+                while (self.pos < self.src.len and self.src[self.pos] != '\n') self.pos += 1;
+            } else if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parseNext(self: *Parser, allocator: Allocator) (Allocator.Error || error{ParseError})!?SExpr {
+        self.skipWs();
+        if (self.pos >= self.src.len) return null;
+        return try self.parseOne(allocator);
+    }
+
+    fn parseOne(self: *Parser, allocator: Allocator) (Allocator.Error || error{ParseError})!SExpr {
+        self.skipWs();
+        if (self.pos >= self.src.len) return error.ParseError;
+        const c = self.src[self.pos];
+        if (c == '(') {
+            self.pos += 1;
+            var items: std.ArrayList(SExpr) = .empty;
+            errdefer {
+                for (items.items) |*it| it.deinit(allocator);
+                items.deinit(allocator);
+            }
+            while (true) {
+                self.skipWs();
+                if (self.pos >= self.src.len) return error.ParseError;
+                if (self.src[self.pos] == ')') {
+                    self.pos += 1;
+                    break;
+                }
+                const elem = try self.parseOne(allocator);
+                errdefer elem.deinit(allocator);
+                try items.append(allocator, elem);
+            }
+            return .{ .list = try items.toOwnedSlice(allocator) };
+        }
+        if (c == ')') return error.ParseError;
+
+        if (c == '|') {
+            self.pos += 1;
+            const start = self.pos;
+            while (self.pos < self.src.len and self.src[self.pos] != '|') self.pos += 1;
+            if (self.pos >= self.src.len) return error.ParseError;
+            const tok = self.src[start..self.pos];
+            self.pos += 1;
+            return .{ .atom = tok };
+        }
+
+        if (c == '"') {
+            self.pos += 1;
+            const start = self.pos;
+            while (self.pos < self.src.len and self.src[self.pos] != '"') self.pos += 1;
+            if (self.pos >= self.src.len) return error.ParseError;
+            const tok = self.src[start..self.pos];
+            self.pos += 1;
+            return .{ .atom = tok };
+        }
+
+        const start = self.pos;
+        while (self.pos < self.src.len) {
+            const ch = self.src[self.pos];
+            if (ch == '(' or ch == ')' or ch == ';' or ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') break;
+            self.pos += 1;
+        }
+        return .{ .atom = self.src[start..self.pos] };
+    }
+};
+
+/// Minimal Zero-Dependency SMT-LIB2 Parser & Runner supporting
+/// `QF_UF`, `QF_LIA`, `QF_BV`, and `QF_UFLIA`.
+pub const SmtLibRunner = struct {
+    allocator: Allocator,
+    smt: smt_mod.SmtSolver,
+    sorts: std.StringHashMapUnmanaged(u32) = .empty,
+    sort_names: std.ArrayList([]u8) = .empty,
+    funs: std.StringHashMapUnmanaged(usize) = .empty,
+    fun_list: std.ArrayList(FunDecl) = .empty,
+    let_env: std.ArrayList(struct { name: []const u8, val: EvalVal }) = .empty,
+    last_result: ?smt_mod.SolveResult = null,
+    true_lit: sat.Lit = 0,
+    bool_true_euf: euf_mod.TermId = 0,
+    int_const_euf: std.AutoHashMapUnmanaged(i128, euf_mod.TermId) = .empty,
+
+    pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
+        var r: SmtLibRunner = .{
+            .allocator = allocator,
+            .smt = try smt_mod.SmtSolver.init(allocator),
+        };
+        errdefer r.deinit();
+        r.true_lit = try r.smt.newBoolVar();
+        r.smt.assertLit(r.true_lit) catch return error.OutOfMemory;
+        const true_sym = r.smt.newFuncSymbol();
+        r.bool_true_euf = try r.smt.mkEufConst(true_sym);
+        return r;
+    }
+
+    pub fn deinit(self: *SmtLibRunner) void {
+        for (self.let_env.items) |*e| e.val.deinit(self.allocator);
+        self.let_env.deinit(self.allocator);
+        self.funs.deinit(self.allocator);
+        for (self.fun_list.items) |f| {
+            self.allocator.free(f.name);
+            self.allocator.free(f.arg_sorts);
+        }
+        self.fun_list.deinit(self.allocator);
+        self.sorts.deinit(self.allocator);
+        for (self.sort_names.items) |sn| self.allocator.free(sn);
+        self.sort_names.deinit(self.allocator);
+        self.int_const_euf.deinit(self.allocator);
+        self.smt.deinit();
+    }
+
+    pub fn lastResult(self: *const SmtLibRunner) ?smt_mod.SolveResult {
+        return self.last_result;
+    }
+
+    pub fn runToString(allocator: Allocator, script: []const u8) SmtLibError![]u8 {
+        var runner = try SmtLibRunner.init(allocator);
+        defer runner.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var buf_writer = ListWriter{ .allocator = allocator, .list = &out };
+        try runner.run(script, &buf_writer);
+        return out.toOwnedSlice(allocator);
+    }
+
+    const ListWriter = struct {
+        allocator: Allocator,
+        list: *std.ArrayList(u8),
+
+        pub fn print(self: *ListWriter, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+            var tmp: [256]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, fmt, args) catch {
+                const dyn = try std.fmt.allocPrint(self.allocator, fmt, args);
+                defer self.allocator.free(dyn);
+                try self.list.appendSlice(self.allocator, dyn);
+                return;
+            };
+            try self.list.appendSlice(self.allocator, s);
+        }
+
+        pub fn writeAll(self: *ListWriter, bytes: []const u8) Allocator.Error!void {
+            try self.list.appendSlice(self.allocator, bytes);
+        }
+    };
+
+    pub fn run(self: *SmtLibRunner, script: []const u8, writer: anytype) SmtLibError!void {
+        var parser: Parser = .{ .src = script };
+        while (try parser.parseNext(self.allocator)) |cmd_val| {
+            var cmd = cmd_val;
+            defer cmd.deinit(self.allocator);
+            if (cmd != .list or cmd.list.len == 0 or cmd.list[0] != .atom) return error.ParseError;
+            const op = cmd.list[0].atom;
+
+            if (std.mem.eql(u8, op, "set-logic") or
+                std.mem.eql(u8, op, "set-option") or
+                std.mem.eql(u8, op, "set-info"))
+            {
+                continue;
+            } else if (std.mem.eql(u8, op, "exit")) {
+                break;
+            } else if (std.mem.eql(u8, op, "declare-sort")) {
+                if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
+                _ = try self.declareSort(cmd.list[1].atom);
+            } else if (std.mem.eql(u8, op, "declare-const")) {
+                if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
+                const s = try self.parseSort(cmd.list[2]);
+                try self.declareFun(cmd.list[1].atom, &.{}, s);
+            } else if (std.mem.eql(u8, op, "declare-fun")) {
+                if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
+                const args_sexpr = cmd.list[2].list;
+                const arg_sorts = try self.allocator.alloc(Sort, args_sexpr.len);
+                defer self.allocator.free(arg_sorts);
+                for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
+                const ret_sort = try self.parseSort(cmd.list[3]);
+                try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
+            } else if (std.mem.eql(u8, op, "assert")) {
+                if (cmd.list.len != 2) return error.ParseError;
+                var v = try self.evalTerm(cmd.list[1]);
+                defer v.deinit(self.allocator);
+                if (v != .bool_) return error.TypeMismatch;
+                try self.smt.assertLit(v.bool_);
+            } else if (std.mem.eql(u8, op, "push")) {
+                var n: usize = 1;
+                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                    n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
+                }
+                for (0..n) |_| try self.smt.push();
+            } else if (std.mem.eql(u8, op, "pop")) {
+                var n: usize = 1;
+                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                    n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
+                }
+                for (0..n) |_| try self.smt.pop();
+            } else if (std.mem.eql(u8, op, "check-sat")) {
+                const res = try self.smt.checkSat();
+                self.last_result = res;
+                switch (res) {
+                    .sat => try writer.writeAll("sat\n"),
+                    .unsat => try writer.writeAll("unsat\n"),
+                    .unknown => try writer.writeAll("unknown\n"),
+                }
+            } else if (std.mem.eql(u8, op, "get-model")) {
+                try self.writeModel(writer);
+            } else {
+                return error.UnsupportedCommand;
+            }
+        }
+    }
+
+    fn declareSort(self: *SmtLibRunner, name: []const u8) Allocator.Error!u32 {
+        if (self.sorts.get(name)) |id| return id;
+        const id: u32 = @intCast(self.sort_names.items.len);
+        const copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(copy);
+        try self.sort_names.append(self.allocator, copy);
+        errdefer _ = self.sort_names.pop();
+        try self.sorts.put(self.allocator, copy, id);
+        return id;
+    }
+
+    fn parseSort(self: *SmtLibRunner, s: SExpr) SmtLibError!Sort {
+        switch (s) {
+            .atom => |a| {
+                if (std.mem.eql(u8, a, "Bool")) return .bool_;
+                if (std.mem.eql(u8, a, "Int")) return .int;
+                const sid = self.sorts.get(a) orelse try self.declareSort(a);
+                return .{ .uninterpreted = sid };
+            },
+            .list => |items| {
+                if (items.len == 3 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "_") and
+                    items[1] == .atom and std.mem.eql(u8, items[1].atom, "BitVec") and items[2] == .atom)
+                {
+                    const w = std.fmt.parseInt(u8, items[2].atom, 10) catch return error.ParseError;
+                    if (w == 0 or w > 64) return error.InvalidWidth;
+                    return .{ .bv = w };
+                }
+                return error.ParseError;
+            },
+        }
+    }
+
+    fn declareFun(self: *SmtLibRunner, name: []const u8, arg_sorts: []const Sort, ret_sort: Sort) SmtLibError!void {
+        if (self.funs.contains(name)) return;
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const args_copy = try self.allocator.dupe(Sort, arg_sorts);
+        errdefer self.allocator.free(args_copy);
+
+        const fid = self.smt.newFuncSymbol();
+        var decl: FunDecl = .{
+            .name = name_copy,
+            .arg_sorts = args_copy,
+            .ret_sort = ret_sort,
+            .func_id = fid,
+        };
+
+        if (arg_sorts.len == 0) {
+            switch (ret_sort) {
+                .bool_ => decl.const_bool = try self.smt.newBoolVar(),
+                .int => {
+                    const lv = try self.smt.newIntVar();
+                    const et = try self.smt.mkEufConst(fid);
+                    try self.smt.registerSharedIntTerm(et, lv);
+                    decl.const_int_var = lv;
+                    decl.const_euf_term = et;
+                },
+                .bv => |w| decl.const_bv = try self.smt.bv.bvVar(name_copy, w),
+                .uninterpreted => decl.const_euf_term = try self.smt.mkEufConst(fid),
+            }
+        }
+
+        const idx = self.fun_list.items.len;
+        try self.fun_list.append(self.allocator, decl);
+        errdefer _ = self.fun_list.pop();
+        try self.funs.put(self.allocator, name_copy, idx);
+    }
+
+    fn intToEufTerm(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!euf_mod.TermId {
+        if (li.euf_term) |et| return et;
+        if (li.isConst()) |c| {
+            if (self.int_const_euf.get(c)) |et| return et;
+            const sym = self.smt.newFuncSymbol();
+            const et = try self.smt.mkEufConst(sym);
+            const lv = try self.smt.newIntVar();
+            try self.smt.registerSharedIntTerm(et, lv);
+            // Fix proxy `lv == c` permanently.
+            const eq_lit = try self.smt.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, c);
+            try self.smt.assertLit(eq_lit);
+            try self.int_const_euf.put(self.allocator, c, et);
+            return et;
+        }
+        // Purify general affine expression `E` into a fresh shared Int proxy variable `p == E`.
+        const sym = self.smt.newFuncSymbol();
+        const et = try self.smt.mkEufConst(sym);
+        const lv = try self.smt.newIntVar();
+        try self.smt.registerSharedIntTerm(et, lv);
+
+        var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+        defer eq_terms.deinit(self.allocator);
+        try eq_terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+        for (li.terms.items) |t| {
+            const nc = expr.checkedSub(0, t.coeff) orelse return error.Overflow;
+            try eq_terms.append(self.allocator, .{ .var_id = t.var_id, .coeff = nc });
+        }
+        const eq_lit = try self.smt.mkLiaEq(eq_terms.items, li.constant);
+        try self.smt.assertLit(eq_lit);
+        return et;
+    }
+
+    fn evalTerm(self: *SmtLibRunner, s: SExpr) SmtLibError!EvalVal {
+        switch (s) {
+            .atom => |a| {
+                if (std.mem.eql(u8, a, "true")) return .{ .bool_ = self.true_lit };
+                if (std.mem.eql(u8, a, "false")) return .{ .bool_ = sat.neg(self.true_lit) };
+
+                // Check let-bindings (innermost first).
+                var idx: usize = self.let_env.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    if (std.mem.eql(u8, self.let_env.items[idx].name, a)) {
+                        return try self.let_env.items[idx].val.clone(self.allocator);
+                    }
+                }
+
+                // Hex `#x...` / Binary `#b...` bit-vector literals.
+                if (a.len >= 3 and a[0] == '#' and (a[1] == 'x' or a[1] == 'b')) {
+                    const is_hex = a[1] == 'x';
+                    const digits = a[2..];
+                    const width_u16: u16 = @intCast(if (is_hex) digits.len * 4 else digits.len);
+                    if (width_u16 == 0 or width_u16 > 64) return error.InvalidWidth;
+                    const val = std.fmt.parseInt(u64, digits, if (is_hex) 16 else 2) catch return error.ParseError;
+                    return .{ .bv = try bv_mod.BvBuilder.bvConst(@intCast(width_u16), val) };
+                }
+
+                // Integer numeral.
+                if (a.len > 0 and a[0] >= '0' and a[0] <= '9') {
+                    const num = std.fmt.parseInt(i128, a, 10) catch return error.ParseError;
+                    return .{ .int = .{ .constant = num } };
+                }
+
+                // Declared 0-arity constant.
+                const fidx = self.funs.get(a) orelse return error.UnknownSymbol;
+                const decl = self.fun_list.items[fidx];
+                if (decl.arg_sorts.len != 0) return error.ArityMismatch;
+                return switch (decl.ret_sort) {
+                    .bool_ => .{ .bool_ = decl.const_bool.? },
+                    .int => blk: {
+                        var li: LinearInt = .{ .euf_term = decl.const_euf_term };
+                        errdefer li.deinit(self.allocator);
+                        try li.terms.append(self.allocator, .{ .var_id = decl.const_int_var.?, .coeff = 1 });
+                        break :blk .{ .int = li };
+                    },
+                    .bv => .{ .bv = decl.const_bv.? },
+                    .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
+                };
+            },
+            .list => |items| {
+                if (items.len == 0) return error.ParseError;
+
+                // Indexed operators `(_ bv<val> <w>)` or `((_ extract hi lo) x)`.
+                if (items[0] == .atom and std.mem.eql(u8, items[0].atom, "_")) {
+                    if (items.len == 3 and items[1] == .atom and items[2] == .atom and
+                        std.mem.startsWith(u8, items[1].atom, "bv"))
+                    {
+                        const val = std.fmt.parseInt(u64, items[1].atom[2..], 10) catch return error.ParseError;
+                        const w = std.fmt.parseInt(u8, items[2].atom, 10) catch return error.ParseError;
+                        return .{ .bv = try bv_mod.BvBuilder.bvConst(w, val) };
+                    }
+                    return error.UnsupportedTerm;
+                }
+
+                if (items[0] == .list) {
+                    return self.evalIndexedOp(items[0].list, items[1..]);
+                }
+
+                const op = items[0].atom;
+                const args = items[1..];
+
+                // `let` bindings
+                if (std.mem.eql(u8, op, "let")) {
+                    if (args.len != 2 or args[0] != .list) return error.ParseError;
+                    const mark = self.let_env.items.len;
+                    defer {
+                        while (self.let_env.items.len > mark) {
+                            var popped = self.let_env.pop().?;
+                            popped.val.deinit(self.allocator);
+                        }
+                    }
+                    // Evaluate all RHS in outer env first (SMT-LIB2 parallel let!).
+                    var evaled: std.ArrayList(struct { name: []const u8, val: EvalVal }) = .empty;
+                    defer {
+                        for (evaled.items) |*e| e.val.deinit(self.allocator);
+                        evaled.deinit(self.allocator);
+                    }
+                    for (args[0].list) |binding| {
+                        if (binding != .list or binding.list.len != 2 or binding.list[0] != .atom) return error.ParseError;
+                        var bv = try self.evalTerm(binding.list[1]);
+                        errdefer bv.deinit(self.allocator);
+                        try evaled.append(self.allocator, .{ .name = binding.list[0].atom, .val = bv });
+                    }
+                    while (evaled.items.len > 0) {
+                        const b = evaled.orderedRemove(0);
+                        try self.let_env.append(self.allocator, .{ .name = b.name, .val = b.val });
+                    }
+                    return self.evalTerm(args[1]);
+                }
+
+                // Boolean connectives
+                if (std.mem.eql(u8, op, "not")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    var a = try self.evalTerm(args[0]);
+                    defer a.deinit(self.allocator);
+                    if (a != .bool_) return error.TypeMismatch;
+                    return .{ .bool_ = sat.neg(a.bool_) };
+                }
+                if (std.mem.eql(u8, op, "and")) {
+                    if (args.len == 0) return .{ .bool_ = self.true_lit };
+                    var acc = try self.evalBool(args[0]);
+                    for (args[1..]) |arg| acc = try self.smt.mkAnd(acc, try self.evalBool(arg));
+                    return .{ .bool_ = acc };
+                }
+                if (std.mem.eql(u8, op, "or")) {
+                    if (args.len == 0) return .{ .bool_ = sat.neg(self.true_lit) };
+                    var acc = try self.evalBool(args[0]);
+                    for (args[1..]) |arg| acc = try self.smt.mkOr(acc, try self.evalBool(arg));
+                    return .{ .bool_ = acc };
+                }
+                if (std.mem.eql(u8, op, "=>")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.evalBool(args[args.len - 1]);
+                    var i: usize = args.len - 1;
+                    while (i > 0) {
+                        i -= 1;
+                        acc = try self.smt.mkOr(sat.neg(try self.evalBool(args[i])), acc);
+                    }
+                    return .{ .bool_ = acc };
+                }
+                if (std.mem.eql(u8, op, "xor")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.evalBool(args[0]);
+                    for (args[1..]) |arg| acc = try self.smt.mkXor(acc, try self.evalBool(arg));
+                    return .{ .bool_ = acc };
+                }
+                if (std.mem.eql(u8, op, "ite")) {
+                    if (args.len != 3) return error.ArityMismatch;
+                    const cond = try self.evalBool(args[0]);
+                    var t = try self.evalTerm(args[1]);
+                    defer t.deinit(self.allocator);
+                    var e = try self.evalTerm(args[2]);
+                    defer e.deinit(self.allocator);
+                    if (!t.sortOf().eql(e.sortOf())) return error.TypeMismatch;
+                    return switch (t) {
+                        .bool_ => .{ .bool_ = try self.smt.mkBoolIte(cond, t.bool_, e.bool_) },
+                        .bv => blk: {
+                            // Bridge SAT literal cond into AIG? Better: create fresh BV var `res` constrained by SAT!
+                            const res = try self.smt.bv.bvFresh(t.bv.width);
+                            const eq_t = try self.smt.blastBvPred(try self.smt.bv.bvEq(res, t.bv));
+                            const eq_e = try self.smt.blastBvPred(try self.smt.bv.bvEq(res, e.bv));
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .bv = res };
+                        },
+                        .int => blk: {
+                            const lv = try self.smt.newIntVar();
+                            var dt = try t.int.clone(self.allocator);
+                            defer dt.deinit(self.allocator);
+                            try dt.terms.append(self.allocator, .{ .var_id = lv, .coeff = -1 });
+                            const eq_t = try self.smt.mkLiaEq(dt.terms.items, expr.checkedSub(0, dt.constant) orelse return error.Overflow);
+                            var de = try e.int.clone(self.allocator);
+                            defer de.deinit(self.allocator);
+                            try de.terms.append(self.allocator, .{ .var_id = lv, .coeff = -1 });
+                            const eq_e = try self.smt.mkLiaEq(de.terms.items, expr.checkedSub(0, de.constant) orelse return error.Overflow);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            var li: LinearInt = .{};
+                            errdefer li.deinit(self.allocator);
+                            try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                            break :blk .{ .int = li };
+                        },
+                        .uf => |tu| blk: {
+                            const sym = self.smt.newFuncSymbol();
+                            const res_t = try self.smt.mkEufConst(sym);
+                            const eq_t = try self.smt.mkEufEq(res_t, tu.term);
+                            const eq_e = try self.smt.mkEufEq(res_t, e.uf.term);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .uf = .{ .sort_id = tu.sort_id, .term = res_t } };
+                        },
+                    };
+                }
+
+                // Polymorphic `=` and `distinct`
+                if (std.mem.eql(u8, op, "=")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var vals = try self.allocator.alloc(EvalVal, args.len);
+                    var built: usize = 0;
+                    defer {
+                        for (vals[0..built]) |*v| v.deinit(self.allocator);
+                        self.allocator.free(vals);
+                    }
+                    for (args, 0..) |a, idx| {
+                        vals[idx] = try self.evalTerm(a);
+                        built = idx + 1;
+                    }
+                    var acc = try self.evalEqPair(&vals[0], &vals[1]);
+                    for (1..args.len - 1) |idx| {
+                        acc = try self.smt.mkAnd(acc, try self.evalEqPair(&vals[idx], &vals[idx + 1]));
+                    }
+                    return .{ .bool_ = acc };
+                }
+                if (std.mem.eql(u8, op, "distinct")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var vals = try self.allocator.alloc(EvalVal, args.len);
+                    var built: usize = 0;
+                    defer {
+                        for (vals[0..built]) |*v| v.deinit(self.allocator);
+                        self.allocator.free(vals);
+                    }
+                    for (args, 0..) |a, idx| {
+                        vals[idx] = try self.evalTerm(a);
+                        built = idx + 1;
+                    }
+                    var acc: ?sat.Lit = null;
+                    for (0..vals.len) |i| {
+                        for (i + 1..vals.len) |j| {
+                            const neq = sat.neg(try self.evalEqPair(&vals[i], &vals[j]));
+                            acc = if (acc) |prev| try self.smt.mkAnd(prev, neq) else neq;
+                        }
+                    }
+                    return .{ .bool_ = acc.? };
+                }
+
+                // LIA arithmetic & comparisons
+                if (std.mem.eql(u8, op, "+")) {
+                    if (args.len == 0) return error.ArityMismatch;
+                    var acc = try self.evalInt(args[0]);
+                    errdefer acc.deinit(self.allocator);
+                    for (args[1..]) |arg| {
+                        var next = try self.evalInt(arg);
+                        defer next.deinit(self.allocator);
+                        try acc.addScaled(self.allocator, &next, 1);
+                    }
+                    return .{ .int = acc };
+                }
+                if (std.mem.eql(u8, op, "-")) {
+                    if (args.len == 0) return error.ArityMismatch;
+                    if (args.len == 1) {
+                        var a = try self.evalInt(args[0]);
+                        defer a.deinit(self.allocator);
+                        var zero: LinearInt = .{};
+                        errdefer zero.deinit(self.allocator);
+                        try zero.addScaled(self.allocator, &a, -1);
+                        return .{ .int = zero };
+                    }
+                    var acc = try self.evalInt(args[0]);
+                    errdefer acc.deinit(self.allocator);
+                    for (args[1..]) |arg| {
+                        var next = try self.evalInt(arg);
+                        defer next.deinit(self.allocator);
+                        try acc.addScaled(self.allocator, &next, -1);
+                    }
+                    return .{ .int = acc };
+                }
+                if (std.mem.eql(u8, op, "*")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.evalInt(args[0]);
+                    errdefer acc.deinit(self.allocator);
+                    for (args[1..]) |arg| {
+                        var next = try self.evalInt(arg);
+                        defer next.deinit(self.allocator);
+                        if (acc.isConst()) |c| {
+                            var res: LinearInt = .{};
+                            errdefer res.deinit(self.allocator);
+                            try res.addScaled(self.allocator, &next, c);
+                            acc.deinit(self.allocator);
+                            acc = res;
+                        } else if (next.isConst()) |c| {
+                            var res: LinearInt = .{};
+                            errdefer res.deinit(self.allocator);
+                            try res.addScaled(self.allocator, &acc, c);
+                            acc.deinit(self.allocator);
+                            acc = res;
+                        } else {
+                            return error.NonLinearInt;
+                        }
+                    }
+                    return .{ .int = acc };
+                }
+                if (std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, "<") or
+                    std.mem.eql(u8, op, ">=") or std.mem.eql(u8, op, ">"))
+                {
+                    if (args.len != 2) return error.ArityMismatch;
+                    var a = try self.evalInt(args[0]);
+                    defer a.deinit(self.allocator);
+                    var b = try self.evalInt(args[1]);
+                    defer b.deinit(self.allocator);
+                    try a.addScaled(self.allocator, &b, -1); // diff = a - b
+                    const rhs = expr.checkedSub(0, a.constant) orelse return error.Overflow;
+                    const lit = if (std.mem.eql(u8, op, "<="))
+                        try self.smt.mkLiaLe(a.terms.items, rhs)
+                    else if (std.mem.eql(u8, op, "<"))
+                        try self.smt.mkLiaLt(a.terms.items, rhs)
+                    else if (std.mem.eql(u8, op, ">="))
+                        try self.smt.mkLiaGe(a.terms.items, rhs)
+                    else
+                        try self.smt.mkLiaGt(a.terms.items, rhs);
+                    return .{ .bool_ = lit };
+                }
+
+                // QF_BV operators
+                if (try self.tryEvalBvOp(op, args)) |bv_eval| return bv_eval;
+
+                // Uninterpreted function application
+                if (self.funs.get(op)) |fidx| {
+                    return self.evalUfApp(fidx, args);
+                }
+
+                return error.UnsupportedTerm;
+            },
+        }
+    }
+
+    fn evalIndexedOp(self: *SmtLibRunner, idx_list: []const SExpr, args: []const SExpr) SmtLibError!EvalVal {
+        if (idx_list.len < 3 or idx_list[0] != .atom or !std.mem.eql(u8, idx_list[0].atom, "_") or idx_list[1] != .atom) {
+            return error.UnsupportedTerm;
+        }
+        const op = idx_list[1].atom;
+        if (std.mem.eql(u8, op, "extract")) {
+            if (idx_list.len != 4 or args.len != 1 or idx_list[2] != .atom or idx_list[3] != .atom) return error.ParseError;
+            const hi = std.fmt.parseInt(u8, idx_list[2].atom, 10) catch return error.ParseError;
+            const lo = std.fmt.parseInt(u8, idx_list[3].atom, 10) catch return error.ParseError;
+            const x = try self.evalBv(args[0]);
+            return .{ .bv = try bv_mod.BvBuilder.bvExtract(x, hi, lo) };
+        }
+        if (std.mem.eql(u8, op, "zero_extend")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const extra = std.fmt.parseInt(u8, idx_list[2].atom, 10) catch return error.ParseError;
+            return .{ .bv = try bv_mod.BvBuilder.bvZeroExt(try self.evalBv(args[0]), extra) };
+        }
+        if (std.mem.eql(u8, op, "sign_extend")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const extra = std.fmt.parseInt(u8, idx_list[2].atom, 10) catch return error.ParseError;
+            return .{ .bv = try bv_mod.BvBuilder.bvSignExt(try self.evalBv(args[0]), extra) };
+        }
+        return error.UnsupportedTerm;
+    }
+
+    fn tryEvalBvOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!?EvalVal {
+        if (std.mem.eql(u8, op, "bvnot")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .bv = self.smt.bv.bvNot(try self.evalBv(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "bvneg")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvNeg(try self.evalBv(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "concat")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try bv_mod.BvBuilder.bvConcat(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvadd")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvAdd(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvsub")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvSub(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvmul")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvMul(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvudiv")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvUdiv(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvurem")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvUrem(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvand")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvAnd(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvor")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvOr(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvxor")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvXor(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvshl")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvShl(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvlshr")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvLshr(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvashr")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bv = try self.smt.bv.bvAshr(try self.evalBv(args[0]), try self.evalBv(args[1])) };
+        }
+        if (std.mem.eql(u8, op, "bvult")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvUlt(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvule")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvUle(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvugt")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvUgt(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvuge")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvUge(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvslt")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvSlt(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvsle")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvSle(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvsgt")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvSgt(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        if (std.mem.eql(u8, op, "bvsge")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .bool_ = try self.smt.blastBvPred(try self.smt.bv.bvSge(try self.evalBv(args[0]), try self.evalBv(args[1]))) };
+        }
+        return null;
+    }
+
+    fn evalUfApp(self: *SmtLibRunner, fidx: usize, args: []const SExpr) SmtLibError!EvalVal {
+        const decl = self.fun_list.items[fidx];
+        if (args.len != decl.arg_sorts.len) return error.ArityMismatch;
+
+        const euf_args = try self.allocator.alloc(euf_mod.TermId, args.len);
+        defer self.allocator.free(euf_args);
+
+        for (args, decl.arg_sorts, 0..) |arg, expected_sort, idx| {
+            var v = try self.evalTerm(arg);
+            defer v.deinit(self.allocator);
+            if (!v.sortOf().eql(expected_sort)) return error.TypeMismatch;
+            euf_args[idx] = switch (v) {
+                .uf => |u| u.term,
+                .int => |*li| try self.intToEufTerm(li),
+                else => return error.UnsupportedTerm,
+            };
+        }
+
+        const app_term = try self.smt.mkEufApp(decl.func_id, euf_args);
+        return switch (decl.ret_sort) {
+            .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = app_term } },
+            .bool_ => .{ .bool_ = try self.smt.mkEufEq(app_term, self.bool_true_euf) },
+            .int => blk: {
+                const lv = self.smt.euf_to_lia_var.get(app_term) orelse blk2: {
+                    const fresh = try self.smt.newIntVar();
+                    try self.smt.registerSharedIntTerm(app_term, fresh);
+                    break :blk2 fresh;
+                };
+                var li: LinearInt = .{ .euf_term = app_term };
+                errdefer li.deinit(self.allocator);
+                try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                break :blk .{ .int = li };
+            },
+            .bv => error.UnsupportedTerm,
+        };
+    }
+
+    fn evalEqPair(self: *SmtLibRunner, a: *const EvalVal, b: *const EvalVal) SmtLibError!sat.Lit {
+        if (!a.sortOf().eql(b.sortOf())) return error.TypeMismatch;
+        return switch (a.*) {
+            .bool_ => |la| try self.smt.mkIff(la, b.bool_),
+            .uf => |ua| try self.smt.mkEufEq(ua.term, b.uf.term),
+            .bv => |ba| try self.smt.blastBvPred(try self.smt.bv.bvEq(ba, b.bv)),
+            .int => |*ia| blk: {
+                var diff = try ia.clone(self.allocator);
+                defer diff.deinit(self.allocator);
+                try diff.addScaled(self.allocator, &b.int, -1);
+                const rhs = expr.checkedSub(0, diff.constant) orelse return error.Overflow;
+                const lia_eq = try self.smt.mkLiaEq(diff.terms.items, rhs);
+                // If both sides are EUF-tracked shared Int terms, link EUF equality <=> LIA equality!
+                if (ia.euf_term != null and b.int.euf_term != null) {
+                    const euf_eq = try self.smt.mkEufEq(ia.euf_term.?, b.int.euf_term.?);
+                    try self.smt.assertClause(&.{ sat.neg(euf_eq), lia_eq });
+                    try self.smt.assertClause(&.{ sat.neg(lia_eq), euf_eq });
+                }
+                break :blk lia_eq;
+            },
+        };
+    }
+
+    fn evalBool(self: *SmtLibRunner, s: SExpr) SmtLibError!sat.Lit {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .bool_) return error.TypeMismatch;
+        return v.bool_;
+    }
+
+    fn evalInt(self: *SmtLibRunner, s: SExpr) SmtLibError!LinearInt {
+        var v = try self.evalTerm(s);
+        if (v != .int) {
+            v.deinit(self.allocator);
+            return error.TypeMismatch;
+        }
+        return v.int;
+    }
+
+    fn evalBv(self: *SmtLibRunner, s: SExpr) SmtLibError!bv_mod.BvVal {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .bv) return error.TypeMismatch;
+        return v.bv;
+    }
+
+    fn writeModel(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
+        try writer.writeAll("(model\n");
+        for (self.fun_list.items) |decl| {
+            if (decl.arg_sorts.len != 0) continue;
+            switch (decl.ret_sort) {
+                .bool_ => {
+                    const val = self.smt.getBoolValue(decl.const_bool.?);
+                    try writer.print("  (define-fun {s} () Bool {s})\n", .{ decl.name, if (val) "true" else "false" });
+                },
+                .int => {
+                    const val = self.smt.getIntValue(decl.const_int_var.?);
+                    if (val < 0) {
+                        try writer.print("  (define-fun {s} () Int (- {d}))\n", .{ decl.name, expr.absU128(val) });
+                    } else {
+                        try writer.print("  (define-fun {s} () Int {d})\n", .{ decl.name, val });
+                    }
+                },
+                .bv => |w| {
+                    const val = self.smt.getBvValue(decl.const_bv.?);
+                    try writer.print("  (define-fun {s} () (_ BitVec {d}) (_ bv{d} {d}))\n", .{ decl.name, w, val, w });
+                },
+                .uninterpreted => |sid| {
+                    const rep = self.smt.getEufRep(decl.const_euf_term.?);
+                    try writer.print("  (define-fun {s} () {s} {s}!val!{d})\n", .{
+                        decl.name,
+                        self.sort_names.items[sid],
+                        self.sort_names.items[sid],
+                        rep,
+                    });
+                },
+            }
+        }
+        try writer.writeAll(")\n");
+    }
+};

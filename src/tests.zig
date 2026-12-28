@@ -8,6 +8,11 @@ const proof = @import("proof.zig");
 const lia = @import("lia.zig");
 const ilp = @import("ilp.zig");
 const compiler = @import("compiler.zig");
+const sat = @import("sat.zig");
+const euf = @import("euf.zig");
+const bv = @import("bv.zig");
+const smt = @import("smt.zig");
+const smtlib = @import("smtlib.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -946,6 +951,594 @@ test "oom: compiler helpers exhaustive allocation failure safety" {
             });
             defer inj.deinit();
             try testing.expect(inj == .injective);
+        }
+    }.run, .{});
+}
+
+// ===========================================================================
+// Phase 2 Tests: CDCL SAT, EUF Proof Forest, QF_BV AIG, CDCL(T)/Nelson-Oppen,
+// SMT-LIB2 Parser/Runner, Randomized Differential Fuzzing & Exhaustive OOM
+// ===========================================================================
+
+fn addPhpClauses(solver: *sat.SatSolver, pigeons: u32, holes: u32) !void {
+    // Variable p*holes + h means pigeon p is in hole h.
+    for (0..pigeons) |p| {
+        var row: std.ArrayList(sat.Lit) = .empty;
+        defer row.deinit(solver.allocator);
+        for (0..holes) |h| {
+            try row.append(solver.allocator, sat.posLit(@intCast(p * holes + h)));
+        }
+        try solver.addClause(row.items);
+    }
+    for (0..holes) |h| {
+        for (0..pigeons) |p1| {
+            for (p1 + 1..pigeons) |p2| {
+                try solver.addBinary(
+                    sat.negLit(@intCast(p1 * holes + h)),
+                    sat.negLit(@intCast(p2 * holes + h)),
+                );
+            }
+        }
+    }
+}
+
+test "sat: PHP(5,4) UNSAT with DRAT/RUP proof verified by ProofChecker" {
+    const gpa = testing.allocator;
+    var solver = sat.SatSolver.initWithProofLog(gpa);
+    defer solver.deinit();
+
+    try addPhpClauses(&solver, 5, 4);
+    const res = try solver.solve();
+    try testing.expectEqual(sat.SolveResult.unsat, res);
+
+    var rup_cert = try solver.buildRupProof(gpa);
+    defer rup_cert.deinit(gpa);
+    try testing.expect(try ProofChecker.verifyChecked(gpa, solver.rupProblem(), rup_cert));
+}
+
+test "sat: incremental push/pop and assumptions" {
+    const gpa = testing.allocator;
+    var solver = sat.SatSolver.init(gpa);
+    defer solver.deinit();
+
+    const a = sat.posLit(try solver.newVar());
+    const b = sat.posLit(try solver.newVar());
+    const c = sat.posLit(try solver.newVar());
+
+    // Base: (a | b) & (~a | c)
+    try solver.addBinary(a, b);
+    try solver.addBinary(sat.neg(a), c);
+    try testing.expectEqual(sat.SolveResult.sat, try solver.solve());
+
+    // Assumptions: a=T, c=F => UNSAT, but solver remains SAT without them.
+    try testing.expectEqual(sat.SolveResult.unsat, try solver.solveWithAssumptions(&.{ a, sat.neg(c) }));
+    try testing.expectEqual(sat.SolveResult.sat, try solver.solve());
+
+    // Scoped push/pop:
+    try solver.push();
+    try solver.addUnit(sat.neg(b));
+    try solver.addUnit(sat.neg(c));
+    try testing.expectEqual(sat.SolveResult.unsat, try solver.solve());
+    try solver.pop();
+
+    // After pop, base formula is SAT again!
+    try testing.expectEqual(sat.SolveResult.sat, try solver.solve());
+    try testing.expectEqual(sat.SolveResult.sat, try solver.solveWithAssumptions(&.{ sat.neg(a), b }));
+}
+
+test "sat: randomized 3-SAT differential fuzzing vs brute force + RUP proof verification" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe_1234_5678);
+    const rng = prng.random();
+
+    const n_vars: u32 = 10;
+    const n_clauses: usize = 43; // right at the 4.26 phase-transition threshold!
+
+    var sat_count: usize = 0;
+    var unsat_count: usize = 0;
+
+    for (0..40) |_| {
+        var clauses: [n_clauses][3]sat.Lit = undefined;
+        var solver = sat.SatSolver.initWithProofLog(gpa);
+        defer solver.deinit();
+
+        for (0..n_clauses) |ci| {
+            for (0..3) |ki| {
+                const v = rng.uintLessThan(u32, n_vars);
+                const sign = rng.boolean();
+                clauses[ci][ki] = sat.litFromSign(v, sign);
+            }
+            try solver.addClause(&clauses[ci]);
+        }
+
+        const res = try solver.solve();
+        // Brute-force ground truth over 2^10 = 1024 assignments.
+        var brute_sat = false;
+        for (0..(@as(usize, 1) << n_vars)) |mask| {
+            var all_ok = true;
+            for (clauses) |cl| {
+                var c_sat = false;
+                for (cl) |l| {
+                    const bit = (mask & (@as(usize, 1) << @intCast(sat.varOf(l)))) != 0;
+                    if (bit != sat.isNeg(l)) {
+                        c_sat = true;
+                        break;
+                    }
+                }
+                if (!c_sat) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                brute_sat = true;
+                break;
+            }
+        }
+
+        if (brute_sat) {
+            try testing.expectEqual(sat.SolveResult.sat, res);
+            sat_count += 1;
+            // Verify SAT model satisfies every clause!
+            for (clauses) |cl| {
+                var c_sat = false;
+                for (cl) |l| {
+                    if (solver.litVal(l) == .true_) {
+                        c_sat = true;
+                        break;
+                    }
+                }
+                try testing.expect(c_sat);
+            }
+        } else {
+            try testing.expectEqual(sat.SolveResult.unsat, res);
+            unsat_count += 1;
+            // Independently verify DRAT/RUP proof!
+            var rup = try solver.buildRupProof(gpa);
+            defer rup.deinit(gpa);
+            try testing.expect(try ProofChecker.verifyChecked(gpa, solver.rupProblem(), rup));
+        }
+    }
+    try testing.expect(sat_count > 0 and unsat_count > 0);
+}
+
+test "euf: congruence closure, backtrack undo, minimal LCA explanation, and ProofChecker export" {
+    const gpa = testing.allocator;
+    var solver = euf.EufSolver.init(gpa);
+    defer solver.deinit();
+
+    const a = try solver.mkConst(1);
+    const b = try solver.mkConst(2);
+    const c = try solver.mkConst(3);
+    const d = try solver.mkConst(4);
+    const ga = try solver.mkApp(10, &.{a});
+    const gb = try solver.mkApp(10, &.{b});
+    const f_a_ga = try solver.mkApp(20, &.{ a, ga });
+    const f_c_gb = try solver.mkApp(20, &.{ c, gb });
+
+    // Level 1: a == b (lit 0)
+    try testing.expectEqual(@as(?[]const sat.Lit, null), try solver.assertEq(a, b, sat.posLit(0), 1));
+    try testing.expect(solver.areEqual(ga, gb));
+    try testing.expect(!solver.areEqual(f_a_ga, f_c_gb));
+
+    // Level 2: b == c (lit 2), unrelated d == c? No, test unrelated merge stays out of minimal explanation!
+    try testing.expectEqual(@as(?[]const sat.Lit, null), try solver.assertEq(b, c, sat.posLit(1), 2));
+    try testing.expect(solver.areEqual(f_a_ga, f_c_gb));
+
+    // Level 3: unrelated merge a == d (lit 4) — MUST NOT appear in explanation of f(a, g(a)) == f(c, g(b))!
+    try testing.expectEqual(@as(?[]const sat.Lit, null), try solver.assertEq(a, d, sat.posLit(2), 3));
+    const conflict = (try solver.assertNeq(f_a_ga, f_c_gb, sat.posLit(3), 3)).?;
+    // Minimal conflict contains ONLY ~lit3, ~lit0, ~lit1 (3 literals, NOT lit2!).
+    try testing.expectEqual(@as(usize, 3), conflict.len);
+
+    // Export Congruence ProofCertificate and independently verify with ProofChecker!
+    var eq_map: std.AutoHashMapUnmanaged(sat.Lit, u32) = .empty;
+    defer eq_map.deinit(gpa);
+    try eq_map.put(gpa, sat.posLit(0), 0);
+    try eq_map.put(gpa, sat.posLit(1), 1);
+
+    var cert = try solver.buildCongruenceCert(gpa, f_a_ga, f_c_gb, &eq_map);
+    defer cert.deinit(gpa);
+    const apps = try solver.snapshotAppNodes(gpa);
+    defer gpa.free(apps);
+    const eqs = [_]proof.EqPair{ .{ .lhs = a, .rhs = b }, .{ .lhs = b, .rhs = c } };
+    const prob: proof.Problem = .{
+        .equalities = &eqs,
+        .disequality = .{ .lhs = f_a_ga, .rhs = f_c_gb },
+        .app_nodes = apps,
+    };
+    try testing.expect(try ProofChecker.verifyChecked(gpa, prob, cert));
+
+    // Backtrack to level 1: b==c and a==d undone, a==b and g(a)==g(b) preserved!
+    solver.backtrack(1);
+    try testing.expect(solver.areEqual(a, b));
+    try testing.expect(solver.areEqual(ga, gb));
+    try testing.expect(!solver.areEqual(b, c));
+    try testing.expect(!solver.areEqual(f_a_ga, f_c_gb));
+    try testing.expect(!solver.areEqual(a, d));
+}
+
+test "bv: bit-exact BF16 packing, Hacker's Delight identities, and udiv/urem verification" {
+    const gpa = testing.allocator;
+
+    // 1. Hacker's Delight 32-bit identity: `(x ^ y) + 2*(x & y) == x + y` for ALL u32!
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const x = try bvb.bvVar("x", 32);
+        const y = try bvb.bvVar("y", 32);
+        const lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvShl(try bvb.bvAnd(x, y), try bv.BvBuilder.bvConst(32, 1)));
+        const rhs = try bvb.bvAdd(x, y);
+        const neq = try bvb.bvNe(lhs, rhs);
+        try bvb.aig.assertTrue(&s, neq);
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+    }
+
+    // 2. BF16 bit-packing / unpacking roundtrip across all 16-bit patterns:
+    // pack(sign[1], exp[8], mant[7]) -> extract fields -> repack == original!
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const bits = try bvb.bvVar("bf16", 16);
+        const sign = try bv.BvBuilder.bvExtract(bits, 15, 15);
+        const exp_f = try bv.BvBuilder.bvExtract(bits, 14, 7);
+        const mant = try bv.BvBuilder.bvExtract(bits, 6, 0);
+        // Also verify shift+mask extraction matches `extract`!
+        const exp_via_shift = try bv.BvBuilder.bvExtract(
+            try bvb.bvAnd(try bvb.bvLshr(bits, try bv.BvBuilder.bvConst(16, 7)), try bv.BvBuilder.bvConst(16, 0xFF)),
+            7,
+            0,
+        );
+        const repacked = try bv.BvBuilder.bvConcat(try bv.BvBuilder.bvConcat(sign, exp_via_shift), mant);
+        const ok1 = try bvb.bvEq(exp_f, exp_via_shift);
+        const ok2 = try bvb.bvEq(repacked, bits);
+        const bad = bv.aigNot(try bvb.aig.mkAnd(ok1, ok2));
+        try bvb.aig.assertTrue(&s, bad);
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+    }
+
+    // 3. Exact unsigned division & remainder identity for ALL 8-bit (a, b):
+    // (b != 0) => (udiv(a, b) * b + urem(a, b) == a) & (urem(a, b) < b)
+    // AND (b == 0) => (udiv(a, 0) == 0xFF) & (urem(a, 0) == a)
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const a = try bvb.bvVar("a", 8);
+        const b = try bvb.bvVar("b", 8);
+        const q = try bvb.bvUdiv(a, b);
+        const r = try bvb.bvUrem(a, b);
+
+        const b_zero = try bvb.bvEq(b, try bv.BvBuilder.bvConst(8, 0));
+        const nz_ok = try bvb.aig.mkAnd(
+            try bvb.bvEq(try bvb.bvAdd(try bvb.bvMul(q, b), r), a),
+            try bvb.bvUlt(r, b),
+        );
+        const z_ok = try bvb.aig.mkAnd(
+            try bvb.bvEq(q, try bv.BvBuilder.bvConst(8, 0xFF)),
+            try bvb.bvEq(r, a),
+        );
+        const prop = try bvb.aig.mkIte(b_zero, z_ok, nz_ok);
+        try bvb.aig.assertTrue(&s, bv.aigNot(prop));
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+    }
+
+    // 4. Signed vs unsigned comparison & arithmetic right shift model extraction.
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const x = try bvb.bvVar("x", 8);
+        // Find x such that x <s 0 (signed negative) and (x >>a 2) == 0xFC (-4), i.e., x in [-16, -13].
+        const neg_x = try bvb.bvSlt(x, try bv.BvBuilder.bvConst(8, 0));
+        const shifted = try bvb.bvAshr(x, try bv.BvBuilder.bvConst(8, 2));
+        const eq_m4 = try bvb.bvEq(shifted, try bv.BvBuilder.bvConst(8, 0xFC));
+        try bvb.aig.assertTrue(&s, try bvb.aig.mkAnd(neg_x, eq_m4));
+        try testing.expectEqual(sat.SolveResult.sat, try s.solve());
+        const xv: u8 = @intCast(bvb.evalModel(&s, x));
+        const xs: i8 = @bitCast(xv);
+        try testing.expect(xs < 0);
+        try testing.expectEqual(@as(i8, -4), xs >> 2);
+    }
+}
+
+test "smt: CDCL(T) QF_UF, QF_LIA, and Nelson-Oppen QF_UFLIA (including 3-pigeonhole)" {
+    const gpa = testing.allocator;
+
+    // 1. QF_UFLIA LIA -> EUF entailment: x <= y & y <= x & f(x) != f(y) => UNSAT!
+    {
+        var solver = try smt.SmtSolver.init(gpa);
+        defer solver.deinit();
+
+        const f_sym = solver.newFuncSymbol();
+        const x_sym = solver.newFuncSymbol();
+        const y_sym = solver.newFuncSymbol();
+        const vx = try solver.newIntVar();
+        const vy = try solver.newIntVar();
+        const ex = try solver.mkEufConst(x_sym);
+        const ey = try solver.mkEufConst(y_sym);
+        try solver.registerSharedIntTerm(ex, vx);
+        try solver.registerSharedIntTerm(ey, vy);
+
+        const fx = try solver.mkEufApp(f_sym, &.{ex});
+        const fy = try solver.mkEufApp(f_sym, &.{ey});
+
+        const le_xy = try solver.mkLiaLe(&.{ .{ .var_id = vx, .coeff = 1 }, .{ .var_id = vy, .coeff = -1 } }, 0);
+        const le_yx = try solver.mkLiaLe(&.{ .{ .var_id = vy, .coeff = 1 }, .{ .var_id = vx, .coeff = -1 } }, 0);
+        const eq_f = try solver.mkEufEq(fx, fy);
+
+        try solver.assertLit(le_xy);
+        try solver.assertLit(le_yx);
+        try solver.assertLit(sat.neg(eq_f));
+
+        try testing.expectEqual(sat.SolveResult.unsat, try solver.checkSat());
+    }
+
+    // 2. QF_UFLIA SAT requiring disequal integer model: x <= y & f(x) != f(y) => SAT with x < y!
+    {
+        var solver = try smt.SmtSolver.init(gpa);
+        defer solver.deinit();
+
+        const f_sym = solver.newFuncSymbol();
+        const vx = try solver.newIntVar();
+        const vy = try solver.newIntVar();
+        const ex = try solver.mkEufConst(solver.newFuncSymbol());
+        const ey = try solver.mkEufConst(solver.newFuncSymbol());
+        try solver.registerSharedIntTerm(ex, vx);
+        try solver.registerSharedIntTerm(ey, vy);
+
+        const fx = try solver.mkEufApp(f_sym, &.{ex});
+        const fy = try solver.mkEufApp(f_sym, &.{ey});
+
+        try solver.assertLit(try solver.mkLiaLe(&.{ .{ .var_id = vx, .coeff = 1 }, .{ .var_id = vy, .coeff = -1 } }, 0));
+        try solver.assertLit(sat.neg(try solver.mkEufEq(fx, fy)));
+
+        try testing.expectEqual(sat.SolveResult.sat, try solver.checkSat());
+        try testing.expect(solver.getIntValue(vx) < solver.getIntValue(vy));
+    }
+
+    // 3. QF_UFLIA 3-pigeonhole via Nelson-Oppen splitting-on-demand:
+    // 0 <= x,y,z <= 1 and f(x), f(y), f(z) pairwise distinct => UNSAT!
+    {
+        var solver = try smt.SmtSolver.init(gpa);
+        defer solver.deinit();
+
+        const f_sym = solver.newFuncSymbol();
+        var v_ids: [3]u32 = undefined;
+        var f_terms: [3]euf.TermId = undefined;
+        for (0..3) |idx| {
+            v_ids[idx] = try solver.newIntVar();
+            const et = try solver.mkEufConst(solver.newFuncSymbol());
+            try solver.registerSharedIntTerm(et, v_ids[idx]);
+            f_terms[idx] = try solver.mkEufApp(f_sym, &.{et});
+            try solver.assertLit(try solver.mkLiaGe(&.{.{ .var_id = v_ids[idx], .coeff = 1 }}, 0));
+            try solver.assertLit(try solver.mkLiaLe(&.{.{ .var_id = v_ids[idx], .coeff = 1 }}, 1));
+        }
+        try solver.assertLit(sat.neg(try solver.mkEufEq(f_terms[0], f_terms[1])));
+        try solver.assertLit(sat.neg(try solver.mkEufEq(f_terms[1], f_terms[2])));
+        try solver.assertLit(sat.neg(try solver.mkEufEq(f_terms[0], f_terms[2])));
+
+        try testing.expectEqual(sat.SolveResult.unsat, try solver.checkSat());
+    }
+}
+
+test "smtlib: end-to-end SMT-LIB2 scripts for QF_UF, QF_LIA, QF_BV, QF_UFLIA, push/pop & get-model" {
+    const gpa = testing.allocator;
+
+    // 1. QF_UF with push/pop
+    {
+        const script =
+            \\(set-logic QF_UF)
+            \\(declare-sort U 0)
+            \\(declare-const a U)
+            \\(declare-const b U)
+            \\(declare-const c U)
+            \\(declare-fun f (U) U)
+            \\(assert (or (= a b) (= a c)))
+            \\(assert (= (f b) (f c)))
+            \\(push 1)
+            \\(assert (distinct (f a) (f b)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat)
+            \\(get-model)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "unsat\nsat\n(model\n"));
+    }
+
+    // 2. QF_LIA disjunctive puzzle + let + model
+    {
+        const script =
+            \\(set-logic QF_LIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (let ((s (+ x y))) (and (= s 10) (or (<= x 2) (>= x 7)) (<= y 4))))
+            \\(check-sat)
+            \\(get-model)
+        ;
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        const W = struct {
+            a: Allocator,
+            l: *std.ArrayList(u8),
+            pub fn writeAll(self: *@This(), b: []const u8) !void {
+                try self.l.appendSlice(self.a, b);
+            }
+            pub fn print(self: *@This(), comptime f: []const u8, args: anytype) !void {
+                const s = try std.fmt.allocPrint(self.a, f, args);
+                defer self.a.free(s);
+                try self.l.appendSlice(self.a, s);
+            }
+        };
+        var w: W = .{ .a = gpa, .l = &buf };
+        try runner.run(script, &w);
+        try testing.expectEqual(sat.SolveResult.sat, runner.lastResult().?);
+        try testing.expect(std.mem.startsWith(u8, buf.items, "sat\n(model\n"));
+    }
+
+    // 3. QF_BV bit-twiddling proof via SMT-LIB2
+    {
+        const script =
+            \\(set-logic QF_BV)
+            \\(declare-const x (_ BitVec 16))
+            \\(declare-const y (_ BitVec 16))
+            \\; Prove De Morgan + rotate-equiv identity:
+            \\(assert (distinct (bvnot (bvor x y)) (bvand (bvnot x) (bvnot y))))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 4. QF_UFLIA EUF + LIA combination
+    {
+        const script =
+            \\(set-logic QF_UFLIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(declare-fun f (Int) Int)
+            \\(assert (= (+ x 1) (+ y 1)))
+            \\(assert (> (f x) (+ (f y) 0)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "bv: randomized differential fuzzing against native u8/i8 arithmetic" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xdead_beef_9876_5432);
+    const rng = prng.random();
+
+    for (0..32) |_| {
+        const a_u8: u8 = rng.int(u8);
+        const b_u8: u8 = rng.int(u8);
+        const sh_u8: u8 = rng.uintLessThan(u8, 12); // exercises both < 8 and >= 8 overflow shift!
+        const a_i8: i8 = @bitCast(a_u8);
+        const b_i8: i8 = @bitCast(b_u8);
+
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        // Use symbolic BV vars constrained to (a_u8, b_u8, sh_u8) so circuits are actually bit-blasted!
+        const va = try bvb.bvVar("a", 8);
+        const vb = try bvb.bvVar("b", 8);
+        const vsh = try bvb.bvVar("sh", 8);
+        try bvb.aig.assertTrue(&s, try bvb.bvEq(va, try bv.BvBuilder.bvConst(8, a_u8)));
+        try bvb.aig.assertTrue(&s, try bvb.bvEq(vb, try bv.BvBuilder.bvConst(8, b_u8)));
+        try bvb.aig.assertTrue(&s, try bvb.bvEq(vsh, try bv.BvBuilder.bvConst(8, sh_u8)));
+
+        const r_add = try bvb.bvAdd(va, vb);
+        const r_sub = try bvb.bvSub(va, vb);
+        const r_mul = try bvb.bvMul(va, vb);
+        const r_udiv = try bvb.bvUdiv(va, vb);
+        const r_urem = try bvb.bvUrem(va, vb);
+        const r_shl = try bvb.bvShl(va, vsh);
+        const r_lshr = try bvb.bvLshr(va, vsh);
+        const r_ashr = try bvb.bvAshr(va, vsh);
+        const r_ult = try bvb.bvUlt(va, vb);
+        const r_slt = try bvb.bvSlt(va, vb);
+
+        // Force blasting of all outputs into SAT.
+        const out_all = [_]bv.BvVal{ r_add, r_sub, r_mul, r_udiv, r_urem, r_shl, r_lshr, r_ashr };
+        for (out_all) |ov| {
+            for (0..ov.width) |bit| _ = try bvb.aig.blastToSat(&s, ov.bits[bit]);
+        }
+        _ = try bvb.aig.blastToSat(&s, r_ult);
+        _ = try bvb.aig.blastToSat(&s, r_slt);
+
+        try testing.expectEqual(sat.SolveResult.sat, try s.solve());
+
+        try testing.expectEqual(@as(u64, a_u8 +% b_u8), bvb.evalModel(&s, r_add));
+        try testing.expectEqual(@as(u64, a_u8 -% b_u8), bvb.evalModel(&s, r_sub));
+        try testing.expectEqual(@as(u64, a_u8 *% b_u8), bvb.evalModel(&s, r_mul));
+        const exp_q: u8 = if (b_u8 == 0) 0xFF else a_u8 / b_u8;
+        const exp_r: u8 = if (b_u8 == 0) a_u8 else a_u8 % b_u8;
+        try testing.expectEqual(@as(u64, exp_q), bvb.evalModel(&s, r_udiv));
+        try testing.expectEqual(@as(u64, exp_r), bvb.evalModel(&s, r_urem));
+        const exp_shl: u8 = if (sh_u8 >= 8) 0 else a_u8 << @intCast(sh_u8);
+        const exp_lshr: u8 = if (sh_u8 >= 8) 0 else a_u8 >> @intCast(sh_u8);
+        const exp_ashr: u8 = @bitCast(if (sh_u8 >= 8) (if (a_i8 < 0) @as(i8, -1) else @as(i8, 0)) else (a_i8 >> @intCast(sh_u8)));
+        try testing.expectEqual(@as(u64, exp_shl), bvb.evalModel(&s, r_shl));
+        try testing.expectEqual(@as(u64, exp_lshr), bvb.evalModel(&s, r_lshr));
+        try testing.expectEqual(@as(u64, exp_ashr), bvb.evalModel(&s, r_ashr));
+        try testing.expectEqual(a_u8 < b_u8, bvb.aig.evalLit(&s, r_ult));
+        try testing.expectEqual(a_i8 < b_i8, bvb.aig.evalLit(&s, r_slt));
+    }
+}
+
+test "oom: sat + RUP proof checker exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var solver = sat.SatSolver.initWithProofLog(allocator);
+            defer solver.deinit();
+            try addPhpClauses(&solver, 3, 2);
+            try testing.expectEqual(sat.SolveResult.unsat, try solver.solve());
+            var cert = try solver.buildRupProof(allocator);
+            defer cert.deinit(allocator);
+            try testing.expect(try ProofChecker.verifyChecked(allocator, solver.rupProblem(), cert));
+        }
+    }.run, .{});
+}
+
+test "oom: euf + bv + smt + smtlib exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // EUF + backtrack
+            var es = euf.EufSolver.init(allocator);
+            defer es.deinit();
+            const a = try es.mkConst(1);
+            const b = try es.mkConst(2);
+            const fa = try es.mkApp(10, &.{a});
+            const fb = try es.mkApp(10, &.{b});
+            _ = try es.assertEq(a, b, sat.posLit(0), 1);
+            _ = try es.assertNeq(fa, fb, sat.posLit(1), 2);
+            es.backtrack(0);
+
+            // QF_BV + SMT-LIB2 runner
+            const script =
+                \\(set-logic QF_BV)
+                \\(declare-const x (_ BitVec 8))
+                \\(assert (= (bvadd x #x01) #x00))
+                \\(check-sat)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n", out);
+
+            // QF_UFLIA via SMT-LIB2 runner
+            const uflia_script =
+                \\(set-logic QF_UFLIA)
+                \\(declare-const x Int)
+                \\(declare-const y Int)
+                \\(declare-fun f (Int) Int)
+                \\(assert (<= x y))
+                \\(assert (<= y x))
+                \\(assert (distinct (f x) (f y)))
+                \\(check-sat)
+            ;
+            const out2 = try smtlib.SmtLibRunner.runToString(allocator, uflia_script);
+            defer allocator.free(out2);
+            try testing.expectEqualStrings("unsat\n", out2);
         }
     }.run, .{});
 }

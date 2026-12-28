@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const expr = @import("expr.zig");
 const lia_mod = @import("lia.zig");
+const nlsat_mod = @import("nlsat.zig");
 
 pub const VarId = u32;
 pub const Error = Allocator.Error || lia_mod.Error || error{
@@ -721,13 +722,19 @@ pub const SturmCad = struct {
         }
         const d = trimDegree(coeffs);
         if (d == 0) return chain;
-        try chain.append(allocator, try allocator.dupe(f64, coeffs[0..d]));
+        {
+            const p0 = try allocator.dupe(f64, coeffs[0..d]);
+            errdefer allocator.free(p0);
+            try chain.append(allocator, p0);
+        }
         if (d == 1) return chain;
 
-        const p1 = try allocator.alloc(f64, d - 1);
-        errdefer allocator.free(p1);
-        for (1..d) |i| p1[i - 1] = coeffs[i] * @as(f64, @floatFromInt(i));
-        try chain.append(allocator, p1);
+        {
+            const p1 = try allocator.alloc(f64, d - 1);
+            errdefer allocator.free(p1);
+            for (1..d) |i| p1[i - 1] = coeffs[i] * @as(f64, @floatFromInt(i));
+            try chain.append(allocator, p1);
+        }
 
         while (true) {
             const prev2 = chain.items[chain.items.len - 2];
@@ -741,6 +748,7 @@ pub const SturmCad = struct {
                 allocator.free(nrem);
                 break;
             }
+            errdefer allocator.free(nrem);
             try chain.append(allocator, nrem);
         }
         return chain;
@@ -981,6 +989,10 @@ pub const NraSolver = struct {
         const w = try self.addVar(w_lo, w_hi);
         try self.prods.append(self.allocator, .{ .prod = w, .lhs = x, .rhs = y });
         return w;
+    }
+
+    pub fn isProdVarPublic(self: *const NraSolver, v: VarId) bool {
+        return self.isProdVar(v);
     }
 
     fn isProdVar(self: *const NraSolver, v: VarId) bool {
@@ -1291,6 +1303,214 @@ pub const NraSolver = struct {
         return mv;
     }
 
+    /// Solves using only interval contractors + 1D Sturm-CAD + interval Branch-and-Bound
+    /// (Phase 7 baseline preserved for head-to-head benchmarking & high-arity fallback).
+    pub fn solveIntervalOnly(self: *const NraSolver) Allocator.Error!Result {
+        const n = self.vars.items.len;
+        if (n == 0) return .{ .sat = try self.allocator.alloc(f64, 0) };
+        const lo = try self.allocator.alloc(f64, n);
+        defer self.allocator.free(lo);
+        const hi = try self.allocator.alloc(f64, n);
+        defer self.allocator.free(hi);
+        for (self.vars.items, 0..) |b, i| {
+            lo[i] = b.lo;
+            hi[i] = b.hi;
+        }
+        if (!self.tighten(lo, hi)) return .unsat;
+
+        var primary_count: usize = 0;
+        var primary_v: usize = 0;
+        for (0..n) |i| {
+            if (!self.isProdVar(@intCast(i))) {
+                primary_count += 1;
+                primary_v = i;
+            }
+        }
+        if (primary_count == 1 and self.polys.items.len > 0) {
+            var p_slices = try self.allocator.alloc([]const f64, self.polys.items.len);
+            defer self.allocator.free(p_slices);
+            for (self.polys.items, 0..) |pa, k| p_slices[k] = pa.coeffs;
+            const samples = try SturmCad.cadSamplePoints(self.allocator, p_slices, lo[primary_v], hi[primary_v]);
+            defer self.allocator.free(samples);
+            for (samples) |sx| {
+                const cand = try self.allocator.alloc(f64, n);
+                cand[primary_v] = sx;
+                self.syncProducts(cand);
+                if (self.isPointFeasible(cand)) return .{ .sat = cand };
+                self.allocator.free(cand);
+            }
+            if (self.ineqs.items.len == 0) return .unsat;
+        }
+
+        var nodes: u32 = 0;
+        var out_pt: ?[]f64 = null;
+        errdefer if (out_pt) |p| self.allocator.free(p);
+
+        const st = try self.search(lo, hi, &nodes, &out_pt);
+        return switch (st) {
+            .found => .{ .sat = out_pt.? },
+            .pruned => .unsat,
+            .limit => .unknown,
+        };
+    }
+
+    /// Attempts exact multivariate `NLSAT` CAD solving when primary variables `<= nlsat.max_vars`
+    /// and product definitions `prod = lhs * rhs` form an acyclic polynomial DAG.
+    fn trySolveViaNlsat(self: *const NraSolver, lo: []const f64, hi: []const f64) Allocator.Error!?Result {
+        const n = self.vars.items.len;
+        var primary_to_cad = try self.allocator.alloc(u8, n);
+        defer self.allocator.free(primary_to_cad);
+        @memset(primary_to_cad, 0xff);
+
+        var num_cad_vars: u8 = 0;
+        for (0..n) |i| {
+            if (!self.isProdVar(@intCast(i))) {
+                if (num_cad_vars >= nlsat_mod.max_vars) return null;
+                primary_to_cad[i] = num_cad_vars;
+                num_cad_vars += 1;
+            }
+        }
+        if (num_cad_vars == 0) return null;
+
+        // Verify acyclic topological order on `prods` (`lhs < prod` and `rhs < prod`):
+        for (self.prods.items) |pr| {
+            if (pr.lhs >= pr.prod or pr.rhs >= pr.prod) return null;
+        }
+
+        var var_polys = try self.allocator.alloc(nlsat_mod.MultiPoly, n);
+        var built_vp: usize = 0;
+        defer {
+            for (var_polys[0..built_vp]) |*mp| mp.deinit(self.allocator);
+            self.allocator.free(var_polys);
+        }
+        for (0..n) |i| {
+            if (primary_to_cad[i] != 0xff) {
+                var_polys[i] = try nlsat_mod.MultiPoly.variable(self.allocator, primary_to_cad[i]);
+            } else {
+                var found_pr: ?BilinearEq = null;
+                for (self.prods.items) |pr| {
+                    if (pr.prod == i) {
+                        found_pr = pr;
+                        break;
+                    }
+                }
+                const pr = found_pr orelse return null;
+                var_polys[i] = try nlsat_mod.MultiPoly.mul(self.allocator, var_polys[pr.lhs], var_polys[pr.rhs]);
+            }
+            built_vp = i + 1;
+        }
+
+        var cad = nlsat_mod.NlsatSolver.init(self.allocator);
+        defer cad.deinit();
+        cad.num_vars = num_cad_vars;
+
+        // Encode finite non-default variable box bounds `[lo, hi]` on primary variables:
+        for (0..n) |i| {
+            if (primary_to_cad[i] == 0xff) continue;
+            if (lo[i] > -9.9e4) {
+                var c_lo = try nlsat_mod.MultiPoly.constant(self.allocator, lo[i]);
+                defer c_lo.deinit(self.allocator);
+                var diff_lo = try nlsat_mod.MultiPoly.sub(self.allocator, c_lo, var_polys[i]); // lo - x <= 0
+                defer diff_lo.deinit(self.allocator);
+                try cad.assertPoly(diff_lo, .le);
+            }
+            if (hi[i] < 9.9e4) {
+                var c_hi = try nlsat_mod.MultiPoly.constant(self.allocator, hi[i]);
+                defer c_hi.deinit(self.allocator);
+                var diff_hi = try nlsat_mod.MultiPoly.sub(self.allocator, var_polys[i], c_hi); // x - hi <= 0
+                defer diff_hi.deinit(self.allocator);
+                try cad.assertPoly(diff_hi, .le);
+            }
+        }
+
+        // Convert `ineqs` (coalescing opposite `addEq` pairs into `.eq`!):
+        const used_iq = try self.allocator.alloc(bool, self.ineqs.items.len);
+        defer self.allocator.free(used_iq);
+        @memset(used_iq, false);
+
+        for (self.ineqs.items, 0..) |iq, idx| {
+            if (used_iq[idx]) continue;
+            var acc = try nlsat_mod.MultiPoly.constant(self.allocator, -iq.rhs);
+            defer acc.deinit(self.allocator);
+            for (iq.terms) |t| {
+                var scaled = try var_polys[t.var_id].scale(self.allocator, t.coeff);
+                defer scaled.deinit(self.allocator);
+                const next = try nlsat_mod.MultiPoly.add(self.allocator, acc, scaled);
+                acc.deinit(self.allocator);
+                acc = next;
+            }
+
+            // Check if `idx + 1` is the exact negation (`addEq` pair):
+            var is_eq_pair = false;
+            if (idx + 1 < self.ineqs.items.len and !used_iq[idx + 1]) {
+                const iq2 = self.ineqs.items[idx + 1];
+                if (iq2.terms.len == iq.terms.len and @abs(iq2.rhs + iq.rhs) <= 1e-12) {
+                    var all_neg = true;
+                    for (iq.terms, iq2.terms) |t1, t2| {
+                        if (t1.var_id != t2.var_id or @abs(t1.coeff + t2.coeff) > 1e-12) {
+                            all_neg = false;
+                            break;
+                        }
+                    }
+                    if (all_neg) {
+                        is_eq_pair = true;
+                        used_iq[idx + 1] = true;
+                    }
+                }
+            }
+            try cad.assertPoly(acc, if (is_eq_pair) .eq else .le);
+        }
+
+        // Convert univariate `PolyAtom`s:
+        for (self.polys.items) |pa| {
+            var p_acc = nlsat_mod.MultiPoly.zero();
+            defer p_acc.deinit(self.allocator);
+            for (pa.coeffs, 0..) |cf, deg| {
+                if (@abs(cf) <= 1e-15) continue;
+                var pw = try nlsat_mod.MultiPoly.pow(self.allocator, var_polys[pa.var_id], @intCast(deg));
+                defer pw.deinit(self.allocator);
+                var sc = try pw.scale(self.allocator, cf);
+                defer sc.deinit(self.allocator);
+                const next = try nlsat_mod.MultiPoly.add(self.allocator, p_acc, sc);
+                p_acc.deinit(self.allocator);
+                p_acc = next;
+            }
+            const sk: nlsat_mod.SignKind = switch (pa.sign) {
+                .le_zero => .le,
+                .lt_zero => .lt,
+                .eq_zero => .eq,
+            };
+            try cad.assertPoly(p_acc, sk);
+        }
+
+        var cres = try cad.solve();
+        defer cres.deinit(self.allocator);
+        switch (cres) {
+            .unsat => return .unsat,
+            .unknown => return null,
+            .sat => |cad_pt| {
+                const full = try self.allocator.alloc(f64, n);
+                errdefer self.allocator.free(full);
+                for (0..n) |i| {
+                    if (primary_to_cad[i] != 0xff) {
+                        full[i] = cad_pt[primary_to_cad[i]];
+                    } else {
+                        full[i] = 0.0;
+                    }
+                }
+                self.syncProducts(full);
+                // Verify all box bounds (`lo <= full <= hi` within tolerance):
+                for (0..n) |i| {
+                    if (full[i] < lo[i] - self.eps or full[i] > hi[i] + self.eps) {
+                        self.allocator.free(full);
+                        return null;
+                    }
+                }
+                return .{ .sat = full };
+            },
+        }
+    }
+
     pub fn solve(self: *const NraSolver) Allocator.Error!Result {
         const n = self.vars.items.len;
         if (n == 0) return .{ .sat = try self.allocator.alloc(f64, 0) };
@@ -1327,6 +1547,13 @@ pub const NraSolver = struct {
                 self.allocator.free(cand);
             }
             if (self.ineqs.items.len == 0) return .unsat;
+        }
+
+        // Phase 8 Multivariate `NLSAT` Cylindrical Algebraic Decomposition fast engine!
+        if (self.prods.items.len > 0 or self.polys.items.len > 0) {
+            if (try self.trySolveViaNlsat(lo, hi)) |nl_res| {
+                return nl_res;
+            }
         }
 
         var nodes: u32 = 0;

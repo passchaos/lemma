@@ -4,7 +4,7 @@ const smtlib = @import("smtlib.zig");
 const proof = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 
-pub const version_string = "lemma 0.7.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
+pub const version_string = "lemma 0.8.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
 
 pub const CliOptions = struct {
     input_path: ?[]const u8 = null,
@@ -12,6 +12,7 @@ pub const CliOptions = struct {
     timeout_ms: u64 = 0,
     threads: u32 = 1,
     produce_proof: bool = false,
+    proof_format: ?proof_io.ProofFormat = null,
     emit_proof_path: ?[]const u8 = null,
     check_proof_path: ?[]const u8 = null,
     print_stats: bool = false,
@@ -48,6 +49,15 @@ pub fn parseArgs(args: []const []const u8) CliParseError!CliOptions {
             opts.threads = std.fmt.parseInt(u32, arg["--threads=".len..], 10) catch return error.InvalidNumber;
         } else if (std.mem.startsWith(u8, arg, "--portfolio=")) {
             opts.threads = std.fmt.parseInt(u32, arg["--portfolio=".len..], 10) catch return error.InvalidNumber;
+        } else if (std.mem.startsWith(u8, arg, "--proof-format=")) {
+            const fmt_name = arg["--proof-format=".len..];
+            opts.proof_format = proof_io.ProofFormat.parse(fmt_name) orelse return error.InvalidFlag;
+            opts.produce_proof = true;
+        } else if (std.mem.eql(u8, arg, "--proof-format")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            opts.proof_format = proof_io.ProofFormat.parse(args[i]) orelse return error.InvalidFlag;
+            opts.produce_proof = true;
         } else if (std.mem.startsWith(u8, arg, "--emit-proof=")) {
             opts.emit_proof_path = arg["--emit-proof=".len..];
             opts.produce_proof = true;
@@ -71,26 +81,30 @@ pub const help_text =
     \\Usage: lemma [options] [file.smt2 | -]
     \\
     \\Options:
-    \\  --timeout-ms=N         Wall-clock solver timeout in milliseconds
-    \\  --threads=N            Parallel portfolio worker threads (alias: --portfolio=N)
-    \\  --portfolio=N          Parallel portfolio worker threads
-    \\  --proof                Enable proof logging and emit verified UNSAT proof summary
-    \\  --emit-proof=FILE      Write unified SMT proof certificate (LMPRF001 binary or .txt)
-    \\  --check-proof=FILE     Independently verify a serialized proof certificate (<700L kernel)
-    \\  --stats                Print solver statistics after execution
-    \\  --logic=LOGIC          Pre-select SMT-LIB2 logic
-    \\  -h, --help             Print this help message
-    \\  -v, --version          Print solver version
+    \\  --timeout-ms=N            Wall-clock solver timeout in milliseconds
+    \\  --threads=N               Parallel portfolio worker threads (alias: --portfolio=N)
+    \\  --portfolio=N             Parallel portfolio worker threads
+    \\  --proof                   Enable proof logging and emit verified UNSAT proof
+    \\  --proof-format=FMT        Proof format: lmprf | text | alethe
+    \\  --emit-proof=FILE         Write UNSAT proof certificate (LMPRF binary, .txt, or .alethe)
+    \\  --check-proof=FILE        Independently verify a serialized proof certificate (<700L kernel)
+    \\  --stats                   Print solver statistics after execution
+    \\  --logic=LOGIC             Pre-select SMT-LIB2 logic
+    \\  -h, --help                Print this help message
+    \\  -v, --version             Print solver version
     \\
 ;
 
-/// Verifies raw serialized proof bytes (`LMPRF001` binary or `LEMMA-PROOF-V1` text) using `<700L` `ProofChecker`!
+/// Verifies raw serialized proof bytes (`LMPRF005` binary, `LEMMA-PROOF-V5` text, or `Alethe`) using `<700L` `ProofChecker`!
 pub fn checkProofBytes(allocator: Allocator, bytes: []const u8) (Allocator.Error || proof_io.Error)!bool {
+    const trimmed = std.mem.trimStart(u8, bytes, " \t\r\n");
     var bundle = if (bytes.len >= proof_io.binary_magic.len and
         std.mem.eql(u8, bytes[0..proof_io.binary_magic.len], proof_io.binary_magic))
         try proof_io.deserializeBinary(allocator, bytes)
+    else if (std.mem.startsWith(u8, trimmed, proof_io.text_header))
+        try proof_io.deserializeText(allocator, bytes)
     else
-        try proof_io.deserializeText(allocator, bytes);
+        try proof_io.deserializeAlethe(allocator, bytes);
     defer bundle.deinit();
     return bundle.verifyChecked();
 }
@@ -119,6 +133,7 @@ pub fn executeInMemory(
     defer runner.deinit();
 
     runner.portfolio_threads = opts.threads;
+    if (opts.proof_format) |pfmt| runner.proof_format = pfmt;
 
     var out_buf: std.ArrayList(u8) = .empty;
     errdefer out_buf.deinit(allocator);
@@ -136,13 +151,22 @@ pub fn executeInMemory(
     errdefer if (proof_bytes) |pb| allocator.free(pb);
 
     if ((opts.produce_proof or emit_binary_proof) and runner.lastResult() == .unsat) {
-        var bundle = try runner.smt.buildProof(allocator);
+        var bundle = try runner.buildProof(allocator);
         defer bundle.deinit();
         if (emit_binary_proof) {
-            proof_bytes = try proof_io.serializeBinary(allocator, bundle.asProblem(), bundle.cert);
+            proof_bytes = switch (opts.proof_format orelse .lmprf) {
+                .lmprf => try proof_io.serializeBinary(allocator, bundle.asProblem(), bundle.cert),
+                .text => try proof_io.serializeText(allocator, bundle.asProblem(), bundle.cert),
+                .alethe => try proof_io.serializeAlethe(allocator, bundle.asProblem(), bundle.cert),
+            };
         }
         if (opts.produce_proof and opts.emit_proof_path == null) {
             const ok = try bundle.verifyChecked();
+            if (opts.proof_format == .alethe) {
+                const al = try proof_io.serializeAlethe(allocator, bundle.asProblem(), bundle.cert);
+                defer allocator.free(al);
+                try writer.writeAll(al);
+            }
             try writer.print("; proof-verified: {s}\n", .{if (ok) "true" else "false"});
         }
     }
@@ -302,6 +326,7 @@ pub fn runMain(init: std.process.Init) !u8 {
         try smtlib.SmtLibRunner.init(gpa);
     defer runner.deinit();
     runner.portfolio_threads = opts.threads;
+    if (opts.proof_format) |pfmt| runner.proof_format = pfmt;
 
     var done_flag = std.atomic.Value(bool).init(false);
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -377,20 +402,30 @@ pub fn runMain(init: std.process.Init) !u8 {
 
     if (opts.emit_proof_path) |out_proof| {
         if (runner.lastResult() == .unsat) {
-            var bundle = try runner.smt.buildProof(gpa);
+            var bundle = try runner.buildProof(gpa);
             defer bundle.deinit();
-            const is_txt = std.mem.endsWith(u8, out_proof, ".txt") or std.mem.endsWith(u8, out_proof, ".lmptxt");
-            const bytes = if (is_txt)
-                try proof_io.serializeText(gpa, bundle.asProblem(), bundle.cert)
-            else
-                try proof_io.serializeBinary(gpa, bundle.asProblem(), bundle.cert);
+            const fmt: proof_io.ProofFormat = opts.proof_format orelse blk: {
+                if (std.mem.endsWith(u8, out_proof, ".alethe")) break :blk .alethe;
+                if (std.mem.endsWith(u8, out_proof, ".txt") or std.mem.endsWith(u8, out_proof, ".lmptxt")) break :blk .text;
+                break :blk .lmprf;
+            };
+            const bytes = switch (fmt) {
+                .lmprf => try proof_io.serializeBinary(gpa, bundle.asProblem(), bundle.cert),
+                .text => try proof_io.serializeText(gpa, bundle.asProblem(), bundle.cert),
+                .alethe => try proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert),
+            };
             defer gpa.free(bytes);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_proof, .data = bytes });
         }
     } else if (opts.produce_proof and runner.lastResult() == .unsat) {
-        var bundle = try runner.smt.buildProof(gpa);
+        var bundle = try runner.buildProof(gpa);
         defer bundle.deinit();
         const ok = try bundle.verifyChecked();
+        if (opts.proof_format == .alethe) {
+            const al = try proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
+            defer gpa.free(al);
+            try stdout_w.interface.writeAll(al);
+        }
         try stdout_w.interface.print("; proof-verified: {s}\n", .{if (ok) "true" else "false"});
     }
 

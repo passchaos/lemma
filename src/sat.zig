@@ -166,6 +166,42 @@ pub const SharedClauseBus = struct {
     }
 };
 
+/// Thread-safe monotonic chronological RUP proof log shared across parallel portfolio workers.
+/// Because unit propagation is monotone under clause addition and shared bus clauses are logged
+/// here BEFORE being published to `SharedClauseBus`, every step appended by any worker is
+/// strictly RUP wrt `orig_clauses U SharedRupLog[0..step]`.
+pub const SharedRupLog = struct {
+    allocator: Allocator,
+    lock: std.atomic.Mutex = .unlocked,
+    steps: std.ArrayList([]u32) = .empty,
+    sealed: bool = false,
+
+    pub fn init(allocator: Allocator) SharedRupLog {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *SharedRupLog) void {
+        for (self.steps.items) |c| self.allocator.free(c);
+        self.steps.deinit(self.allocator);
+    }
+
+    fn acquire(self: *SharedRupLog) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    pub fn appendAdd(self: *SharedRupLog, lits: []const Lit) Allocator.Error!void {
+        self.acquire();
+        defer self.lock.unlock();
+        if (self.sealed) return;
+        const copy = try self.allocator.dupe(u32, lits);
+        errdefer self.allocator.free(copy);
+        try self.steps.append(self.allocator, copy);
+        if (lits.len == 0) {
+            self.sealed = true;
+        }
+    }
+};
+
 pub const Stats = struct {
     decisions: u64 = 0,
     propagations: u64 = 0,
@@ -279,6 +315,7 @@ pub const SatSolver = struct {
     orig_clauses_log: std.ArrayList([]Lit) = .empty,
     rup_steps: std.ArrayList(proof.RupStep) = .empty,
     proof_step_sink: ?*std.ArrayList(proof.SmtStep) = null,
+    shared_rup_log: ?*SharedRupLog = null,
 
     pub fn init(allocator: Allocator) SatSolver {
         return .{ .allocator = allocator };
@@ -688,13 +725,6 @@ pub const SatSolver = struct {
 
                 self.backtrackWithTheory(analysis.bt_level, theory);
 
-                // Publish unit & glue clauses (LBD <= 2, len <= 4) to portfolio bus when in pure SAT mode.
-                if (is_pure_sat and self.shared_bus != null) {
-                    if (self.learnt_buf.items.len == 1 or (analysis.lbd <= 2 and self.learnt_buf.items.len <= SharedClauseBus.max_clause_len)) {
-                        self.shared_bus.?.publish(self.worker_id, self.learnt_buf.items);
-                    }
-                }
-
                 if (self.learnt_buf.items.len == 1) {
                     if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                     try self.enqueue(self.learnt_buf.items[0], invalid_clause);
@@ -703,6 +733,13 @@ pub const SatSolver = struct {
                     self.stats.learned_clauses += 1;
                     if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                     try self.enqueue(self.learnt_buf.items[0], cref);
+                }
+
+                // Publish unit & glue clauses (LBD <= 2, len <= 4) to portfolio bus AFTER `logRupAdd`!
+                if (is_pure_sat and self.shared_bus != null) {
+                    if (self.learnt_buf.items.len == 1 or (analysis.lbd <= 2 and self.learnt_buf.items.len <= SharedClauseBus.max_clause_len)) {
+                        self.shared_bus.?.publish(self.worker_id, self.learnt_buf.items);
+                    }
                 }
 
                 self.decayVarActivity();
@@ -1373,6 +1410,10 @@ pub const SatSolver = struct {
     }
 
     pub fn logRupAdd(self: *SatSolver, lits: []const Lit) Allocator.Error!void {
+        if (self.shared_rup_log) |slog| {
+            try slog.appendAdd(lits);
+            return;
+        }
         if (self.proof_step_sink) |sink| {
             const copy = try self.allocator.dupe(u32, lits);
             errdefer self.allocator.free(copy);
@@ -1386,6 +1427,10 @@ pub const SatSolver = struct {
     }
 
     pub fn logRupDelete(self: *SatSolver, lits: []const Lit) Allocator.Error!void {
+        if (self.shared_rup_log != null) {
+            // Monotonic parallel RUP log: omit global deletions so sibling threads' antecedents remain live.
+            return;
+        }
         if (self.proof_step_sink) |sink| {
             const copy = try self.allocator.dupe(u32, lits);
             errdefer self.allocator.free(copy);
@@ -1538,11 +1583,38 @@ pub const SatSolver = struct {
         }
     }
 
+    fn isLevel0ImmediateRup(self: *SatSolver, lits: []const Lit) Error!bool {
+        if (self.currentLevel() != 0 or self.unsat_at_root) return false;
+        for (lits) |l| {
+            const v = varOf(l);
+            if (v >= self.assigns.items.len or self.eliminated.items[v] != 0) return false;
+            if (self.litVal(l) == .true_) return false;
+        }
+        try self.trail_lim.append(self.allocator, @intCast(self.trail.items.len));
+        for (lits) |l| {
+            const nl = neg(l);
+            switch (self.litVal(nl)) {
+                .true_ => {},
+                .false_ => {
+                    self.backtrack(0);
+                    return true;
+                },
+                .unassigned => try self.enqueue(nl, invalid_clause),
+            }
+        }
+        const confl = try self.propagate();
+        self.backtrack(0);
+        return confl != null;
+    }
+
     fn importSharedClauses(self: *SatSolver) Error!bool {
         const bus = self.shared_bus orelse return true;
         var batch: std.ArrayList(SharedClauseBus.Entry) = .empty;
         defer batch.deinit(self.allocator);
         try bus.snapshotFrom(&self.bus_cursor, &batch, self.allocator);
+        const saved_lock = self.lock_orig_clauses;
+        self.lock_orig_clauses = true;
+        defer self.lock_orig_clauses = saved_lock;
         for (batch.items) |entry| {
             if (entry.sender == self.worker_id) continue;
             const lits = entry.lits[0..entry.len];
@@ -1552,6 +1624,10 @@ pub const SatSolver = struct {
                 break;
             };
             if (!ok_lits) continue;
+            if (self.enable_proof_log and self.shared_rup_log == null) {
+                if (!(try self.isLevel0ImmediateRup(lits))) continue;
+                try self.logRupAdd(lits);
+            }
             try self.addClause(lits);
             if (self.unsat_at_root) return false;
         }

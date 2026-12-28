@@ -1841,6 +1841,323 @@ pub fn main(init: std.process.Init) !void {
         try printRow(out, "CLI :named Minimal Theory UNSAT Core (LIA)", iters, nsPerOp(t0, t1, iters));
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 8: Word-Level 64/128-Bit QF_BV Propagation, Multivariate NLSAT CAD & Parallel Proofs\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 41. Word-Level 64/128-Bit `QF_BV` Propagation (`BvPropSolver` vs Bit-Blasted CDCL)
+    {
+        var sink: u128 = 0;
+
+        // A. 64-Bit Multiplier + Shift + Mask UNSAT (`((x * 0xbf58476d1ce4e5b9) >>u 8) == y /\ (y << 8) >u (x * 0xbf58476d1ce4e5b9)`):
+        const bb_unsat_iters: usize = 10;
+        const t0_bb = Io.Clock.now(.awake, io);
+        for (0..bb_unsat_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const x = try bvb.bvFresh(64);
+            const prod = try bvb.bvMul(x, try lemma.BvBuilder.bvConst(64, 0xbf58476d1ce4e5b9));
+            const sh8 = try lemma.BvBuilder.bvConst(64, 8);
+            const y = try bvb.bvLshr(prod, sh8);
+            const y_up = try bvb.bvShl(y, sh8);
+            // Note `(prod >>u 8) << 8 == prod & ~0xff <=u prod`, so `y_up >u prod` is UNSAT for all 2^64 `x`!
+            try bvb.aig.assertTrue(&s, try bvb.bvUgt(y_up, prod));
+            sink +%= @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_bb = Io.Clock.now(.awake, io);
+        const ns_bb_unsat = nsPerOp(t0_bb, t1_bb, bb_unsat_iters);
+        try printRow(out, "QF_BV 64-bit Mul+Shift UNSAT (Bit-Blast CDCL)", bb_unsat_iters, ns_bb_unsat);
+
+        // Word-level 64-bit 2-adic + Signed/Unsigned UNSAT (`x <s 0 /\ (x >>u 4) <u 0x0800_0000_0000_0000`):
+        const bb_su_iters: usize = 20;
+        const t0_bbsu = Io.Clock.now(.awake, io);
+        for (0..bb_su_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const x = try bvb.bvFresh(64);
+            const prod = try bvb.bvMul(x, try lemma.BvBuilder.bvConst(64, 0xbf58476d1ce4e5b9));
+            try bvb.aig.assertTrue(&s, try bvb.bvSlt(prod, try lemma.BvBuilder.bvConst(64, 0)));
+            const shr = try bvb.bvLshr(prod, try lemma.BvBuilder.bvConst(64, 4));
+            try bvb.aig.assertTrue(&s, try bvb.bvUlt(shr, try lemma.BvBuilder.bvConst(64, 0x0800_0000_0000_0000)));
+            sink +%= @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_bbsu = Io.Clock.now(.awake, io);
+        const ns_bb_su = nsPerOp(t0_bbsu, t1_bbsu, bb_su_iters);
+        try printRow(out, "QF_BV 64-bit Mul+Sign/Ushr UNSAT (Bit-Blast)", bb_su_iters, ns_bb_su);
+
+        const prop_su_iters: usize = 20_000;
+        const t0_psu = Io.Clock.now(.awake, io);
+        for (0..prop_su_iters) |_| {
+            var ps = lemma.BvPropSolver.init(gpa);
+            defer ps.deinit();
+            const x = try ps.bvVar(64);
+            const prod = try ps.bvMul(x, try ps.bvConst(0xbf58476d1ce4e5b9, 64));
+            try ps.assertTrue(try ps.bvSlt(prod, try ps.bvConst(0, 64)));
+            const shr = try ps.bvLshr(prod, try ps.bvConst(4, 64));
+            try ps.assertTrue(try ps.bvUlt(shr, try ps.bvConst(0x0800_0000_0000_0000, 64)));
+            var r = try ps.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_psu = Io.Clock.now(.awake, io);
+        const ns_prop_su = nsPerOp(t0_psu, t1_psu, prop_su_iters);
+        try printRow(out, "QF_BV 64-bit Mul+Sign/Ushr UNSAT (BvProp)", prop_su_iters, ns_prop_su);
+
+        // B. 128-bit Nonlinear Mul-Xor-Add Hash Inversion SAT & 128-bit 2-adic Invertibility UNSAT:
+        const p128_iters: usize = 20_000;
+        const t0_p128s = Io.Clock.now(.awake, io);
+        for (0..p128_iters) |_| {
+            var ps = lemma.BvPropSolver.init(gpa);
+            defer ps.deinit();
+            const x = try ps.bvVar(128);
+            const odd_c: u128 = (@as(u128, 0xbf58476d1ce4e5b9) << 64) | 0x94d049bb133111eb;
+            const add_k: u128 = (@as(u128, 0x0123456789abcdef) << 64) | 0xfedcba9876543210;
+            const target: u128 = (@as(u128, 0xcafebabe11223344) << 64) | 0x5566778899aabbcc;
+            const lhs = try ps.bvXor(try ps.bvAdd(try ps.bvMul(x, try ps.bvConst(odd_c, 128)), try ps.bvConst(add_k, 128)), try ps.bvConst(0x55aa55aa, 128));
+            try ps.assertEq(lhs, try ps.bvConst(target, 128));
+            var r = try ps.solve();
+            sink +%= r.sat[0];
+            r.deinit(gpa);
+        }
+        const t1_p128s = Io.Clock.now(.awake, io);
+        const ns_p128_sat = nsPerOp(t0_p128s, t1_p128s, p128_iters);
+        try printRow(out, "QF_BV 128-bit MulAddXor Hash Inv SAT (BvProp)", p128_iters, ns_p128_sat);
+
+        const t0_p128u = Io.Clock.now(.awake, io);
+        for (0..p128_iters) |_| {
+            var ps = lemma.BvPropSolver.init(gpa);
+            defer ps.deinit();
+            const x = try ps.bvVar(128);
+            const even_c: u128 = (@as(u128, 0x9e3779b97f4a7c15) << 64) | 0xf39cc0605cedc830;
+            const bad_t: u128 = (@as(u128, 0x1122334455667788) << 64) | 0x99aabbccddeeff04;
+            try ps.assertEq(try ps.bvMul(x, try ps.bvConst(even_c, 128)), try ps.bvConst(bad_t, 128));
+            var r = try ps.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_p128u = Io.Clock.now(.awake, io);
+        const ns_p128_unsat = nsPerOp(t0_p128u, t1_p128u, p128_iters);
+        try printRow(out, "QF_BV 128-bit 2-adic Mul IC UNSAT (BvProp)", p128_iters, ns_p128_unsat);
+
+        try out.print("  -> 64-bit Mul+Sign/Ushr UNSAT BvProp speedup vs Bit-Blast: {d:.1}x\n", .{
+            ns_bb_su / ns_prop_su,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 42. Multivariate `NLSAT` CAD vs Phase 7 Interval Splitting (Near-Tangent 2D Circle/Hyperbola & 3D Sphere)
+    {
+        var sink: usize = 0;
+
+        // A. Near-Tangent 2D Circle + Hyperbola `x^2 + y^2 <= 1 /\ x*y >= 0.5000001` on `[-100, 100]^2` (UNSAT!):
+        //    Interval splitting must subdivide thousands of diagonal boxes around `(1/sqrt(2), 1/sqrt(2))`,
+        //    whereas McCallum resultant `x^4 - x^2 + 0.5000001^2 > 0` has 0 real roots and solves in 1 CAD cell!
+        const iv_2d_iters: usize = 10;
+        const t0_iv2 = Io.Clock.now(.awake, io);
+        for (0..iv_2d_iters) |_| {
+            var s = lemma.NraSolver.init(gpa);
+            defer s.deinit();
+            s.max_nodes = 65536;
+            s.eps = 1e-8;
+            const x = try s.addVar(-100.0, 100.0);
+            const y = try s.addVar(-100.0, 100.0);
+            const x2 = try s.addProduct(x, x);
+            const y2 = try s.addProduct(y, y);
+            const xy = try s.addProduct(x, y);
+            try s.addLe(&.{ .{ .var_id = x2, .coeff = 1.0 }, .{ .var_id = y2, .coeff = 1.0 } }, 1.0);
+            try s.addGe(&.{.{ .var_id = xy, .coeff = 1.0 }}, 0.5000001);
+            var r = try s.solveIntervalOnly();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_iv2 = Io.Clock.now(.awake, io);
+        const ns_iv_2d = nsPerOp(t0_iv2, t1_iv2, iv_2d_iters);
+        try printRow(out, "QF_NRA 2D x^2+y^2<=1 & xy>=0.5+1e-7 (IvSplit)", iv_2d_iters, ns_iv_2d);
+
+        const cad_2d_iters: usize = 5_000;
+        const t0_cad2 = Io.Clock.now(.awake, io);
+        for (0..cad_2d_iters) |_| {
+            var cad = lemma.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            var x = try lemma.MultiPoly.variable(gpa, 0);
+            defer x.deinit(gpa);
+            var y = try lemma.MultiPoly.variable(gpa, 1);
+            defer y.deinit(gpa);
+            var x2 = try lemma.MultiPoly.mul(gpa, x, x);
+            defer x2.deinit(gpa);
+            var y2 = try lemma.MultiPoly.mul(gpa, y, y);
+            defer y2.deinit(gpa);
+            var sum = try lemma.MultiPoly.add(gpa, x2, y2);
+            defer sum.deinit(gpa);
+            var one = try lemma.MultiPoly.constant(gpa, 1.0);
+            defer one.deinit(gpa);
+            var c1 = try lemma.MultiPoly.sub(gpa, one, sum);
+            defer c1.deinit(gpa);
+            var xy = try lemma.MultiPoly.mul(gpa, x, y);
+            defer xy.deinit(gpa);
+            var thr = try lemma.MultiPoly.constant(gpa, 0.5000001);
+            defer thr.deinit(gpa);
+            var c2 = try lemma.MultiPoly.sub(gpa, xy, thr);
+            defer c2.deinit(gpa);
+            try cad.assertPoly(c1, .ge);
+            try cad.assertPoly(c2, .ge);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_cad2 = Io.Clock.now(.awake, io);
+        const ns_cad_2d = nsPerOp(t0_cad2, t1_cad2, cad_2d_iters);
+        try printRow(out, "QF_NRA 2D x^2+y^2<=1 & xy>=0.5+1e-7 (NLSAT)", cad_2d_iters, ns_cad_2d);
+
+        // B. 3D Cauchy-Schwarz Sphere `x^2 + y^2 + z^2 <= 1 /\ xy + yz + zx >= 1.001` (UNSAT over R^3!):
+        const iv_3d_iters: usize = 3;
+        const t0_iv3 = Io.Clock.now(.awake, io);
+        for (0..iv_3d_iters) |_| {
+            var s = lemma.NraSolver.init(gpa);
+            defer s.deinit();
+            s.max_nodes = 65536;
+            s.eps = 1e-5;
+            const x = try s.addVar(-10.0, 10.0);
+            const y = try s.addVar(-10.0, 10.0);
+            const z = try s.addVar(-10.0, 10.0);
+            const x2 = try s.addProduct(x, x);
+            const y2 = try s.addProduct(y, y);
+            const z2 = try s.addProduct(z, z);
+            const xy = try s.addProduct(x, y);
+            const yz = try s.addProduct(y, z);
+            const zx = try s.addProduct(z, x);
+            try s.addLe(&.{ .{ .var_id = x2, .coeff = 1.0 }, .{ .var_id = y2, .coeff = 1.0 }, .{ .var_id = z2, .coeff = 1.0 } }, 1.0);
+            try s.addGe(&.{ .{ .var_id = xy, .coeff = 1.0 }, .{ .var_id = yz, .coeff = 1.0 }, .{ .var_id = zx, .coeff = 1.0 } }, 1.001);
+            var r = try s.solveIntervalOnly();
+            sink +%= @intFromBool(r != .sat);
+            r.deinit(gpa);
+        }
+        const t1_iv3 = Io.Clock.now(.awake, io);
+        const ns_iv_3d = nsPerOp(t0_iv3, t1_iv3, iv_3d_iters);
+        try printRow(out, "QF_NRA 3D Sphere & xy+yz+zx>=1.001 (IvSplit)", iv_3d_iters, ns_iv_3d);
+
+        const cad_3d_iters: usize = 200;
+        const nra_3d_smt =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(declare-const z Real)
+            \\(assert (<= (+ (* x x) (* y y) (* z z)) 1.0))
+            \\(assert (>= (+ (* x y) (* y z) (* z x)) 1.001))
+            \\(check-sat)
+        ;
+        const t0_cad3 = Io.Clock.now(.awake, io);
+        for (0..cad_3d_iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, nra_3d_smt);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1_cad3 = Io.Clock.now(.awake, io);
+        const ns_cad_3d = nsPerOp(t0_cad3, t1_cad3, cad_3d_iters);
+        try printRow(out, "QF_NRA 3D Sphere & xy+yz+zx>=1.001 (NLSAT)", cad_3d_iters, ns_cad_3d);
+
+        // C. 3D Ellipsoid + Cubic Hyperboloid Sheet SAT (`x^2 + 2y^2 + 3z^2 <= 6 /\ x*y*z >= 0.5`):
+        const cad_3ds_iters: usize = 1_000;
+        const nra_3ds_smt =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(declare-const z Real)
+            \\(assert (<= (+ (* x x) (* 2.0 (* y y)) (* 3.0 (* z z))) 6.0))
+            \\(assert (>= (* x y z) 0.5))
+            \\(check-sat)
+        ;
+        const t0_cad3s = Io.Clock.now(.awake, io);
+        for (0..cad_3ds_iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, nra_3ds_smt);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1_cad3s = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_NRA 3D Ellipsoid & xyz>=0.5 SAT (NLSAT)", cad_3ds_iters, nsPerOp(t0_cad3s, t1_cad3s, cad_3ds_iters));
+
+        try out.print("  -> 2D Near-Tangent NLSAT speedup: {d:.1}x | 3D Sphere NLSAT speedup: {d:.1}x\n", .{
+            ns_iv_2d / ns_cad_2d,
+            ns_iv_3d / ns_cad_3d,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 43. Proof-Producing Parallel `PortfolioSolver.solveWithProof` + `<700L` `ProofChecker` + `Alethe` Export
+    //     on 7-Bit Multiplier Commutativity Miter (`a * b != b * a` UNSAT, 495 vars / 1600+ clauses):
+    {
+        var mul_cnf = lemma.CnfFormula.init(gpa);
+        defer mul_cnf.deinit();
+        {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s_tmp = lemma.SatSolver.initWithProofLog(gpa);
+            defer s_tmp.deinit();
+            const a = try bvb.bvVar("a", 7);
+            const b = try bvb.bvVar("b", 7);
+            try bvb.aig.assertTrue(&s_tmp, try bvb.bvNe(try bvb.bvMul(a, b), try bvb.bvMul(b, a)));
+            for (s_tmp.orig_clauses_log.items) |cl| try mul_cnf.addClause(cl);
+        }
+
+        var sink: usize = 0;
+        const iters_pf: usize = 3;
+        const t0_1t = Io.Clock.now(.awake, io);
+        for (0..iters_pf) |_| {
+            var r = try lemma.PortfolioSolver.solveWithProof(gpa, &mul_cnf, 1);
+            const pb = &r.proof_bundle.?;
+            sink +%= @intFromBool(try pb.verifyChecked());
+            const al = try lemma.proof_io.serializeAlethe(gpa, pb.asProblem(), pb.cert);
+            sink +%= al.len;
+            gpa.free(al);
+            r.deinit();
+        }
+        const t1_1t = Io.Clock.now(.awake, io);
+        const ns_pf_1t = nsPerOp(t0_1t, t1_1t, iters_pf);
+        try printRow(out, "Portfolio 7-bit Mul Proof+Verify+Alethe (1T)", iters_pf, ns_pf_1t);
+
+        const t0_4t = Io.Clock.now(.awake, io);
+        for (0..iters_pf) |_| {
+            var r = try lemma.PortfolioSolver.solveWithProof(gpa, &mul_cnf, 4);
+            const pb = &r.proof_bundle.?;
+            sink +%= @intFromBool(try pb.verifyChecked());
+            const al = try lemma.proof_io.serializeAlethe(gpa, pb.asProblem(), pb.cert);
+            sink +%= al.len;
+            gpa.free(al);
+            r.deinit();
+        }
+        const t1_4t = Io.Clock.now(.awake, io);
+        const ns_pf_4t = nsPerOp(t0_4t, t1_4t, iters_pf);
+        try printRow(out, "Portfolio 7-bit Mul Proof+Verify+Alethe (4T)", iters_pf, ns_pf_4t);
+        try out.print("  -> Parallel Proof-Producing Portfolio (4T vs 1T Proof+Verify+Alethe) speedup: {d:.2}x\n", .{
+            ns_pf_1t / ns_pf_4t,
+        });
+
+        // End-to-end Unified `QF_UFLIA` Solve + `Alethe` Export + `deserializeAlethe` + `<700L` `ProofChecker`!
+        const al_smt =
+            \\(declare-fun f (Int) Int)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (<= x y))
+            \\(assert (<= y x))
+            \\(assert (distinct (f x) (f y)))
+            \\(check-sat)
+        ;
+        const al_iters: usize = 1_000;
+        const t0_al = Io.Clock.now(.awake, io);
+        for (0..al_iters) |_| {
+            var cr = try lemma.cli.executeInMemory(gpa, .{ .produce_proof = true, .proof_format = .alethe }, al_smt, true);
+            sink +%= @intFromBool(try lemma.cli.checkProofBytes(gpa, cr.proof_bytes.?));
+            cr.deinit(gpa);
+        }
+        const t1_al = Io.Clock.now(.awake, io);
+        try printRow(out, "CLI QF_UFLIA Alethe Export + ProofChecker", al_iters, nsPerOp(t0_al, t1_al, al_iters));
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

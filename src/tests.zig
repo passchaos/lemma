@@ -30,6 +30,8 @@ const chc = @import("chc.zig");
 const bv_sls = @import("bv_sls.zig");
 const mbqi = @import("mbqi.zig");
 const cli = @import("cli_runner.zig");
+const bv_prop = @import("bv_prop.zig");
+const nlsat = @import("nlsat.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -3507,6 +3509,506 @@ test "oom: nra sturm cad & cli_runner exhaustive allocation failure safety" {
             const out3 = try smtlib.SmtLibRunner.runToString(allocator, nra_core);
             defer allocator.free(out3);
             try testing.expect(std.mem.startsWith(u8, out3, "unsat\n"));
+        }
+    }.run, .{});
+}
+
+// ===========================================================================
+// Phase 8 Tests: 128-Bit Word-Level QF_BV (`bv_prop`), Multivariate `NLSAT` CAD,
+// Proof-Producing Parallel `PortfolioSolver`, & Standard `Alethe` Proof Export
+// ===========================================================================
+
+test "bv_prop: 128-bit BvAbsVal mutual tightening & exhaustive 4-bit Niemetz-Preiner-Biere IC truth tables" {
+    // 1. 128-bit odd modular inverse (`odd *% inv == 1 mod 2^128`):
+    const odd_consts = [_]u128{
+        1,
+        3,
+        0x9e3779b97f4a7c15_f39cc0605cedc835,
+        std.math.maxInt(u128), // -1 mod 2^128
+        (@as(u128, 0xfeedface_cafebabe) << 64) | 0xdeadbeef_12345679,
+    };
+    for (odd_consts) |odd_c| {
+        const inv = bv_prop.modInverseOdd128(odd_c);
+        try testing.expectEqual(@as(u128, 1), odd_c *% inv);
+    }
+
+    // 2. Mutual parity + unsigned + signed tightening on 128-bit `BvAbsVal`:
+    var odd_dom = bv_prop.BvAbsVal.top(128);
+    odd_dom.known_one = 1; // must be odd
+    const even_singleton = bv_prop.BvAbsVal.constant(128, 42);
+    try testing.expect(bv_prop.BvAbsVal.meet(odd_dom, even_singleton).isEmpty());
+
+    const range_10_20 = bv_prop.BvAbsVal.fromUnsignedRange(128, 10, 20);
+    const tightened_odd = bv_prop.BvAbsVal.meet(odd_dom, range_10_20);
+    try testing.expect(!tightened_odd.isEmpty());
+    try testing.expectEqual(@as(u128, 11), tightened_odd.umin);
+    try testing.expectEqual(@as(u128, 19), tightened_odd.umax);
+
+    // Sign-straddling collapse: `smin = -10, smax = 5` intersected with `umin = 10` forces negative (`[2^8 - 10, 2^8 - 1]`)!
+    const signed_straddle = bv_prop.BvAbsVal.fromSignedRange(8, -10, 5);
+    const u_ge_10 = bv_prop.BvAbsVal.fromUnsignedRange(8, 10, 255);
+    const collapsed = bv_prop.BvAbsVal.meet(signed_straddle, u_ge_10);
+    try testing.expect(!collapsed.isEmpty());
+    try testing.expect(collapsed.smax == -1 and collapsed.smin == -10);
+    try testing.expectEqual(@as(u128, 246), collapsed.umin);
+
+    // 3. Exhaustive 4-bit (`0..15`) truth-table verification of EVERY Niemetz-Preiner-Biere Invertibility Condition!
+    const w: u8 = 4;
+    for (0..16) |s_usize| {
+        for (0..16) |t_usize| {
+            const s: u128 = s_usize;
+            const t: u128 = t_usize;
+
+            var ex_mul = false;
+            var ex_udiv_l = false;
+            var ex_udiv_r = false;
+            var ex_urem_l = false;
+            var ex_urem_r = false;
+            var ex_shl_l = false;
+            var ex_lshr_l = false;
+            var ex_ashr_l = false;
+            var ex_and = false;
+            var ex_or = false;
+
+            for (0..16) |x_usize| {
+                const x: u128 = x_usize;
+                if (((x * s) & 0xf) == t) ex_mul = true;
+                if ((if (s == 0) @as(u128, 0xf) else (x / s)) == t) ex_udiv_l = true;
+                if ((if (x == 0) @as(u128, 0xf) else (s / x)) == t) ex_udiv_r = true;
+                if ((if (s == 0) x else (x % s)) == t) ex_urem_l = true;
+                if ((if (x == 0) s else (s % x)) == t) ex_urem_r = true;
+                if ((if (s >= 4) @as(u128, 0) else ((x << @intCast(s)) & 0xf)) == t) ex_shl_l = true;
+                if ((if (s >= 4) @as(u128, 0) else (x >> @intCast(s))) == t) ex_lshr_l = true;
+                const sx = bv_prop.sext128(x, 4);
+                const ashr_v: u128 = if (s >= 4) (if (sx < 0) 0xf else 0) else bv_prop.fromSigned128(sx >> @intCast(s), 4);
+                if (ashr_v == t) ex_ashr_l = true;
+                if ((x & s) == t) ex_and = true;
+                if ((x | s) == t) ex_or = true;
+            }
+
+            try testing.expectEqual(ex_mul, bv_prop.Invertibility.canInvertMul(w, s, t));
+            if (ex_mul) {
+                const wit = bv_prop.Invertibility.invertMul(w, s, t, 5).?;
+                try testing.expectEqual(t, (wit * s) & 0xf);
+            }
+            try testing.expectEqual(ex_udiv_l, bv_prop.Invertibility.canInvertUdivLeft(w, s, t));
+            try testing.expectEqual(ex_udiv_r, bv_prop.Invertibility.canInvertUdivRight(w, s, t));
+            try testing.expectEqual(ex_urem_l, bv_prop.Invertibility.canInvertUremLeft(w, s, t));
+            try testing.expectEqual(ex_urem_r, bv_prop.Invertibility.canInvertUremRight(w, s, t));
+            try testing.expectEqual(ex_shl_l, bv_prop.Invertibility.canInvertShlLeft(w, s, t));
+            try testing.expectEqual(ex_lshr_l, bv_prop.Invertibility.canInvertLshrLeft(w, s, t));
+            try testing.expectEqual(ex_ashr_l, bv_prop.Invertibility.canInvertAshrLeft(w, s, t));
+            try testing.expectEqual(ex_and, bv_prop.Invertibility.canInvertAnd(w, s, t));
+            try testing.expectEqual(ex_or, bv_prop.Invertibility.canInvertOr(w, s, t));
+        }
+    }
+}
+
+test "bv_prop: 128-bit SAT hash inversion, UNSAT invertibility/known-bits/CDCL learning & SMT-LIB2 BitVec 128" {
+    const gpa = testing.allocator;
+
+    // 1. 128-bit SAT nonlinear Mul-Xor-Add inversion: `((x * odd_c) + k) ^ m == target`
+    {
+        var s = bv_prop.BvPropSolver.init(gpa);
+        defer s.deinit();
+        const x = try s.bvVar(128);
+        const odd_c: u128 = (@as(u128, 0xbf58476d1ce4e5b9) << 64) | 0x94d049bb133111eb;
+        const add_k: u128 = (@as(u128, 0x0123456789abcdef) << 64) | 0xfedcba9876543210;
+        const xor_m: u128 = (@as(u128, 0x5555555555555555) << 64) | 0xaaaaaaaaaaaaaaaa;
+        const target: u128 = (@as(u128, 0xcafebabe11223344) << 64) | 0x5566778899aabbcc;
+
+        const c_node = try s.bvConst(odd_c, 128);
+        const k_node = try s.bvConst(add_k, 128);
+        const m_node = try s.bvConst(xor_m, 128);
+        const t_node = try s.bvConst(target, 128);
+
+        const prod = try s.bvMul(x, c_node);
+        const sum = try s.bvAdd(prod, k_node);
+        const xored = try s.bvXor(sum, m_node);
+        try s.assertEq(xored, t_node);
+
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .sat);
+        const wx = res.sat[0];
+        try testing.expectEqual(target, ((wx *% odd_c) +% add_k) ^ xor_m);
+        try testing.expectEqual(@as(u64, 0), s.stats.decisions); // Solved directly at level 0 via exact 128-bit inverse!
+    }
+
+    // 2. 128-bit UNSAT via 2-adic trailing-zero invertibility (`x * even == odd`) in 0 decisions:
+    {
+        var s = bv_prop.BvPropSolver.init(gpa);
+        defer s.deinit();
+        const x = try s.bvVar(128);
+        const even_c = try s.bvConst((@as(u128, 0x9e3779b97f4a7c15) << 64) | 0xf39cc0605cedc830, 128);
+        const odd_t = try s.bvConst((@as(u128, 0x1111222233334444) << 64) | 0x5555666677778888 | 4, 128); // ctz=2 < ctz(even_c)=4!
+        try s.assertEq(try s.bvMul(x, even_c), odd_t);
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        try testing.expectEqual(@as(u64, 0), s.stats.decisions);
+    }
+
+    // 3. Word-level CDCL conflict-driven lemma learning on coupled nonlinear modular constraints (`UNSAT`):
+    {
+        var s = bv_prop.BvPropSolver.init(gpa);
+        defer s.deinit();
+        const x = try s.bvVar(64);
+        const y = try s.bvVar(64);
+        // `x <= 5`, `y <= 5`, `x + y == 7`, `(x * y) == 13` (possible products for x+y=7 on [0..5]^2 are 2*5=10, 3*4=12 != 13 -> UNSAT!)
+        try s.assertTrue(try s.bvUle(x, try s.bvConst(5, 64)));
+        try s.assertTrue(try s.bvUle(y, try s.bvConst(5, 64)));
+        try s.assertEq(try s.bvAdd(x, y), try s.bvConst(7, 64));
+        try s.assertEq(try s.bvMul(x, y), try s.bvConst(13, 64));
+
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        try testing.expect(s.stats.learned_lemmas > 0);
+    }
+
+    // 4. 128-bit SMT-LIB2 `(_ BitVec 128)` (`concat` + `extract` + `bvmul` + `get-value`):
+    {
+        const smt_128 =
+            \\(set-logic QF_BV)
+            \\(declare-const x (_ BitVec 128))
+            \\(assert (= ((_ extract 127 64) x) #x0102030405060708))
+            \\(assert (= ((_ extract 63 0) x) #x1122334455667788))
+            \\(check-sat)
+            \\(get-value (((_ extract 127 120) x)))
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, smt_128);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "(_ bv1 8)") != null);
+    }
+}
+
+test "nlsat: McCallum resultant/discriminant projection & coupled 2D/3D QF_NRA SAT and UNSAT" {
+    const gpa = testing.allocator;
+
+    // 1. Direct verification of closed-form resultant `res_y(y^2 + x^2 - 1, 0.6 - x*y) = x^4 - x^2 + 0.36`:
+    {
+        var x = try nlsat.MultiPoly.variable(gpa, 0);
+        defer x.deinit(gpa);
+        var y = try nlsat.MultiPoly.variable(gpa, 1);
+        defer y.deinit(gpa);
+        var x2 = try nlsat.MultiPoly.mul(gpa, x, x);
+        defer x2.deinit(gpa);
+        var y2 = try nlsat.MultiPoly.mul(gpa, y, y);
+        defer y2.deinit(gpa);
+        var one = try nlsat.MultiPoly.constant(gpa, 1.0);
+        defer one.deinit(gpa);
+        var x2_y2 = try nlsat.MultiPoly.add(gpa, x2, y2);
+        defer x2_y2.deinit(gpa);
+        var p1 = try nlsat.MultiPoly.sub(gpa, x2_y2, one); // y^2 + x^2 - 1
+        defer p1.deinit(gpa);
+
+        var xy = try nlsat.MultiPoly.mul(gpa, x, y);
+        defer xy.deinit(gpa);
+        var c06 = try nlsat.MultiPoly.constant(gpa, 0.6);
+        defer c06.deinit(gpa);
+        var p2 = try nlsat.MultiPoly.sub(gpa, c06, xy); // 0.6 - x*y
+        defer p2.deinit(gpa);
+
+        var res_xy = try nlsat.resultantInVar(gpa, p1, p2, 1);
+        defer res_xy.deinit(gpa);
+        // Evaluate `res_xy(x)` at `x = 2.0`: `16 - 4 + 0.36 = 12.36`!
+        try testing.expectApproxEqAbs(@as(f64, 12.36), res_xy.evalFull(&.{2.0}), 1e-10);
+    }
+
+    // 2. Coupled 2D UNSAT (`x^2 + y^2 < 1 /\ x*y > 0.6`) vs SAT (`x^2 + y^2 < 1 /\ x*y > 0.4`) via SMT-LIB2:
+    {
+        const unsat_2d =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (< (+ (* x x) (* y y)) 1.0))
+            \\(assert (> (* x y) 0.6))
+            \\(check-sat)
+        ;
+        const out_u = try smtlib.SmtLibRunner.runToString(gpa, unsat_2d);
+        defer gpa.free(out_u);
+        try testing.expectEqualStrings("unsat\n", out_u);
+
+        const sat_2d =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (< (+ (* x x) (* y y)) 1.0))
+            \\(assert (> (* x y) 0.4))
+            \\(check-sat)
+        ;
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        const out_s = try runner.execToString(sat_2d);
+        defer gpa.free(out_s);
+        try testing.expectEqualStrings("sat\n", out_s);
+        const nm = runner.last_nra_model.?;
+        try testing.expect(nm[0] * nm[0] + nm[1] * nm[1] < 1.0);
+        try testing.expect(nm[0] * nm[1] > 0.4);
+    }
+
+    // 3. Algebraic irrational equality intersection (`x^2 + y^2 == 1 /\ x == y /\ x > 0` => `(1/sqrt(2), 1/sqrt(2))`):
+    {
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (+ (* x x) (* y y)) 1.0))
+            \\(assert (= x y))
+            \\(assert (> x 0.0))
+            \\(check-sat)
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n", out);
+        const nm = runner.last_nra_model.?;
+        const inv_sqrt2 = @sqrt(0.5);
+        try testing.expectApproxEqAbs(inv_sqrt2, nm[0], 1e-9);
+        try testing.expectApproxEqAbs(inv_sqrt2, nm[1], 1e-9);
+    }
+
+    // 4. 3D Ellipsoid + Symmetric Bilinear Form (`x^2 + y^2 + z^2 <= 1 /\ x*y + y*z + z*x >= 1.2` -> UNSAT over R^3!)
+    //    and 3D Ellipsoid + Hyperboloid Sheet (`x^2 + 2*y^2 + 3*z^2 <= 6 /\ x*y*z >= 0.5` -> SAT!):
+    {
+        const unsat_3d =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(declare-const z Real)
+            \\(assert (<= (+ (* x x) (* y y) (* z z)) 1.0))
+            \\(assert (>= (+ (* x y) (* y z) (* z x)) 1.2))
+            \\(check-sat)
+        ;
+        const out_3u = try smtlib.SmtLibRunner.runToString(gpa, unsat_3d);
+        defer gpa.free(out_3u);
+        try testing.expectEqualStrings("unsat\n", out_3u);
+
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        const out_3s = try runner.execToString(
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(declare-const z Real)
+            \\(assert (<= (+ (* x x) (* 2.0 (* y y)) (* 3.0 (* z z))) 6.0))
+            \\(assert (>= (* x y z) 0.5))
+            \\(check-sat)
+        );
+        defer gpa.free(out_3s);
+        try testing.expectEqualStrings("sat\n", out_3s);
+        const m = runner.last_nra_model.?;
+        try testing.expect(m[0] * m[0] + 2.0 * m[1] * m[1] + 3.0 * m[2] * m[2] <= 6.0 + 1e-8);
+        try testing.expect(m[0] * m[1] * m[2] >= 0.5 - 1e-8);
+    }
+}
+
+test "portfolio & alethe: 4-thread PortfolioSolver.solveWithProof PHP(6,5) + Alethe S-expr export & CLI check" {
+    const gpa = testing.allocator;
+
+    // 1. Build Pigeonhole Principle `PHP(6, 5)` (6 pigeons into 5 holes -> UNSAT!) and solve across 4 threads WITH proof!
+    {
+        var cnf = portfolio.CnfFormula.init(gpa);
+        defer cnf.deinit();
+        const pigeons: usize = 6;
+        const holes: usize = 5;
+        cnf.num_vars = @intCast(pigeons * holes);
+
+        // Each pigeon `p` in >= 1 hole:
+        var row_buf: [holes]sat.Lit = undefined;
+        for (0..pigeons) |p| {
+            for (0..holes) |h| {
+                row_buf[h] = sat.posLit(@intCast(p * holes + h));
+            }
+            try cnf.addClause(&row_buf);
+        }
+        // At most 1 pigeon per hole `h`:
+        for (0..holes) |h| {
+            for (0..pigeons) |p1| {
+                for (p1 + 1..pigeons) |p2| {
+                    try cnf.addClause(&.{
+                        sat.negLit(@intCast(p1 * holes + h)),
+                        sat.negLit(@intCast(p2 * holes + h)),
+                    });
+                }
+            }
+        }
+
+        var pres = try portfolio.PortfolioSolver.solveWithProof(gpa, &cnf, 4);
+        defer pres.deinit();
+        try testing.expectEqual(sat.SolveResult.unsat, pres.result);
+        try testing.expect(pres.proof_bundle != null);
+
+        // Verify directly with `<700L` `ProofChecker`!
+        const pb = &pres.proof_bundle.?;
+        try testing.expect(try pb.verifyChecked());
+
+        // Roundtrip through `LMPRF005` binary AND `Alethe` S-expression format!
+        const bin_bytes = try proof_io.serializeBinary(gpa, pb.asProblem(), pb.cert);
+        defer gpa.free(bin_bytes);
+        try testing.expect(try cli.checkProofBytes(gpa, bin_bytes));
+
+        const alethe_bytes = try proof_io.serializeAlethe(gpa, pb.asProblem(), pb.cert);
+        defer gpa.free(alethe_bytes);
+        try testing.expect(std.mem.indexOf(u8, alethe_bytes, "(assume h0 ") != null);
+        try testing.expect(std.mem.indexOf(u8, alethe_bytes, "(cl) :rule rup") != null);
+        // Pure propositional Alethe contains NO hex comment and parses directly back into `OwnedProofBundle`!
+        try testing.expect(std.mem.indexOf(u8, alethe_bytes, "lemma-bundle-hex") == null);
+        try testing.expect(try cli.checkProofBytes(gpa, alethe_bytes));
+    }
+
+    // 2. Unified `QF_UFLIA` theory Alethe proof (`eq_congruent` + `la_generic` + `rup`) + CLI `(get-proof)`!
+    {
+        const uflia_alethe =
+            \\(set-option :produce-proofs true)
+            \\(set-option :proof-format "alethe")
+            \\(declare-fun f (Int) Int)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (<= x y))
+            \\(assert (<= y x))
+            \\(assert (distinct (f x) (f y)))
+            \\(check-sat)
+            \\(get-proof)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, uflia_alethe);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "unsat\n"));
+        try testing.expect(std.mem.indexOf(u8, out, ":rule eq_congruent") != null);
+        try testing.expect(std.mem.indexOf(u8, out, ":rule la_disequality") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "(cl) :rule rup") != null);
+    }
+
+    // 3. End-to-end subprocess check: `lemma --portfolio=4 --proof-format=alethe --emit-proof=...` + `--check-proof=...`!
+    {
+        const smt_path = ".zig-cache/phase8_cli_pf.smt2";
+        const alethe_path = ".zig-cache/phase8_cli_pf.alethe";
+        const smt_src =
+            \\(set-logic QF_UF)
+            \\(declare-const p Bool)
+            \\(declare-const q Bool)
+            \\(assert (or p q))
+            \\(assert (or p (not q)))
+            \\(assert (or (not p) q))
+            \\(assert (or (not p) (not q)))
+            \\(check-sat)
+        ;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_src });
+        defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+        defer std.Io.Dir.cwd().deleteFile(testing.io, alethe_path) catch {};
+
+        const r1 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--portfolio=4", "--proof-format=alethe", "--emit-proof=" ++ alethe_path, smt_path },
+        });
+        defer gpa.free(r1.stdout);
+        defer gpa.free(r1.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r1.term);
+        try testing.expectEqualStrings("unsat\n", r1.stdout);
+
+        const r2 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ alethe_path },
+        });
+        defer gpa.free(r2.stdout);
+        defer gpa.free(r2.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r2.term);
+        try testing.expectEqualStrings("valid\n", r2.stdout);
+    }
+}
+
+test "oom: bv_prop 128-bit solver exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var s = bv_prop.BvPropSolver.init(allocator);
+            defer s.deinit();
+            const x = try s.bvVar(128);
+            const y = try s.bvVar(128);
+            try s.assertEq(try s.bvMul(x, try s.bvConst(0x9e3779b97f4a7c15, 128)), try s.bvConst(0x123456789abcdef1, 128));
+            try s.assertEq(try s.bvAdd(x, y), try s.bvConst(0xfedcba9876543210, 128));
+            var res = try s.solve();
+            defer res.deinit(allocator);
+            try testing.expect(res == .sat);
+
+            // Also check conflict-driven UNSAT learning path under exhaustive OOM:
+            var u = bv_prop.BvPropSolver.init(allocator);
+            defer u.deinit();
+            const a = try u.bvVar(64);
+            const b = try u.bvVar(64);
+            try u.assertTrue(try u.bvUle(a, try u.bvConst(3, 64)));
+            try u.assertTrue(try u.bvUle(b, try u.bvConst(3, 64)));
+            try u.assertEq(try u.bvAdd(a, b), try u.bvConst(3, 64));
+            try u.assertEq(try u.bvMul(a, b), try u.bvConst(5, 64));
+            var ures = try u.solve();
+            defer ures.deinit(allocator);
+            try testing.expect(ures == .unsat);
+        }
+    }.run, .{});
+}
+
+test "oom: nlsat multivariate CAD solver exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const unsat_script =
+                \\(set-logic QF_NRA)
+                \\(declare-const x Real)
+                \\(declare-const y Real)
+                \\(assert (< (+ (* x x) (* y y)) 1.0))
+                \\(assert (> (* x y) 0.6))
+                \\(check-sat)
+            ;
+            const out_u = try smtlib.SmtLibRunner.runToString(allocator, unsat_script);
+            defer allocator.free(out_u);
+            try testing.expectEqualStrings("unsat\n", out_u);
+
+            const sat_script =
+                \\(set-logic QF_NRA)
+                \\(declare-const x Real)
+                \\(declare-const y Real)
+                \\(assert (< (+ (* x x) (* y y)) 1.0))
+                \\(assert (> (* x y) 0.4))
+                \\(check-sat)
+            ;
+            const out_s = try smtlib.SmtLibRunner.runToString(allocator, sat_script);
+            defer allocator.free(out_s);
+            try testing.expectEqualStrings("sat\n", out_s);
+        }
+    }.run, .{});
+}
+
+test "oom: alethe proof export & portfolio proof builder exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. Portfolio `solveWithProof` + `serializeAlethe` + `deserializeAlethe` roundtrip:
+            var cnf = portfolio.CnfFormula.init(allocator);
+            defer cnf.deinit();
+            try cnf.addClause(&.{ sat.posLit(0), sat.posLit(1) });
+            try cnf.addClause(&.{ sat.posLit(0), sat.negLit(1) });
+            try cnf.addClause(&.{ sat.negLit(0), sat.posLit(1) });
+            try cnf.addClause(&.{ sat.negLit(0), sat.negLit(1) });
+
+            var pres = try portfolio.PortfolioSolver.solveWithProof(allocator, &cnf, 1);
+            defer pres.deinit();
+            try testing.expectEqual(sat.SolveResult.unsat, pres.result);
+            const pb = &pres.proof_bundle.?;
+            const al = try proof_io.serializeAlethe(allocator, pb.asProblem(), pb.cert);
+            defer allocator.free(al);
+            try testing.expect(try cli.checkProofBytes(allocator, al));
+
+            // 2. Theory `QF_UFLIA` Alethe export via `cli.executeInMemory`:
+            const opts = cli.CliOptions{
+                .produce_proof = true,
+                .proof_format = .alethe,
+            };
+            var run_out = try cli.executeInMemory(
+                allocator,
+                opts,
+                "(declare-const x Int)\n(assert (> x 5))\n(assert (< x 2))\n(check-sat)\n",
+                true,
+            );
+            defer run_out.deinit(allocator);
+            try testing.expect(run_out.proof_bytes != null);
+            try testing.expect(try cli.checkProofBytes(allocator, run_out.proof_bytes.?));
         }
     }.run, .{});
 }

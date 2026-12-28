@@ -42,6 +42,10 @@ pub const bv_sls = @import("bv_sls.zig");
 pub const mbqi = @import("mbqi.zig");
 pub const cli = @import("cli_runner.zig");
 
+// Phase 8 Word-Level 128-Bit BV Propagation (`bv_prop`) & Multivariate `NLSAT` CAD modules
+pub const bv_prop = @import("bv_prop.zig");
+pub const nlsat = @import("nlsat.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;
@@ -94,6 +98,10 @@ pub const RegexArena = strings.RegexArena;
 pub const LiaPdr = chc.LiaPdr;
 pub const PropPdr = chc.PropPdr;
 pub const BvSlsSolver = bv_sls.BvSlsSolver;
+pub const BvPropSolver = bv_prop.BvPropSolver;
+pub const BvAbsVal = bv_prop.BvAbsVal;
+pub const NlsatSolver = nlsat.NlsatSolver;
+pub const MultiPoly = nlsat.MultiPoly;
 
 test {
     _ = @import("tests.zig");

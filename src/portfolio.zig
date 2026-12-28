@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sat = @import("sat.zig");
+const proof_io = @import("proof_io.zig");
 
 pub const Var = sat.Var;
 pub const Lit = sat.Lit;
@@ -67,9 +68,13 @@ pub const PortfolioResult = struct {
     model: []bool,
     total_conflicts: u64,
     shared_clauses: usize,
+    /// Populated when `solveWithProof` proves `.unsat`: complete RUP `OwnedProofBundle`
+    /// verified by `<700L` `ProofChecker` (`LMPRF005` / `LEMMA-PROOF-V5` / `Alethe`).
+    proof_bundle: ?proof_io.OwnedProofBundle = null,
 
     pub fn deinit(self: *PortfolioResult) void {
         if (self.model.len > 0) self.allocator.free(self.model);
+        if (self.proof_bundle) |*pb| pb.deinit();
     }
 };
 
@@ -110,7 +115,7 @@ pub fn portfolioProfile(worker_idx: u32) sat.SatConfig {
 
 /// Multi-Threaded Parallel Portfolio CDCL Solver (`std.Thread`, zero external deps).
 /// Launches `num_threads` diverse CDCL workers with lock-light unit/glue (`LBD <= 2`)
-/// learned-clause exchange and atomic winner cancellation.
+/// learned-clause exchange, RUP-guarded parallel proof logging, and atomic winner cancellation.
 pub const PortfolioSolver = struct {
     const SharedState = struct {
         formula: *const CnfFormula,
@@ -118,27 +123,69 @@ pub const PortfolioSolver = struct {
         cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         winner_claimed: std.atomic.Value(u32) = std.atomic.Value(u32).init(std.math.maxInt(u32)),
         result: SolveResult = .unknown,
-        model_lock: std.atomic.Mutex = .unlocked,
         winning_model: []bool = &.{},
+        winning_proof: ?proof_io.OwnedProofBundle = null,
         total_conflicts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
         had_oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        emit_proof: bool = false,
         allocator: Allocator,
     };
 
     pub fn solve(allocator: Allocator, formula: *const CnfFormula, num_threads_in: usize) (Allocator.Error || sat.Error || std.Thread.SpawnError)!PortfolioResult {
+        return solveInternal(allocator, formula, num_threads_in, false);
+    }
+
+    /// Runs `num_threads` diverse parallel CDCL workers (with CaDiCaL inprocessing + RUP-guarded
+    /// unit/glue clause exchange and zero-contention per-worker RUP logging), returning an
+    /// `OwnedProofBundle` from the winning thread verified by `<700L` `ProofChecker`.
+    pub fn solveWithProof(allocator: Allocator, formula: *const CnfFormula, num_threads_in: usize) (Allocator.Error || sat.Error || std.Thread.SpawnError)!PortfolioResult {
+        return solveInternal(allocator, formula, num_threads_in, true);
+    }
+
+    fn exportWorkerProofBundle(allocator: Allocator, solver: *const sat.SatSolver) Allocator.Error!proof_io.OwnedProofBundle {
+        const orig_clauses = try allocator.alloc([]u32, solver.orig_clauses_log.items.len);
+        var built_orig: usize = 0;
+        errdefer {
+            for (orig_clauses[0..built_orig]) |c| allocator.free(c);
+            allocator.free(orig_clauses);
+        }
+        for (solver.orig_clauses_log.items, 0..) |cl, idx| {
+            orig_clauses[idx] = try allocator.dupe(u32, cl);
+            built_orig = idx + 1;
+        }
+        const cert = try solver.buildRupProof(allocator);
+        return .{
+            .allocator = allocator,
+            .clauses = orig_clauses,
+            .cert = cert,
+        };
+    }
+
+    fn solveInternal(
+        allocator: Allocator,
+        formula: *const CnfFormula,
+        num_threads_in: usize,
+        emit_proof: bool,
+    ) (Allocator.Error || sat.Error || std.Thread.SpawnError)!PortfolioResult {
         const n_threads: usize = @max(1, @min(num_threads_in, 16));
 
         // Fast single-thread path (also avoids thread-spawn overhead when `num_threads == 1`).
         if (n_threads == 1) {
             var s = sat.SatSolver.initWithConfig(allocator, portfolioProfile(0));
             defer s.deinit();
+            s.enable_proof_log = emit_proof;
             try formula.loadInto(&s);
             const res = try s.solve();
             var model: []bool = &.{};
+            errdefer if (model.len > 0) allocator.free(model);
             if (res == .sat and formula.num_vars > 0) {
                 model = try allocator.alloc(bool, formula.num_vars);
                 for (0..formula.num_vars) |v| model[v] = s.modelValue(@intCast(v));
             }
+            const pbundle: ?proof_io.OwnedProofBundle = if (emit_proof and res == .unsat)
+                try exportWorkerProofBundle(allocator, &s)
+            else
+                null;
             return .{
                 .allocator = allocator,
                 .result = res,
@@ -146,16 +193,21 @@ pub const PortfolioSolver = struct {
                 .model = model,
                 .total_conflicts = s.stats.conflicts,
                 .shared_clauses = 0,
+                .proof_bundle = pbundle,
             };
         }
 
         var shared: SharedState = .{
             .formula = formula,
             .bus = sat.SharedClauseBus.init(allocator),
+            .emit_proof = emit_proof,
             .allocator = allocator,
         };
         defer shared.bus.deinit();
-        errdefer if (shared.winning_model.len > 0) allocator.free(shared.winning_model);
+        errdefer {
+            if (shared.winning_model.len > 0) allocator.free(shared.winning_model);
+            if (shared.winning_proof) |*wp| wp.deinit();
+        }
 
         const threads = try allocator.alloc(std.Thread, n_threads);
         defer allocator.free(threads);
@@ -172,7 +224,15 @@ pub const PortfolioSolver = struct {
         }
         for (threads[0..spawned]) |th| th.join();
 
-        if (shared.had_oom.load(.acquire) and shared.winner_claimed.load(.acquire) == std.math.maxInt(u32)) {
+        if (shared.had_oom.load(.acquire) and (emit_proof or shared.winner_claimed.load(.acquire) == std.math.maxInt(u32))) {
+            if (shared.winning_model.len > 0) {
+                allocator.free(shared.winning_model);
+                shared.winning_model = &.{};
+            }
+            if (shared.winning_proof) |*wp| {
+                wp.deinit();
+                shared.winning_proof = null;
+            }
             return error.OutOfMemory;
         }
 
@@ -183,6 +243,7 @@ pub const PortfolioSolver = struct {
             .model = shared.winning_model,
             .total_conflicts = shared.total_conflicts.load(.acquire),
             .shared_clauses = shared.bus.count(),
+            .proof_bundle = shared.winning_proof,
         };
     }
 
@@ -192,14 +253,17 @@ pub const PortfolioSolver = struct {
         solver.cancel_flag = &shared.cancel;
         solver.shared_bus = &shared.bus;
         solver.worker_id = worker_id;
+        solver.enable_proof_log = shared.emit_proof;
 
         shared.formula.loadInto(&solver) catch {
             shared.had_oom.store(true, .release);
+            shared.cancel.store(true, .release);
             return;
         };
 
         const res = solver.solve() catch {
             shared.had_oom.store(true, .release);
+            shared.cancel.store(true, .release);
             return;
         };
         _ = shared.total_conflicts.fetchAdd(solver.stats.conflicts, .monotonic);
@@ -210,6 +274,12 @@ pub const PortfolioSolver = struct {
                     if (shared.allocator.alloc(bool, shared.formula.num_vars)) |mbuf| {
                         for (0..shared.formula.num_vars) |v| mbuf[v] = solver.modelValue(@intCast(v));
                         shared.winning_model = mbuf;
+                    } else |_| {
+                        shared.had_oom.store(true, .release);
+                    }
+                } else if (res == .unsat and shared.emit_proof) {
+                    if (exportWorkerProofBundle(shared.allocator, &solver)) |pb| {
+                        shared.winning_proof = pb;
                     } else |_| {
                         shared.had_oom.store(true, .release);
                     }

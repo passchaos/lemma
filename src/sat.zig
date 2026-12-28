@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const proof = @import("proof.zig");
+const inprocess = @import("inprocess.zig");
 
 pub const Var = u32;
 pub const Lit = u32;
@@ -62,19 +63,33 @@ const Watch = struct {
     tag_cref: u32,
 };
 
-const ClauseFlags = packed struct(u16) {
+pub const ClauseFlags = packed struct(u16) {
     learned: bool = false,
     deleted: bool = false,
     used: bool = false,
+    vivifying: bool = false,
     tier: u2 = 0, // 0: original/core (lbd<=2), 1: tier2 (3..6), 2: local (>6)
-    _pad: u11 = 0,
+    _pad: u10 = 0,
 };
 
-const ClauseHeader = struct {
+pub const ClauseHeader = struct {
     offset: u32,
     len: u32,
     lbd: u16,
     flags: ClauseFlags,
+};
+
+pub const BveEntry = struct {
+    v: Var,
+    pos_clauses: [][]Lit,
+    neg_clauses: [][]Lit,
+
+    pub fn deinit(self: *const BveEntry, allocator: Allocator) void {
+        for (self.pos_clauses) |c| allocator.free(c);
+        allocator.free(self.pos_clauses);
+        for (self.neg_clauses) |c| allocator.free(c);
+        allocator.free(self.neg_clauses);
+    }
 };
 
 pub const InitialPhase = enum(u8) {
@@ -92,6 +107,11 @@ pub const SatConfig = struct {
     random_seed: u64 = 0x1234_5678_9abc_def0,
     reduce_init: u64 = 2000,
     enable_clause_minimization: bool = true,
+    enable_inprocessing: bool = true,
+    enable_rephasing: bool = true,
+    first_inprocess_conflicts: u64 = 300,
+    rephase_interval: u64 = 4000,
+    inprocess_interval: u64 = 3000,
 };
 
 /// Thread-safe bounded shared learned-clause exchange bus (units & glue clauses LBD <= 2, len <= 4).
@@ -155,6 +175,13 @@ pub const Stats = struct {
     deleted_clauses: u64 = 0,
     theory_propagations: u64 = 0,
     theory_conflicts: u64 = 0,
+    subsumed_clauses: u64 = 0,
+    ssr_strengthened: u64 = 0,
+    vivified_clauses: u64 = 0,
+    probed_units: u64 = 0,
+    hbr_binaries: u64 = 0,
+    eliminated_vars: u64 = 0,
+    rephases: u64 = 0,
 };
 
 const NoOpTheory = struct {
@@ -235,10 +262,23 @@ pub const SatSolver = struct {
     // Minimal UNSAT core (subset of user assumption literals) after `solveWithAssumptions` returns `.unsat`
     unsat_core: std.ArrayList(Lit) = .empty,
 
-    // Optional DRAT/RUP proof logging
+    // Phase 5 CaDiCaL-grade inprocessing, BVE reconstruction & target/best rephasing
+    best_phase: std.ArrayList(u8) = .empty,
+    eliminated: std.ArrayList(u8) = .empty,
+    frozen: std.ArrayList(u8) = .empty,
+    bve_stack: std.ArrayList(BveEntry) = .empty,
+    max_trail_len: usize = 0,
+    next_rephase_conflicts: u64 = 4000,
+    rephase_count: u32 = 0,
+    next_inprocess_conflicts: u64 = 300,
+    preprocessed_once: bool = false,
+
+    // Optional DRAT/RUP & unified SMT proof logging
     enable_proof_log: bool = false,
+    lock_orig_clauses: bool = false,
     orig_clauses_log: std.ArrayList([]Lit) = .empty,
     rup_steps: std.ArrayList(proof.RupStep) = .empty,
+    proof_step_sink: ?*std.ArrayList(proof.SmtStep) = null,
 
     pub fn init(allocator: Allocator) SatSolver {
         return .{ .allocator = allocator };
@@ -251,6 +291,8 @@ pub const SatSolver = struct {
             .luby_limit = config.luby_base,
             .next_reduce_conflicts = config.reduce_init,
             .reduce_interval = config.reduce_init,
+            .next_rephase_conflicts = config.rephase_interval,
+            .next_inprocess_conflicts = @min(@as(u64, 300), config.inprocess_interval),
         };
     }
 
@@ -291,6 +333,15 @@ pub const SatSolver = struct {
         };
         self.rup_steps.deinit(self.allocator);
         self.unsat_core.deinit(self.allocator);
+        self.best_phase.deinit(self.allocator);
+        self.eliminated.deinit(self.allocator);
+        self.frozen.deinit(self.allocator);
+        for (self.bve_stack.items) |*e| e.deinit(self.allocator);
+        self.bve_stack.deinit(self.allocator);
+    }
+
+    pub fn freezeVar(self: *SatSolver, v: Var) void {
+        if (v < self.frozen.items.len) self.frozen.items[v] = 1;
     }
 
     /// Returns the minimal UNSAT core (subset of user assumption literals) from the last
@@ -315,6 +366,9 @@ pub const SatSolver = struct {
         errdefer {
             self.assigns.shrinkRetainingCapacity(old_len);
             self.saved_phase.shrinkRetainingCapacity(old_len);
+            self.best_phase.shrinkRetainingCapacity(old_len);
+            self.eliminated.shrinkRetainingCapacity(old_len);
+            self.frozen.shrinkRetainingCapacity(old_len);
             self.levels.shrinkRetainingCapacity(old_len);
             self.reasons.shrinkRetainingCapacity(old_len);
             self.activity.shrinkRetainingCapacity(old_len);
@@ -335,6 +389,9 @@ pub const SatSolver = struct {
         };
         try self.assigns.append(self.allocator, 0);
         try self.saved_phase.append(self.allocator, init_phase);
+        try self.best_phase.append(self.allocator, init_phase);
+        try self.eliminated.append(self.allocator, 0);
+        try self.frozen.append(self.allocator, 0);
         try self.levels.append(self.allocator, 0);
         try self.reasons.append(self.allocator, invalid_clause);
         try self.activity.append(self.allocator, 0.0);
@@ -371,7 +428,9 @@ pub const SatSolver = struct {
     /// Incremental scope push using a fresh activation literal.
     pub fn push(self: *SatSolver) Allocator.Error!void {
         self.backtrack(0);
+        if (self.bve_stack.items.len > 0) try self.reactivateAllEliminated();
         const act_var = try self.newVar();
+        self.frozen.items[act_var] = 1;
         try self.scope_lits.append(self.allocator, posLit(act_var));
     }
 
@@ -393,8 +452,17 @@ pub const SatSolver = struct {
     pub fn addClause(self: *SatSolver, raw_lits: []const Lit) Error!void {
         // Ensure we are at decision level 0 for permanent/scoped user clause addition.
         if (self.currentLevel() > 0) self.backtrack(0);
+        if (self.bve_stack.items.len > 0) {
+            for (raw_lits) |l| {
+                const v = varOf(l);
+                if (v < self.eliminated.items.len and self.eliminated.items[v] != 0) {
+                    try self.reactivateAllEliminated();
+                    break;
+                }
+            }
+        }
 
-        if (self.enable_proof_log and self.scope_lits.items.len == 0) {
+        if (!self.lock_orig_clauses and self.enable_proof_log and self.scope_lits.items.len == 0) {
             const copy = try self.allocator.dupe(Lit, raw_lits);
             errdefer self.allocator.free(copy);
             try self.orig_clauses_log.append(self.allocator, copy);
@@ -489,10 +557,21 @@ pub const SatSolver = struct {
 
     /// Main CDCL(T) search loop with optional assumptions and theory solver hook.
     pub fn solveWithTheory(self: *SatSolver, extra_assumptions: []const Lit, theory: anytype) !SolveResult {
+        self.unsat_core.clearRetainingCapacity();
         if (self.unsat_at_root) return .unsat;
 
-        // Backtrack to level 0 before starting a fresh incremental call.
+        // Backtrack to level 0 before starting a fresh incremental call & clear BVE witness values.
         self.backtrackWithTheory(0, theory);
+        for (self.bve_stack.items) |e| self.assigns.items[e.v] = 0;
+        if (extra_assumptions.len > 0 and self.bve_stack.items.len > 0) {
+            for (extra_assumptions) |a| {
+                const v = varOf(a);
+                if (v < self.eliminated.items.len and self.eliminated.items[v] != 0) {
+                    try self.reactivateAllEliminated();
+                    break;
+                }
+            }
+        }
 
         var all_assumptions: std.ArrayList(Lit) = .empty;
         defer all_assumptions.deinit(self.allocator);
@@ -505,12 +584,19 @@ pub const SatSolver = struct {
 
         const has_assumptions = all_assumptions.items.len > 0;
         const is_pure_sat = (@TypeOf(theory) == *NoOpTheory) and !has_assumptions;
+        const log_rup = is_pure_sat or (self.proof_step_sink != null and !has_assumptions);
 
         // Initial level-0 propagation.
         if ((try self.propagate()) != null) {
             self.unsat_at_root = true;
-            if (is_pure_sat) try self.logRupAdd(&.{});
+            if (log_rup) try self.logRupAdd(&.{});
             return .unsat;
+        }
+
+        // Arm first CaDiCaL inprocessing pass for `first_inprocess_conflicts` so <150-conflict
+        // microsecond queries pay zero preprocessing overhead while hard SAT/BV/FP queries get full BVE+vivify!
+        if (!self.preprocessed_once) {
+            self.next_inprocess_conflicts = self.stats.conflicts + self.config.first_inprocess_conflicts;
         }
 
         var local_conflicts: u64 = 0;
@@ -541,6 +627,14 @@ pub const SatSolver = struct {
                 break;
             }
 
+            // Track longest conflict-free trail (`best_phase`) for CaDiCaL target/best rephasing.
+            if (conflict_cref == null and theory_conflict == null and self.trail.items.len > self.max_trail_len) {
+                self.max_trail_len = self.trail.items.len;
+                for (self.trail.items) |tl| {
+                    self.best_phase.items[varOf(tl)] = if (isNeg(tl)) 0 else 1;
+                }
+            }
+
             // 2. Conflict handling (SAT or Theory conflict -> 1-UIP learning & non-chronological backjump).
             if (conflict_cref != null or theory_conflict != null) {
                 self.stats.conflicts += 1;
@@ -567,7 +661,10 @@ pub const SatSolver = struct {
                         if (lvl > max_lvl) max_lvl = lvl;
                     }
                     if (max_lvl == 0) {
-                        if (!has_assumptions) self.unsat_at_root = true;
+                        if (!has_assumptions) {
+                            self.unsat_at_root = true;
+                            if (log_rup) try self.logRupAdd(&.{});
+                        }
                         self.backtrackWithTheory(0, theory);
                         return .unsat;
                     }
@@ -579,7 +676,7 @@ pub const SatSolver = struct {
                 if (self.currentLevel() == 0) {
                     if (!has_assumptions) {
                         self.unsat_at_root = true;
-                        if (is_pure_sat) try self.logRupAdd(&.{});
+                        if (log_rup) try self.logRupAdd(&.{});
                     }
                     self.backtrackWithTheory(0, theory);
                     return .unsat;
@@ -598,12 +695,12 @@ pub const SatSolver = struct {
                 }
 
                 if (self.learnt_buf.items.len == 1) {
-                    if (is_pure_sat) try self.logRupAdd(self.learnt_buf.items);
+                    if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                     try self.enqueue(self.learnt_buf.items[0], invalid_clause);
                 } else {
                     const cref = try self.attachClause(self.learnt_buf.items, true, analysis.lbd);
                     self.stats.learned_clauses += 1;
-                    if (is_pure_sat) try self.logRupAdd(self.learnt_buf.items);
+                    if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                     try self.enqueue(self.learnt_buf.items[0], cref);
                 }
 
@@ -611,7 +708,7 @@ pub const SatSolver = struct {
 
                 // Periodic tiered LBD clause database reduction.
                 if (self.stats.conflicts >= self.next_reduce_conflicts) {
-                    try self.reduceClauseDb(is_pure_sat);
+                    try self.reduceClauseDb(log_rup);
                     self.reduce_interval += 300;
                     self.next_reduce_conflicts = self.stats.conflicts + self.reduce_interval;
                 }
@@ -632,6 +729,24 @@ pub const SatSolver = struct {
                     self.luby_limit = @as(u64, luby(self.luby_index)) * self.config.luby_base;
                 }
                 self.backtrackWithTheory(0, theory);
+                // CaDiCaL-style periodic phase rephasing (`positive` -> `best` -> `inverted` -> `negative`).
+                if (self.config.enable_rephasing and self.stats.conflicts >= self.next_rephase_conflicts) {
+                    self.rephase();
+                    self.next_rephase_conflicts = self.stats.conflicts + self.config.rephase_interval * (@as(u64, self.rephase_count) + 1);
+                }
+                // CaDiCaL-grade inprocessing: full BVE + SSR + Probing + Vivify on first trigger, then periodic rounds.
+                if (is_pure_sat and self.config.enable_inprocessing and self.scope_lits.items.len == 0 and
+                    self.stats.conflicts >= self.next_inprocess_conflicts)
+                {
+                    if (!self.preprocessed_once) {
+                        self.preprocessed_once = true;
+                        try inprocess.preprocess(self, true);
+                    } else {
+                        try inprocess.inprocessRound(self, true);
+                    }
+                    self.next_inprocess_conflicts = self.stats.conflicts + self.config.inprocess_interval + (self.stats.conflicts >> 1);
+                    if (self.unsat_at_root) return .unsat;
+                }
                 // Import sibling-learned unit & glue clauses cleanly at level 0.
                 if (is_pure_sat and self.shared_bus != null) {
                     if (!(try self.importSharedClauses())) {
@@ -682,7 +797,10 @@ pub const SatSolver = struct {
 
             // 6. All boolean variables assigned -> run CDCL(T) final theory check!
             switch (try theory.finalCheck(self)) {
-                .ok => return .sat,
+                .ok => {
+                    if (self.bve_stack.items.len > 0) self.reconstructModel();
+                    return .sat;
+                },
                 .recheck => {
                     if (self.unsat_at_root) return .unsat;
                     continue;
@@ -701,7 +819,10 @@ pub const SatSolver = struct {
                         if (lvl > max_lvl) max_lvl = lvl;
                     }
                     if (max_lvl == 0) {
-                        if (!has_assumptions) self.unsat_at_root = true;
+                        if (!has_assumptions) {
+                            self.unsat_at_root = true;
+                            if (log_rup) try self.logRupAdd(&.{});
+                        }
                         self.backtrackWithTheory(0, theory);
                         return .unsat;
                     }
@@ -711,10 +832,12 @@ pub const SatSolver = struct {
                     const analysis = try self.analyzeConflict(null, clits, theory);
                     self.backtrackWithTheory(analysis.bt_level, theory);
                     if (self.learnt_buf.items.len == 1) {
+                        if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                         try self.enqueue(self.learnt_buf.items[0], invalid_clause);
                     } else {
                         const cref = try self.attachClause(self.learnt_buf.items, true, analysis.lbd);
                         self.stats.learned_clauses += 1;
+                        if (log_rup) try self.logRupAdd(self.learnt_buf.items);
                         try self.enqueue(self.learnt_buf.items[0], cref);
                     }
                     self.decayVarActivity();
@@ -751,17 +874,17 @@ pub const SatSolver = struct {
 
     // --- Internal BCP, 1-UIP Conflict Analysis, Clause DB & EVSIDS Heap ---
 
-    fn clauseSlice(self: *const SatSolver, cref: ClauseRef) []const Lit {
+    pub fn clauseSlice(self: *const SatSolver, cref: ClauseRef) []const Lit {
         const h = self.clauses.items[cref];
         return self.clause_lits.items[h.offset..][0..h.len];
     }
 
-    fn clauseSliceMut(self: *SatSolver, cref: ClauseRef) []Lit {
+    pub fn clauseSliceMut(self: *SatSolver, cref: ClauseRef) []Lit {
         const h = self.clauses.items[cref];
         return self.clause_lits.items[h.offset..][0..h.len];
     }
 
-    fn attachClause(self: *SatSolver, lits: []const Lit, learned: bool, lbd: u16) Allocator.Error!ClauseRef {
+    pub fn attachClause(self: *SatSolver, lits: []const Lit, learned: bool, lbd: u16) Allocator.Error!ClauseRef {
         std.debug.assert(lits.len >= 2);
         const offset: u32 = @intCast(self.clause_lits.items.len);
         const cref: ClauseRef = @intCast(self.clauses.items.len);
@@ -794,7 +917,7 @@ pub const SatSolver = struct {
         return cref;
     }
 
-    fn enqueue(self: *SatSolver, l: Lit, reason: ClauseRef) Allocator.Error!void {
+    pub fn enqueue(self: *SatSolver, l: Lit, reason: ClauseRef) Allocator.Error!void {
         const v = varOf(l);
         std.debug.assert(self.assigns.items[v] == 0);
         try self.trail.append(self.allocator, l);
@@ -805,7 +928,7 @@ pub const SatSolver = struct {
     }
 
     /// High-speed 2-Watched-Literal BCP with blocking literals and inline binary fast path.
-    fn propagate(self: *SatSolver) Allocator.Error!?ClauseRef {
+    pub fn propagate(self: *SatSolver) Allocator.Error!?ClauseRef {
         while (self.qhead < self.trail.items.len) {
             const p = self.trail.items[self.qhead];
             self.qhead += 1;
@@ -827,7 +950,13 @@ pub const SatSolver = struct {
                 }
 
                 const cref = w.tag_cref & cref_mask;
-                if (self.clauses.items[cref].flags.deleted) continue;
+                const cflags = self.clauses.items[cref].flags;
+                if (cflags.deleted) continue;
+                if (cflags.vivifying) {
+                    ws.items[write_idx] = w;
+                    write_idx += 1;
+                    continue;
+                }
 
                 // 2. Inline binary-clause fast path (zero clause_lits access!).
                 if ((w.tag_cref & binary_watch_bit) != 0) {
@@ -1214,11 +1343,7 @@ pub const SatSolver = struct {
         for (cands.items[0..to_delete]) |cref| {
             self.clauses.items[cref].flags.deleted = true;
             self.stats.deleted_clauses += 1;
-            if (log_del and self.enable_proof_log) {
-                const copy = try self.allocator.dupe(u32, self.clauseSlice(cref));
-                errdefer self.allocator.free(copy);
-                try self.rup_steps.append(self.allocator, .{ .delete = copy });
-            }
+            if (log_del) try self.logRupDelete(self.clauseSlice(cref));
         }
     }
 
@@ -1246,11 +1371,157 @@ pub const SatSolver = struct {
         theory.backtrack(target_level);
     }
 
-    fn logRupAdd(self: *SatSolver, lits: []const Lit) Allocator.Error!void {
+    pub fn logRupAdd(self: *SatSolver, lits: []const Lit) Allocator.Error!void {
+        if (self.proof_step_sink) |sink| {
+            const copy = try self.allocator.dupe(u32, lits);
+            errdefer self.allocator.free(copy);
+            try sink.append(self.allocator, .{ .rup_add = copy });
+            return;
+        }
         if (!self.enable_proof_log) return;
         const copy = try self.allocator.dupe(u32, lits);
         errdefer self.allocator.free(copy);
         try self.rup_steps.append(self.allocator, .{ .add = copy });
+    }
+
+    pub fn logRupDelete(self: *SatSolver, lits: []const Lit) Allocator.Error!void {
+        if (self.proof_step_sink) |sink| {
+            const copy = try self.allocator.dupe(u32, lits);
+            errdefer self.allocator.free(copy);
+            try sink.append(self.allocator, .{ .rup_del = copy });
+            return;
+        }
+        if (!self.enable_proof_log) return;
+        const copy = try self.allocator.dupe(u32, lits);
+        errdefer self.allocator.free(copy);
+        try self.rup_steps.append(self.allocator, .{ .delete = copy });
+    }
+
+    pub fn deleteClauseRef(self: *SatSolver, cref: ClauseRef) Allocator.Error!void {
+        if (self.clauses.items[cref].flags.deleted) return;
+        self.clauses.items[cref].flags.deleted = true;
+        self.stats.deleted_clauses += 1;
+        try self.logRupDelete(self.clauseSlice(cref));
+    }
+
+    pub fn compactWatches(self: *SatSolver) void {
+        for (self.watches.items) |*ws| {
+            var w: usize = 0;
+            for (ws.items) |entry| {
+                const cref = entry.tag_cref & cref_mask;
+                if (!self.clauses.items[cref].flags.deleted) {
+                    ws.items[w] = entry;
+                    w += 1;
+                }
+            }
+            ws.shrinkRetainingCapacity(w);
+        }
+    }
+
+    pub fn pushBveEntry(self: *SatSolver, v: Var, pos_crefs: []const ClauseRef, neg_crefs: []const ClauseRef) Allocator.Error!void {
+        const pos_cls = try self.allocator.alloc([]Lit, pos_crefs.len);
+        var p_built: usize = 0;
+        errdefer {
+            for (pos_cls[0..p_built]) |c| self.allocator.free(c);
+            self.allocator.free(pos_cls);
+        }
+        for (pos_crefs, 0..) |cr, i| {
+            pos_cls[i] = try self.allocator.dupe(Lit, self.clauseSlice(cr));
+            p_built = i + 1;
+        }
+
+        const neg_cls = try self.allocator.alloc([]Lit, neg_crefs.len);
+        var n_built: usize = 0;
+        errdefer {
+            for (neg_cls[0..n_built]) |c| self.allocator.free(c);
+            self.allocator.free(neg_cls);
+        }
+        for (neg_crefs, 0..) |cr, i| {
+            neg_cls[i] = try self.allocator.dupe(Lit, self.clauseSlice(cr));
+            n_built = i + 1;
+        }
+
+        try self.bve_stack.append(self.allocator, .{ .v = v, .pos_clauses = pos_cls, .neg_clauses = neg_cls });
+    }
+
+    /// Reconstructs exact satisfying assignments for all BVE-eliminated variables in reverse stack order.
+    pub fn reconstructModel(self: *SatSolver) void {
+        var i: usize = self.bve_stack.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.bve_stack.items[i];
+            // Default `v = false` (satisfies all negative clauses `~v | N_j`).
+            self.assigns.items[entry.v] = 2;
+            self.saved_phase.items[entry.v] = 0;
+            for (entry.pos_clauses) |cl| {
+                var sat_cl = false;
+                for (cl) |l| {
+                    if (self.litVal(l) == .true_) {
+                        sat_cl = true;
+                        break;
+                    }
+                }
+                if (!sat_cl) {
+                    // By BVE soundness (`P_i | N_j` all satisfied), all `N_j` are TRUE -> `v = true` satisfies ALL clauses!
+                    self.assigns.items[entry.v] = 1;
+                    self.saved_phase.items[entry.v] = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reactivates eliminated variables in reverse order if incremental `push`/`addClause`/`assumptions` touches them.
+    pub fn reactivateAllEliminated(self: *SatSolver) Allocator.Error!void {
+        self.backtrack(0);
+        var tmp: std.ArrayList(Lit) = .empty;
+        defer tmp.deinit(self.allocator);
+        while (self.bve_stack.pop()) |entry| {
+            defer entry.deinit(self.allocator);
+            self.eliminated.items[entry.v] = 0;
+            self.assigns.items[entry.v] = 0;
+            try self.heapInsert(entry.v);
+            for ([_][][]Lit{ entry.pos_clauses, entry.neg_clauses }) |group| {
+                for (group) |cl| {
+                    if (self.unsat_at_root) continue;
+                    tmp.clearRetainingCapacity();
+                    var sat_cl = false;
+                    for (cl) |l| switch (self.litVal(l)) {
+                        .true_ => {
+                            sat_cl = true;
+                            break;
+                        },
+                        .false_ => {},
+                        .unassigned => try tmp.append(self.allocator, l),
+                    };
+                    if (sat_cl) continue;
+                    if (tmp.items.len == 0) {
+                        self.unsat_at_root = true;
+                    } else if (tmp.items.len == 1) {
+                        try self.enqueue(tmp.items[0], invalid_clause);
+                        if ((try self.propagate()) != null) self.unsat_at_root = true;
+                    } else {
+                        _ = try self.attachClause(tmp.items, false, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rephase(self: *SatSolver) void {
+        const mode = self.rephase_count & 3;
+        self.rephase_count +%= 1;
+        self.stats.rephases += 1;
+        self.max_trail_len = 0;
+        for (0..self.saved_phase.items.len) |v| {
+            self.saved_phase.items[v] = switch (mode) {
+                0 => self.best_phase.items[v], // CaDiCaL target/best phase first!
+                1 => 1, // positive phase
+                2 => if (self.watches.items[negLit(@intCast(v))].items.len >=
+                    self.watches.items[posLit(@intCast(v))].items.len) @as(u8, 1) else @as(u8, 0),
+                else => 1 - self.saved_phase.items[v], // inverted phase
+            };
+        }
     }
 
     // --- EVSIDS Activity Binary Max-Heap ---
@@ -1360,7 +1631,7 @@ pub const SatSolver = struct {
 
     fn pickBranchVar(self: *SatSolver) ?Var {
         while (self.heapPop()) |v| {
-            if (self.assigns.items[v] == 0) return v;
+            if (self.assigns.items[v] == 0 and self.eliminated.items[v] == 0) return v;
         }
         return null;
     }

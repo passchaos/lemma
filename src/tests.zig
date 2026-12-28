@@ -21,6 +21,9 @@ const arrays = @import("arrays.zig");
 const bv_opt = @import("bv_opt.zig");
 const omt = @import("omt.zig");
 const nia = @import("nia.zig");
+const inprocess = @import("inprocess.zig");
+const datatypes = @import("datatypes.zig");
+const proof_io = @import("proof_io.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -2340,6 +2343,387 @@ test "oom: nia exhaustive allocation failure safety" {
             var res = try ns.solve();
             defer res.deinit();
             try testing.expectEqual(nia.NiaResult.unsat, res);
+        }
+    }.run, .{});
+}
+
+// ---------------------------------------------------------------------------
+// 19. Phase 5: CaDiCaL-Grade Inprocessing, Algebraic Datatypes & Unified Proofs
+// ---------------------------------------------------------------------------
+
+test "inprocess: BVE + witness reconstruction, subsumption/SSR, probing/HBR, vivification & RUP" {
+    const gpa = testing.allocator;
+
+    // 1. BVE + Exact Model Reconstruction on Tseitin / gate-chain SAT formula:
+    //    Introduce intermediate gate variables `g_i <=> (a_i /\ b_i)` that BVE eliminates,
+    //    solve, and verify every original clause is satisfied by the reconstructed model!
+    {
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const OrigClause = [3]sat.Lit;
+        var orig: std.ArrayList(OrigClause) = .empty;
+        defer orig.deinit(gpa);
+
+        var gates: [8]sat.Var = undefined;
+        for (0..8) |i| {
+            const a = try s.newVar();
+            const b = try s.newVar();
+            const g = try s.newVar();
+            gates[i] = g;
+            // g => a, g => b, (a /\ b) => g  (encoded as 3-clauses with helper h so BVE eliminates g!)
+            const h = try s.newVar();
+            const c1: OrigClause = .{ sat.neg(sat.posLit(g)), sat.posLit(a), sat.posLit(h) };
+            const c2: OrigClause = .{ sat.neg(sat.posLit(g)), sat.posLit(a), sat.neg(sat.posLit(h)) };
+            const c3: OrigClause = .{ sat.neg(sat.posLit(g)), sat.posLit(b), sat.posLit(h) };
+            const c4: OrigClause = .{ sat.neg(sat.posLit(g)), sat.posLit(b), sat.neg(sat.posLit(h)) };
+            const c5: OrigClause = .{ sat.posLit(g), sat.neg(sat.posLit(a)), sat.neg(sat.posLit(b)) };
+            for ([_]OrigClause{ c1, c2, c3, c4, c5 }) |cl| {
+                try orig.append(gpa, cl);
+                try s.addClause(&cl);
+            }
+        }
+        // Require at least two gates true and two gates false.
+        try s.addClause(&.{ sat.posLit(gates[0]), sat.posLit(gates[1]), sat.posLit(gates[2]) });
+        try s.addClause(&.{ sat.neg(gates[3]), sat.neg(gates[4]), sat.neg(gates[5]) });
+        try orig.append(gpa, .{ sat.posLit(gates[0]), sat.posLit(gates[1]), sat.posLit(gates[2]) });
+        try orig.append(gpa, .{ sat.neg(gates[3]), sat.neg(gates[4]), sat.neg(gates[5]) });
+
+        try inprocess.preprocess(&s, true);
+        try testing.expect(s.stats.eliminated_vars > 0 or s.stats.ssr_strengthened > 0);
+        try testing.expectEqual(sat.SolveResult.sat, try s.solve());
+
+        for (orig.items) |cl| {
+            var sat_cl = false;
+            for (cl) |lit| {
+                const mv = s.modelValue(sat.varOf(lit));
+                if (if (sat.isNeg(lit)) !mv else mv) sat_cl = true;
+            }
+            try testing.expect(sat_cl);
+        }
+    }
+
+    // 2. Failed-Literal Probing + Self-Subsuming Resolution + Vivification + RUP Verification on PHP(6,5)!
+    {
+        var s = sat.SatSolver.initWithProofLog(gpa);
+        defer s.deinit();
+
+        const p_cnt: usize = 6;
+        const h_cnt: usize = 5;
+        var vars: [p_cnt][h_cnt]sat.Var = undefined;
+        for (0..p_cnt) |i| {
+            for (0..h_cnt) |j| vars[i][j] = try s.newVar();
+        }
+        for (0..p_cnt) |i| {
+            var row: [h_cnt]sat.Lit = undefined;
+            for (0..h_cnt) |j| row[j] = sat.posLit(vars[i][j]);
+            try s.addClause(&row);
+        }
+        for (0..h_cnt) |j| {
+            for (0..p_cnt) |pa| {
+                for (pa + 1..p_cnt) |pb| {
+                    try s.addBinary(sat.neg(sat.posLit(vars[pa][j])), sat.neg(sat.posLit(vars[pb][j])));
+                }
+            }
+        }
+
+        try inprocess.preprocess(&s, true);
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+
+        var cert = try s.buildRupProof(gpa);
+        defer cert.deinit(gpa);
+        try testing.expect(try ProofChecker.verifyChecked(gpa, s.rupProblem(), cert));
+    }
+
+    // 3. Incremental `push()` / `pop()` safety across inprocessing passes!
+    {
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+        const a = try s.newVar();
+        const b = try s.newVar();
+        const c = try s.newVar();
+        try s.addClause(&.{ sat.posLit(a), sat.posLit(b), sat.posLit(c) });
+        try s.addClause(&.{ sat.neg(sat.posLit(a)), sat.posLit(b), sat.neg(sat.posLit(c)) });
+
+        try s.push();
+        try s.addUnit(sat.neg(sat.posLit(b)));
+        try s.addUnit(sat.posLit(a));
+        try s.addUnit(sat.posLit(c));
+        try inprocess.preprocess(&s, true);
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+        try s.pop();
+
+        try testing.expectEqual(sat.SolveResult.sat, try s.solve());
+    }
+}
+
+test "datatypes: QF_DT constructors, testers, selectors, injectivity, disjointness & acyclicity" {
+    const gpa = testing.allocator;
+
+    // 1. Recursive `List` datatype (`Nil`, `Cons(head: Int, tail: List)`):
+    //    Injectivity + selector evaluation + arithmetic reasoning (`QF_DTLIA`)!
+    {
+        const script =
+            \\(set-logic QF_DTLIA)
+            \\(declare-datatype List ((Nil) (Cons (head Int) (tail List))))
+            \\(declare-const xs List)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (= xs (Cons (+ x 1) (Cons y Nil))))
+            \\(assert (= (head xs) 10))
+            \\(assert (= (head (tail xs)) (* 2 x)))
+            \\(assert (not (= y 18)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 2. Constructor disjointness (`Cons(x, xs) == Nil -> unsat`) & tester exhaustiveness (`not is-Nil /\ not ((_ is Cons) xs) -> unsat`)!
+    {
+        const script =
+            \\(set-logic QF_DT)
+            \\(declare-datatype List ((Nil) (Cons (head Int) (tail List))))
+            \\(declare-const xs List)
+            \\(push 1)
+            \\(assert (= xs Nil))
+            \\(assert ((_ is Cons) xs))
+            \\(check-sat)
+            \\(pop 1)
+            \\(push 1)
+            \\(assert (not (is-Nil xs)))
+            \\(assert (not ((_ is Cons) xs)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (not (is-Nil xs)))
+            \\(assert (= (head xs) 42))
+            \\(assert (= (tail xs) Nil))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nunsat\nsat\n", out);
+    }
+
+    // 3. Occurs-Check Acyclicity:
+    //    (a) Direct cycle `xs == Cons(1, xs)` -> UNSAT!
+    //    (b) 2-step cycle `xs == Cons(1, ys) /\ ys == Cons(2, xs)` -> UNSAT!
+    {
+        const script =
+            \\(set-logic QF_DT)
+            \\(declare-datatype List ((Nil) (Cons (head Int) (tail List))))
+            \\(declare-const xs List)
+            \\(declare-const ys List)
+            \\(push 1)
+            \\(assert (= xs (Cons 1 xs)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= xs (Cons 1 ys)))
+            \\(assert (= ys (Cons 2 xs)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nunsat\n", out);
+    }
+
+    // 4. Mutually Recursive Compiler AST/IR Datatypes via SMT-LIB 2.6 `declare-datatypes`:
+    //    `Expr ::= Lit(val: Int) | Add(lhs: Expr, rhs: Expr) | StmtVal(st: Stmt)`
+    //    `Stmt ::= Nop | Assign(slot: Int, rhs_expr: Expr)`
+    //    Checks mutual occurs-check (`s == Assign(0, StmtVal(s)) -> unsat`) AND valid AST structural matching (`sat`)!
+    {
+        const script =
+            \\(set-logic QF_UFDTLIA)
+            \\(declare-datatypes ((Expr 0) (Stmt 0)) (
+            \\  ((Lit (val Int)) (Add (lhs Expr) (rhs Expr)) (StmtVal (st Stmt)))
+            \\  ((Nop) (Assign (slot Int) (rhs_expr Expr)))
+            \\))
+            \\(declare-const s Stmt)
+            \\(declare-const e Expr)
+            \\(push 1)
+            \\(assert (= s (Assign 0 (StmtVal s))))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= e (Add (Lit 3) (Lit 4))))
+            \\(assert (= s (Assign 1 e)))
+            \\(assert (is-Assign s))
+            \\(assert (= (+ (val (lhs (rhs_expr s))) (val (rhs (rhs_expr s)))) 7))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+}
+
+test "proof + proof_io: unified SMT certificates (RUP + EUF + LIA + Nelson-Oppen) & binary/text roundtrip" {
+    const gpa = testing.allocator;
+
+    // Helper verifying `ProofChecker.verify` directly AND after both binary and text roundtrips!
+    const checkAllFormats = struct {
+        fn run(allocator: Allocator, bundle: *const proof_io.OwnedProofBundle) !void {
+            const p0 = bundle.asProblem();
+            try testing.expect(ProofChecker.verify(allocator, p0, bundle.cert));
+
+            const bin = try proof_io.serializeBinary(allocator, p0, bundle.cert);
+            defer allocator.free(bin);
+            var b_bin = try proof_io.deserializeBinary(allocator, bin);
+            defer b_bin.deinit();
+            try testing.expect(ProofChecker.verify(allocator, b_bin.asProblem(), b_bin.cert));
+
+            const txt = try proof_io.serializeText(allocator, p0, bundle.cert);
+            defer allocator.free(txt);
+            var b_txt = try proof_io.deserializeText(allocator, txt);
+            defer b_txt.deinit();
+            try testing.expect(ProofChecker.verify(allocator, b_txt.asProblem(), b_txt.cert));
+        }
+    }.run;
+
+    // 1. Unified SMT Proof for `QF_UF` congruence chain: `a = b /\ b = c /\ f(a) != f(c)` -> UNSAT!
+    {
+        const script =
+            \\(set-logic QF_UF)
+            \\(declare-sort U 0)
+            \\(declare-fun f (U) U)
+            \\(declare-const a U)
+            \\(declare-const b U)
+            \\(declare-const c U)
+            \\(assert (or (= a b) (= a c)))
+            \\(assert (=> (= a b) (= b c)))
+            \\(assert (distinct (f a) (f c)))
+            \\(check-sat)
+        ;
+        var runner = try smtlib.SmtLibRunner.initWithProofLog(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(script);
+        defer gpa.free(out);
+        try testing.expectEqual(smt.SolveResult.unsat, runner.lastResult().?);
+
+        var bundle = try runner.smt.buildProof(gpa);
+        defer bundle.deinit();
+        try checkAllFormats(gpa, &bundle);
+    }
+
+    // 2. Unified SMT Proof for `QF_LIA` (including Presburger parity `2x == 1` + Farkas bounds)!
+    {
+        const script =
+            \\(set-logic QF_LIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (or (= (* 2 x) 1) (and (>= (+ x y) 10) (<= x 4) (<= y 5))))
+            \\(check-sat)
+        ;
+        var runner = try smtlib.SmtLibRunner.initWithProofLog(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(script);
+        defer gpa.free(out);
+        try testing.expectEqual(smt.SolveResult.unsat, runner.lastResult().?);
+
+        var bundle = try runner.smt.buildProof(gpa);
+        defer bundle.deinit();
+        try checkAllFormats(gpa, &bundle);
+    }
+
+    // 3. Full Combined Nelson-Oppen `QF_UFLIA` Unified SMT Proof:
+    //    LIA derives `x == y` -> Nelson-Oppen bridge -> EUF derives `f(x) == f(y)` -> LIA refutes `f(x) >= f(y) + 1`!
+    {
+        const script =
+            \\(set-logic QF_UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (<= x y))
+            \\(assert (<= y x))
+            \\(assert (> (f x) (f y)))
+            \\(check-sat)
+        ;
+        var runner = try smtlib.SmtLibRunner.initWithProofLog(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(script);
+        defer gpa.free(out);
+        try testing.expectEqual(smt.SolveResult.unsat, runner.lastResult().?);
+
+        var bundle = try runner.smt.buildProof(gpa);
+        defer bundle.deinit();
+        try checkAllFormats(gpa, &bundle);
+
+        // Soundness tamper check: dropping the final empty RUP clause MUST fail `ProofChecker.verify`!
+        try testing.expect(bundle.cert == .smt);
+        try testing.expect(bundle.cert.smt.steps.len >= 2);
+        const orig_steps = bundle.cert.smt.steps;
+        const truncated: proof.ProofCertificate = .{ .smt = .{ .steps = orig_steps[0 .. orig_steps.len - 1] } };
+        try testing.expect(!ProofChecker.verify(gpa, bundle.asProblem(), truncated));
+    }
+}
+
+test "oom: inprocess exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var s = sat.SatSolver.init(allocator);
+            defer s.deinit();
+            const a = try s.newVar();
+            const b = try s.newVar();
+            const c = try s.newVar();
+            try s.addClause(&.{ sat.posLit(a), sat.posLit(b) });
+            try s.addClause(&.{ sat.neg(sat.posLit(a)), sat.posLit(b), sat.posLit(c) });
+            try s.addClause(&.{ sat.neg(sat.posLit(a)), sat.posLit(b), sat.neg(sat.posLit(c)) });
+            try s.addClause(&.{ sat.neg(sat.posLit(b)), sat.neg(sat.posLit(c)) });
+            try s.addClause(&.{ sat.neg(sat.posLit(b)), sat.posLit(c) });
+            try inprocess.preprocess(&s, true);
+            try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+        }
+    }.run, .{});
+}
+
+test "oom: datatypes exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const script =
+                \\(set-logic QF_DT)
+                \\(declare-datatype List ((Nil) (Cons (head Int) (tail List))))
+                \\(declare-const xs List)
+                \\(assert (= xs (Cons 1 xs)))
+                \\(check-sat)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+    }.run, .{});
+}
+
+test "oom: proof_io + unified smt proof exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var s = try smt.SmtSolver.initWithProofLog(allocator);
+            defer s.deinit();
+            const x = try s.newIntVar();
+            const f = s.newFuncSymbol();
+            const tx = try s.mkEufConst(s.newFuncSymbol());
+            const ty = try s.mkEufConst(s.newFuncSymbol());
+            const y = try s.newIntVar();
+            try s.registerSharedIntTerm(tx, x);
+            try s.registerSharedIntTerm(ty, y);
+            const fx = try s.mkEufApp(f, &.{tx});
+            const fy = try s.mkEufApp(f, &.{ty});
+            try s.assertLit(try s.mkLiaEq(&.{ .{ .var_id = x, .coeff = 1 }, .{ .var_id = y, .coeff = -1 } }, 0));
+            try s.assertLit(sat.neg(try s.mkEufEq(fx, fy)));
+            try testing.expectEqual(smt.SolveResult.unsat, try s.checkSat());
+
+            var bundle = try s.buildProof(allocator);
+            defer bundle.deinit();
+            try testing.expect(try ProofChecker.verifyChecked(allocator, bundle.asProblem(), bundle.cert));
+
+            const bin = try proof_io.serializeBinary(allocator, bundle.asProblem(), bundle.cert);
+            defer allocator.free(bin);
+            var b2 = try proof_io.deserializeBinary(allocator, bin);
+            defer b2.deinit();
+
+            const txt = try proof_io.serializeText(allocator, bundle.asProblem(), bundle.cert);
+            defer allocator.free(txt);
+            var b3 = try proof_io.deserializeText(allocator, txt);
+            defer b3.deinit();
         }
     }.run, .{});
 }

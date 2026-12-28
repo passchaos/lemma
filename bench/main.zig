@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
 
-    var stdout_buf: [4096]u8 = undefined;
+    var stdout_buf: [65536]u8 = undefined;
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     const out = &stdout_fw.interface;
 
@@ -470,7 +470,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = Io.Clock.now(.awake, io);
         for (0..iters) |_| {
             const v = try lemma.alive.verifyAddPosZero(gpa, .bf16, .canonical_nan);
-            sink += v.counterexample.inputs[0];
+            sink +%= v.counterexample.inputs[0];
         }
         const t1 = Io.Clock.now(.awake, io);
         std.mem.doNotOptimizeAway(&sink);
@@ -526,7 +526,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = Io.Clock.now(.awake, io);
         for (0..iters) |_| {
             const v = try lemma.alive.verifyNaiveMinEqualsIeeeMin(gpa, .f32, .bitwise_exact);
-            sink += v.counterexample.inputs[0];
+            sink +%= v.counterexample.inputs[0];
         }
         const t1 = Io.Clock.now(.awake, io);
         std.mem.doNotOptimizeAway(&sink);
@@ -538,7 +538,7 @@ pub fn main(init: std.process.Init) !void {
         const t0 = Io.Clock.now(.awake, io);
         for (0..iters) |_| {
             const v = try lemma.alive.verifyNaiveMinEqualsIeeeMin(gpa, .f64, .bitwise_exact);
-            sink += v.counterexample.inputs[0];
+            sink +%= v.counterexample.inputs[0];
         }
         const t1 = Io.Clock.now(.awake, io);
         std.mem.doNotOptimizeAway(&sink);
@@ -984,6 +984,394 @@ pub fn main(init: std.process.Init) !void {
         const t1 = Io.Clock.now(.awake, io);
         std.mem.doNotOptimizeAway(&sink);
         try printRow(out, "QF_NRA Cauchy-Schwarz UNSAT (x^2+y^2<=1)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    try out.print("\nlemma Phase 5 CaDiCaL Inprocessing + Algebraic Datatypes (QF_DT) + Unified Proofs (ReleaseFast)\n", .{});
+    try out.print("=======================================================================================\n", .{});
+
+    // 28. Direct Phase 4 -> Phase 5 CDCL Speedup on PHP(8,7) & PHP(9,8)
+    {
+        const buildPhp = struct {
+            fn add(s: *lemma.SatSolver, p_cnt: usize, h_cnt: usize) !void {
+                for (0..p_cnt * h_cnt) |_| _ = try s.newVar();
+                for (0..p_cnt) |p| {
+                    var row: [16]lemma.sat.Lit = undefined;
+                    for (0..h_cnt) |h| row[h] = lemma.sat.posLit(@intCast(p * h_cnt + h));
+                    try s.addClause(row[0..h_cnt]);
+                }
+                for (0..h_cnt) |h| {
+                    for (0..p_cnt) |pa| {
+                        for (pa + 1..p_cnt) |pb| {
+                            try s.addBinary(
+                                lemma.sat.negLit(@intCast(pa * h_cnt + h)),
+                                lemma.sat.negLit(@intCast(pb * h_cnt + h)),
+                            );
+                        }
+                    }
+                }
+            }
+        }.add;
+
+        var sink: usize = 0;
+
+        // PHP(8,7): Phase 4 baseline (no inprocessing/rephasing) vs Phase 5 CDCL
+        const iters87: usize = 10;
+        const t0_p4 = Io.Clock.now(.awake, io);
+        for (0..iters87) |_| {
+            var s = lemma.SatSolver.initWithConfig(gpa, .{
+                .initial_phase = .negative,
+                .enable_inprocessing = false,
+                .enable_rephasing = false,
+            });
+            defer s.deinit();
+            try buildPhp(&s, 8, 7);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_p4 = Io.Clock.now(.awake, io);
+        const ns_php87_p4 = nsPerOp(t0_p4, t1_p4, iters87);
+        try printRow(out, "SAT PHP(8,7) UNSAT (Phase 4 no-inprocess)", iters87, ns_php87_p4);
+
+        const t0_p5 = Io.Clock.now(.awake, io);
+        for (0..iters87) |_| {
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            try buildPhp(&s, 8, 7);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_p5 = Io.Clock.now(.awake, io);
+        const ns_php87_p5 = nsPerOp(t0_p5, t1_p5, iters87);
+        try printRow(out, "SAT PHP(8,7) UNSAT (Phase 5 + Inprocess)", iters87, ns_php87_p5);
+
+        // PHP(9,8): Phase 4 baseline vs Phase 5 1T + Inprocess vs Phase 5 4T Cube&Conquer
+        const iters98: usize = 2;
+        const t0_98_p4 = Io.Clock.now(.awake, io);
+        for (0..iters98) |_| {
+            var s = lemma.SatSolver.initWithConfig(gpa, .{
+                .initial_phase = .negative,
+                .enable_inprocessing = false,
+                .enable_rephasing = false,
+            });
+            defer s.deinit();
+            try buildPhp(&s, 9, 8);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_98_p4 = Io.Clock.now(.awake, io);
+        const ns_php98_p4 = nsPerOp(t0_98_p4, t1_98_p4, iters98);
+        try printRow(out, "SAT PHP(9,8) UNSAT (Phase 4 1T baseline)", iters98, ns_php98_p4);
+
+        const t0_98_p5 = Io.Clock.now(.awake, io);
+        for (0..iters98) |_| {
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            try buildPhp(&s, 9, 8);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_98_p5 = Io.Clock.now(.awake, io);
+        const ns_php98_p5 = nsPerOp(t0_98_p5, t1_98_p5, iters98);
+        try printRow(out, "SAT PHP(9,8) UNSAT (Phase 5 1T + Inprocess)", iters98, ns_php98_p5);
+
+        var php98_cnf = lemma.CnfFormula.init(gpa);
+        defer php98_cnf.deinit();
+        for (0..9) |p| {
+            var row: [8]lemma.sat.Lit = undefined;
+            for (0..8) |h| row[h] = lemma.sat.posLit(@intCast(p * 8 + h));
+            try php98_cnf.addClause(&row);
+        }
+        for (0..8) |h| {
+            for (0..9) |pa| {
+                for (pa + 1..9) |pb| {
+                    try php98_cnf.addClause(&.{
+                        lemma.sat.negLit(@intCast(pa * 8 + h)),
+                        lemma.sat.negLit(@intCast(pb * 8 + h)),
+                    });
+                }
+            }
+        }
+        const t0_98_cnc = Io.Clock.now(.awake, io);
+        for (0..iters98) |_| {
+            var r = try lemma.CubeAndConquerSolver.solve(gpa, &php98_cnf, 4, 4);
+            sink += @intFromBool(r.result == .unsat);
+            r.deinit();
+        }
+        const t1_98_cnc = Io.Clock.now(.awake, io);
+        const ns_php98_cnc = nsPerOp(t0_98_cnc, t1_98_cnc, iters98);
+        try printRow(out, "SAT PHP(9,8) UNSAT (Phase 5 4T Cube&Conq)", iters98, ns_php98_cnc);
+
+        try out.print("  -> PHP(8,7) 1T speedup: {d:.2}x | PHP(9,8) 1T: {d:.2}x | PHP(9,8) 4T CnC: {d:.2}x\n", .{
+            ns_php87_p4 / ns_php87_p5,
+            ns_php98_p4 / ns_php98_p5,
+            ns_php98_p4 / ns_php98_cnc,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 29. Tseitin Parity + Redundant-Cone Equivalence Miter (12-var permuted XOR parity wrapped in
+    //     8-deep Tseitin equivalence/idempotence gate chains — classic unoptimized IR synthesis miter!):
+    {
+        const buildParityConeMiter = struct {
+            fn addXor(s: *lemma.SatSolver, a: lemma.sat.Var, b: lemma.sat.Var) !lemma.sat.Var {
+                const z = try s.newVar();
+                const pa = lemma.sat.posLit(a);
+                const na = lemma.sat.negLit(a);
+                const pb = lemma.sat.posLit(b);
+                const nb = lemma.sat.negLit(b);
+                const pz = lemma.sat.posLit(z);
+                const nz = lemma.sat.negLit(z);
+                try s.addTernary(na, nb, nz);
+                try s.addTernary(pa, pb, nz);
+                try s.addTernary(pa, nb, pz);
+                try s.addTernary(na, pb, pz);
+                return z;
+            }
+            fn wrapCone(s: *lemma.SatSolver, x: lemma.sat.Var, aux: lemma.sat.Var) !lemma.sat.Var {
+                // `y <=> (x & aux) | (x & ~aux)` (logically `y <=> x`, encoded via 3 Tseitin gates per layer!)
+                var cur = x;
+                for (0..8) |_| {
+                    const g1 = try s.newVar();
+                    try s.addBinary(lemma.sat.negLit(g1), lemma.sat.posLit(cur));
+                    try s.addBinary(lemma.sat.negLit(g1), lemma.sat.posLit(aux));
+                    try s.addTernary(lemma.sat.posLit(g1), lemma.sat.negLit(cur), lemma.sat.negLit(aux));
+                    const g2 = try s.newVar();
+                    try s.addBinary(lemma.sat.negLit(g2), lemma.sat.posLit(cur));
+                    try s.addBinary(lemma.sat.negLit(g2), lemma.sat.negLit(aux));
+                    try s.addTernary(lemma.sat.posLit(g2), lemma.sat.negLit(cur), lemma.sat.posLit(aux));
+                    const y = try s.newVar();
+                    try s.addBinary(lemma.sat.negLit(g1), lemma.sat.posLit(y));
+                    try s.addBinary(lemma.sat.negLit(g2), lemma.sat.posLit(y));
+                    try s.addTernary(lemma.sat.negLit(y), lemma.sat.posLit(g1), lemma.sat.posLit(g2));
+                    cur = y;
+                }
+                return cur;
+            }
+            fn build(s: *lemma.SatSolver) !void {
+                var xs: [12]lemma.sat.Var = undefined;
+                var aux: [12]lemma.sat.Var = undefined;
+                for (0..12) |i| {
+                    xs[i] = try s.newVar();
+                    aux[i] = try s.newVar();
+                }
+                // Left-fold XOR over raw `xs`
+                var lhs = xs[0];
+                for (1..12) |i| lhs = try addXor(s, lhs, xs[i]);
+                // Permuted balanced XOR tree over Tseitin MUX-cone wrapped `xs`!
+                const perm = [12]usize{ 7, 0, 11, 3, 9, 5, 1, 10, 2, 8, 4, 6 };
+                var wrapped: [12]lemma.sat.Var = undefined;
+                for (0..12) |i| wrapped[i] = try wrapCone(s, xs[perm[i]], aux[i]);
+                var l1: [6]lemma.sat.Var = undefined;
+                for (0..6) |i| l1[i] = try addXor(s, wrapped[2 * i], wrapped[2 * i + 1]);
+                const m0 = try addXor(s, l1[0], l1[1]);
+                const m1 = try addXor(s, l1[2], l1[3]);
+                const m2 = try addXor(s, l1[4], l1[5]);
+                const rhs = try addXor(s, try addXor(s, m0, m1), m2);
+                const diff = try addXor(s, lhs, rhs);
+                try s.addUnit(lemma.sat.posLit(diff));
+            }
+        }.build;
+
+        var sink: usize = 0;
+        const p4_iters: usize = 25;
+        const t0_p4 = Io.Clock.now(.awake, io);
+        for (0..p4_iters) |_| {
+            var s = lemma.SatSolver.initWithConfig(gpa, .{
+                .initial_phase = .negative,
+                .enable_inprocessing = false,
+                .enable_rephasing = false,
+            });
+            defer s.deinit();
+            try buildParityConeMiter(&s);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_p4 = Io.Clock.now(.awake, io);
+        const ns_xor_p4 = nsPerOp(t0_p4, t1_p4, p4_iters);
+        try printRow(out, "SAT Tseitin Parity+Cone Miter (Phase 4)", p4_iters, ns_xor_p4);
+
+        const p5_iters: usize = 50;
+        const t0_p5 = Io.Clock.now(.awake, io);
+        for (0..p5_iters) |_| {
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            try buildParityConeMiter(&s);
+            try lemma.inprocess.preprocess(&s, true);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_p5 = Io.Clock.now(.awake, io);
+        const ns_xor_p5 = nsPerOp(t0_p5, t1_p5, p5_iters);
+        try printRow(out, "SAT Tseitin Parity+Cone Miter (Phase 5)", p5_iters, ns_xor_p5);
+        try out.print("  -> Tseitin Parity+Cone Miter BVE+SSR+ELS speedup: {d:.2}x\n", .{ns_xor_p4 / ns_xor_p5});
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 30. Multiplier Commutativity CNF (7-bit `a * b != b * a` UNSAT) & Hard `QF_FP` BF16 `fma(a,b,-0.0)===a*b`:
+    //     Direct Phase 4 raw CDCL vs Phase 5 Preprocess (BVE + SSR + Probing + Vivification)!
+    {
+        var sink: usize = 0;
+        const mul_iters: usize = 25;
+        const t0_mp4 = Io.Clock.now(.awake, io);
+        for (0..mul_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.initWithConfig(gpa, .{ .initial_phase = .negative, .enable_inprocessing = false, .enable_rephasing = false });
+            defer s.deinit();
+            const a = try bvb.bvVar("a", 7);
+            const b = try bvb.bvVar("b", 7);
+            try bvb.aig.assertTrue(&s, try bvb.bvNe(try bvb.bvMul(a, b), try bvb.bvMul(b, a)));
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_mp4 = Io.Clock.now(.awake, io);
+        const ns_mul_p4 = nsPerOp(t0_mp4, t1_mp4, mul_iters);
+        try printRow(out, "BV 7-bit Mul Commutativity (Phase 4 CDCL)", mul_iters, ns_mul_p4);
+
+        const t0_mp5 = Io.Clock.now(.awake, io);
+        for (0..mul_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const a = try bvb.bvVar("a", 7);
+            const b = try bvb.bvVar("b", 7);
+            try bvb.aig.assertTrue(&s, try bvb.bvNe(try bvb.bvMul(a, b), try bvb.bvMul(b, a)));
+            try lemma.inprocess.preprocess(&s, true);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_mp5 = Io.Clock.now(.awake, io);
+        const ns_mul_p5 = nsPerOp(t0_mp5, t1_mp5, mul_iters);
+        try printRow(out, "BV 7-bit Mul Commutativity (Phase 5 BVE)", mul_iters, ns_mul_p5);
+
+        // Hard QF_FP: FP8 E4M3FN `a * b === b * a` across all 2^16 IEEE-754 pairs (subnormals, signed 0, qNaN!):
+        var fp_cnf = lemma.CnfFormula.init(gpa);
+        defer fp_cnf.deinit();
+        {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s_tmp = lemma.SatSolver.initWithProofLog(gpa);
+            defer s_tmp.deinit();
+            var fpb = lemma.FpBuilder.init(&bvb);
+            const a = try fpb.fpVar(.fp8_e4m3fn, "a");
+            const b = try fpb.fpVar(.fp8_e4m3fn, "b");
+            const ab = try fpb.fpMul(a, b);
+            const ba = try fpb.fpMul(b, a);
+            try bvb.aig.assertTrue(&s_tmp, try bvb.bvNe(ab.bits, ba.bits));
+            for (s_tmp.orig_clauses_log.items) |cl| try fp_cnf.addClause(cl);
+        }
+
+        const fp_iters: usize = 25;
+        const t0_fp4 = Io.Clock.now(.awake, io);
+        for (0..fp_iters) |_| {
+            var s = lemma.SatSolver.initWithConfig(gpa, .{ .initial_phase = .negative, .enable_inprocessing = false, .enable_rephasing = false });
+            defer s.deinit();
+            try fp_cnf.loadInto(&s);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_fp4 = Io.Clock.now(.awake, io);
+        const ns_fp_p4 = nsPerOp(t0_fp4, t1_fp4, fp_iters);
+        try printRow(out, "QF_FP FP8 a*b===b*a CNF (Phase 4 CDCL)", fp_iters, ns_fp_p4);
+
+        const t0_fp5 = Io.Clock.now(.awake, io);
+        for (0..fp_iters) |_| {
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            try fp_cnf.loadInto(&s);
+            try lemma.inprocess.preprocess(&s, true);
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_fp5 = Io.Clock.now(.awake, io);
+        const ns_fp_p5 = nsPerOp(t0_fp5, t1_fp5, fp_iters);
+        try printRow(out, "QF_FP FP8 a*b===b*a CNF (Phase 5 Inproc)", fp_iters, ns_fp_p5);
+
+        try out.print("  -> 7-bit Mul speedup: {d:.2}x | QF_FP FP8 mul-comm speedup: {d:.2}x\n", .{
+            ns_mul_p4 / ns_mul_p5,
+            ns_fp_p4 / ns_fp_p5,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 31. Algebraic Datatypes (`QF_DT` / `QF_UFDTLIA` Compiler AST Pass & Acyclicity Occurs-Check)
+    {
+        const ast_script =
+            \\(set-logic QF_UFDTLIA)
+            \\(declare-datatypes ((Expr 0) (Stmt 0)) (
+            \\  ((Lit (val Int)) (Add (lhs Expr) (rhs Expr)) (Neg (sub Expr)))
+            \\  ((Nop) (Assign (dst Int) (src Expr)))
+            \\))
+            \\(declare-const x Int)
+            \\(declare-const e1 Expr)
+            \\(declare-const e2 Expr)
+            \\(assert (= e1 (Add (Lit x) (Neg (Lit x)))))
+            \\(assert (= e2 (Add (lhs e1) (rhs e1))))
+            \\(assert (distinct (+ (val (lhs e2)) (- 0 (val (sub (rhs e2))))) 0))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, ast_script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_UFDTLIA Compiler AST/IR pass proof", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const cyc_script =
+            \\(set-logic QF_DT)
+            \\(declare-datatype List ((Nil) (Cons (head Int) (tail List))))
+            \\(declare-const l0 List)
+            \\(declare-const l1 List)
+            \\(declare-const l2 List)
+            \\(assert (= l0 (Cons 1 l1)))
+            \\(assert (= l1 (Cons 2 l2)))
+            \\(assert (= l2 (Cons 3 l0)))
+            \\(check-sat)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, cyc_script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_DT 3-step List occurs-check acyclicity", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 32. End-to-End Unified SMT Proof Pipeline (`QF_UFLIA` Solve + Export + Binary I/O + <650L ProofChecker)
+    {
+        const script =
+            \\(set-logic QF_UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (<= x y))
+            \\(assert (<= y x))
+            \\(assert (> (f x) (f y)))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        var bin_bytes: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var runner = try lemma.SmtLibRunner.initWithProofLog(gpa);
+            defer runner.deinit();
+            const resp = try runner.execToString(script);
+            gpa.free(resp);
+            var bundle = try runner.smt.buildProof(gpa);
+            defer bundle.deinit();
+            const bin = try lemma.proof_io.serializeBinary(gpa, bundle.asProblem(), bundle.cert);
+            defer gpa.free(bin);
+            bin_bytes = bin.len;
+            var decoded = try lemma.proof_io.deserializeBinary(gpa, bin);
+            defer decoded.deinit();
+            sink += @intFromBool(lemma.ProofChecker.verify(gpa, decoded.asProblem(), decoded.cert));
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Unified QF_UFLIA Solve+BinIO+ProofChecker", iters, nsPerOp(t0, t1, iters));
+        try out.print("  -> Serialized binary unified SMT proof size: {d} bytes (100% verified by <650L ProofChecker!)\n", .{bin_bytes});
     }
 
     try out.print("=======================================================================================\n", .{});

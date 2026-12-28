@@ -9,6 +9,7 @@ const expr = @import("expr.zig");
 const quant_mod = @import("quant.zig");
 const arrays_mod = @import("arrays.zig");
 const omt_mod = @import("omt.zig");
+const dt_mod = @import("datatypes.zig");
 
 pub const SmtLibError = smt_mod.Error || error{
     ParseError,
@@ -26,6 +27,7 @@ pub const Sort = union(enum) {
     bv: u8,
     uninterpreted: u32,
     array: arrays_mod.ArraySortId,
+    datatype: dt_mod.DatatypeId,
 
     pub fn eql(a: Sort, b: Sort) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -34,6 +36,7 @@ pub const Sort = union(enum) {
             .bv => |w| w == b.bv,
             .uninterpreted => |id| id == b.uninterpreted,
             .array => |id| id == b.array,
+            .datatype => |id| id == b.datatype,
         };
     }
 };
@@ -87,6 +90,7 @@ const EvalVal = union(enum) {
     bv: bv_mod.BvVal,
     uf: struct { sort_id: u32, term: euf_mod.TermId },
     array: struct { sort_id: arrays_mod.ArraySortId, term: euf_mod.TermId },
+    datatype: struct { sort_id: dt_mod.DatatypeId, term: euf_mod.TermId },
 
     fn deinit(self: *EvalVal, allocator: Allocator) void {
         if (self.* == .int) self.int.deinit(allocator);
@@ -99,6 +103,7 @@ const EvalVal = union(enum) {
             .bv => |b| .{ .bv = b },
             .uf => |u| .{ .uf = u },
             .array => |a| .{ .array = a },
+            .datatype => |d| .{ .datatype = d },
         };
     }
 
@@ -109,8 +114,16 @@ const EvalVal = union(enum) {
             .bv => |b| .{ .bv = b.width },
             .uf => |u| .{ .uninterpreted = u.sort_id },
             .array => |a| .{ .array = a.sort_id },
+            .datatype => |d| .{ .datatype = d.sort_id },
         };
     }
+};
+
+const DtRole = union(enum) {
+    none,
+    ctor: struct { dt_id: dt_mod.DatatypeId, ctor_idx: u32 },
+    selector: struct { dt_id: dt_mod.DatatypeId, ctor_idx: u32, field_idx: u32 },
+    tester: struct { dt_id: dt_mod.DatatypeId, ctor_idx: u32 },
 };
 
 const FunDecl = struct {
@@ -118,6 +131,7 @@ const FunDecl = struct {
     arg_sorts: []Sort,
     ret_sort: Sort,
     func_id: u32,
+    dt_role: DtRole = .none,
     // For 0-arity constants:
     const_bool: ?sat.Lit = null,
     const_int_var: ?u32 = null,
@@ -226,6 +240,8 @@ pub const SmtLibRunner = struct {
     smt: smt_mod.SmtSolver,
     sorts: std.StringHashMapUnmanaged(u32) = .empty,
     sort_names: std.ArrayList([]u8) = .empty,
+    dt_sorts: std.StringHashMapUnmanaged(dt_mod.DatatypeId) = .empty,
+    dt_names: std.ArrayList([]u8) = .empty,
     funs: std.StringHashMapUnmanaged(usize) = .empty,
     fun_list: std.ArrayList(FunDecl) = .empty,
     let_env: std.ArrayList(struct { name: []const u8, val: EvalVal }) = .empty,
@@ -240,9 +256,17 @@ pub const SmtLibRunner = struct {
     last_maxsmt_cost: ?u64 = null,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
+        return initInternal(allocator, false);
+    }
+
+    pub fn initWithProofLog(allocator: Allocator) Allocator.Error!SmtLibRunner {
+        return initInternal(allocator, true);
+    }
+
+    fn initInternal(allocator: Allocator, log_proof: bool) Allocator.Error!SmtLibRunner {
         var r: SmtLibRunner = .{
             .allocator = allocator,
-            .smt = try smt_mod.SmtSolver.init(allocator),
+            .smt = if (log_proof) try smt_mod.SmtSolver.initWithProofLog(allocator) else try smt_mod.SmtSolver.init(allocator),
         };
         errdefer r.deinit();
         r.true_lit = try r.smt.newBoolVar();
@@ -261,6 +285,9 @@ pub const SmtLibRunner = struct {
             self.allocator.free(f.arg_sorts);
         }
         self.fun_list.deinit(self.allocator);
+        self.dt_sorts.deinit(self.allocator);
+        for (self.dt_names.items) |dn| self.allocator.free(dn);
+        self.dt_names.deinit(self.allocator);
         self.sorts.deinit(self.allocator);
         for (self.sort_names.items) |sn| self.allocator.free(sn);
         self.sort_names.deinit(self.allocator);
@@ -279,11 +306,15 @@ pub const SmtLibRunner = struct {
     pub fn runToString(allocator: Allocator, script: []const u8) SmtLibError![]u8 {
         var runner = try SmtLibRunner.init(allocator);
         defer runner.deinit();
+        return runner.execToString(script);
+    }
+
+    pub fn execToString(self: *SmtLibRunner, script: []const u8) SmtLibError![]u8 {
         var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var buf_writer = ListWriter{ .allocator = allocator, .list = &out };
-        try runner.run(script, &buf_writer);
-        return out.toOwnedSlice(allocator);
+        errdefer out.deinit(self.allocator);
+        var buf_writer = ListWriter{ .allocator = self.allocator, .list = &out };
+        try self.run(script, &buf_writer);
+        return out.toOwnedSlice(self.allocator);
     }
 
     const ListWriter = struct {
@@ -324,6 +355,10 @@ pub const SmtLibRunner = struct {
             } else if (std.mem.eql(u8, op, "declare-sort")) {
                 if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
                 _ = try self.declareSort(cmd.list[1].atom);
+            } else if (std.mem.eql(u8, op, "declare-datatype")) {
+                try self.handleDeclareDatatype(cmd.list[1..]);
+            } else if (std.mem.eql(u8, op, "declare-datatypes")) {
+                try self.handleDeclareDatatypes(cmd.list[1..]);
             } else if (std.mem.eql(u8, op, "declare-const")) {
                 if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
                 const s = try self.parseSort(cmd.list[2]);
@@ -391,6 +426,258 @@ pub const SmtLibRunner = struct {
         }
     }
 
+    fn reserveDtName(self: *SmtLibRunner, name: []const u8) SmtLibError!dt_mod.DatatypeId {
+        if (self.dt_sorts.get(name)) |existing| return existing;
+        const dt_id = try self.smt.reserveDatatype();
+        const copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(copy);
+        try self.dt_names.append(self.allocator, copy);
+        errdefer _ = self.dt_names.pop();
+        try self.dt_sorts.put(self.allocator, copy, dt_id);
+        return dt_id;
+    }
+
+    /// Handles `(declare-datatype Name ((Cons1 (sel1 S1) ...) (Cons2) ...))`.
+    fn handleDeclareDatatype(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        if (args.len != 2 or args[0] != .atom or args[1] != .list) return error.ParseError;
+        const dt_id = try self.reserveDtName(args[0].atom);
+        try self.populateDatatypeSExpr(dt_id, args[1].list);
+    }
+
+    /// Handles SMT-LIB 2.6 `(declare-datatypes ((Name1 0) (Name2 0)) ( ((Cons1...)) ((Cons2...)) ))`
+    /// AND Z3 SMT-LIB 2.5 `(declare-datatypes () ((Name1 (Cons1 ...)) ...))`!
+    fn handleDeclareDatatypes(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        if (args.len != 2 or args[0] != .list or args[1] != .list) return error.ParseError;
+
+        // Z3 2.5 syntax: `(declare-datatypes () ((List (Nil) (Cons (head Int) (tail List)))))`
+        if (args[0].list.len == 0 and args[1].list.len > 0 and args[1].list[0] == .list and
+            args[1].list[0].list.len >= 2 and args[1].list[0].list[0] == .atom)
+        {
+            var ids = try self.allocator.alloc(dt_mod.DatatypeId, args[1].list.len);
+            defer self.allocator.free(ids);
+            for (args[1].list, 0..) |entry, idx| {
+                if (entry != .list or entry.list.len < 2 or entry.list[0] != .atom) return error.ParseError;
+                ids[idx] = try self.reserveDtName(entry.list[0].atom);
+            }
+            for (args[1].list, 0..) |entry, idx| {
+                try self.populateDatatypeSExpr(ids[idx], entry.list[1..]);
+            }
+            return;
+        }
+
+        // Standard SMT-LIB 2.6 syntax: `((Name1 0) ...) ( ((Ctor1 ...)) ... )`
+        if (args[0].list.len != args[1].list.len) return error.ParseError;
+        var ids = try self.allocator.alloc(dt_mod.DatatypeId, args[0].list.len);
+        defer self.allocator.free(ids);
+        for (args[0].list, 0..) |sort_decl, idx| {
+            const dname = switch (sort_decl) {
+                .atom => |a| a,
+                .list => |l| if (l.len >= 1 and l[0] == .atom) l[0].atom else return error.ParseError,
+            };
+            ids[idx] = try self.reserveDtName(dname);
+        }
+        for (args[1].list, 0..) |body_sexpr, idx| {
+            if (body_sexpr != .list) return error.ParseError;
+            try self.populateDatatypeSExpr(ids[idx], body_sexpr.list);
+        }
+    }
+
+    fn populateDatatypeSExpr(self: *SmtLibRunner, dt_id: dt_mod.DatatypeId, ctor_list_in: []const SExpr) SmtLibError!void {
+        // Unwrap optional `(par (...) ((C1 ...) ...))` wrapper if 0-param.
+        var ctor_list = ctor_list_in;
+        if (ctor_list.len == 3 and ctor_list[0] == .atom and std.mem.eql(u8, ctor_list[0].atom, "par") and ctor_list[2] == .list) {
+            ctor_list = ctor_list[2].list;
+        }
+        if (ctor_list.len == 0) return error.ParseError;
+
+        const ParsedSel = struct { name: []const u8, sort: Sort, spec: dt_mod.FieldSpec };
+        const ParsedCtor = struct { name: []const u8, func_id: u32, sels: []ParsedSel, raw_specs: []dt_mod.FieldSpec };
+
+        var parsed = try self.allocator.alloc(ParsedCtor, ctor_list.len);
+        var p_built: usize = 0;
+        defer {
+            for (parsed[0..p_built]) |pc| {
+                self.allocator.free(pc.sels);
+                self.allocator.free(pc.raw_specs);
+            }
+            self.allocator.free(parsed);
+        }
+
+        var ctor_specs = try self.allocator.alloc(dt_mod.CtorSpec, ctor_list.len);
+        defer self.allocator.free(ctor_specs);
+
+        for (ctor_list, 0..) |c_sexpr, cidx| {
+            const cname: []const u8, const sel_sexprs: []const SExpr = switch (c_sexpr) {
+                .atom => |a| .{ a, &.{} },
+                .list => |l| blk: {
+                    if (l.len == 0 or l[0] != .atom) return error.ParseError;
+                    break :blk .{ l[0].atom, l[1..] };
+                },
+            };
+            const sels = try self.allocator.alloc(ParsedSel, sel_sexprs.len);
+            errdefer self.allocator.free(sels);
+            const raw_specs = try self.allocator.alloc(dt_mod.FieldSpec, sel_sexprs.len);
+            errdefer self.allocator.free(raw_specs);
+
+            for (sel_sexprs, 0..) |ss, sidx| {
+                if (ss != .list or ss.list.len != 2 or ss.list[0] != .atom) return error.ParseError;
+                const sname = ss.list[0].atom;
+                const fsort = try self.parseSort(ss.list[1]);
+                const sel_fid = self.smt.newFuncSymbol();
+                const fspec = sortToDtFieldSpec(sel_fid, fsort);
+                sels[sidx] = .{ .name = sname, .sort = fsort, .spec = fspec };
+                raw_specs[sidx] = fspec;
+            }
+
+            const cfid = self.smt.newFuncSymbol();
+            parsed[cidx] = .{ .name = cname, .func_id = cfid, .sels = sels, .raw_specs = raw_specs };
+            ctor_specs[cidx] = .{ .func_id = cfid, .fields = raw_specs };
+            p_built = cidx + 1;
+        }
+
+        try self.smt.finalizeDatatype(dt_id, ctor_specs);
+        const dt_info = self.smt.datatypes.datatypeInfo(dt_id);
+
+        // Register constructors, selectors, and `is-<Ctor>` testers in `self.funs`!
+        for (parsed, 0..) |pc, cidx| {
+            const c_u32: u32 = @intCast(cidx);
+            const arg_sorts = try self.allocator.alloc(Sort, pc.sels.len);
+            defer self.allocator.free(arg_sorts);
+            for (pc.sels, 0..) |ps, i| arg_sorts[i] = ps.sort;
+
+            try self.registerSpecialFun(
+                pc.name,
+                arg_sorts,
+                .{ .datatype = dt_id },
+                pc.func_id,
+                .{ .ctor = .{ .dt_id = dt_id, .ctor_idx = c_u32 } },
+                dt_info.ctors[cidx].nullary_term,
+            );
+
+            // Tester `is-<CtorName>`
+            const tester_name = try std.fmt.allocPrint(self.allocator, "is-{s}", .{pc.name});
+            defer self.allocator.free(tester_name);
+            try self.registerSpecialFun(
+                tester_name,
+                &.{.{ .datatype = dt_id }},
+                .bool_,
+                self.smt.newFuncSymbol(),
+                .{ .tester = .{ .dt_id = dt_id, .ctor_idx = c_u32 } },
+                null,
+            );
+
+            // Selectors
+            for (pc.sels, 0..) |ps, fidx| {
+                try self.registerSpecialFun(
+                    ps.name,
+                    &.{.{ .datatype = dt_id }},
+                    ps.sort,
+                    ps.spec.selector_func_id,
+                    .{ .selector = .{ .dt_id = dt_id, .ctor_idx = c_u32, .field_idx = @intCast(fidx) } },
+                    null,
+                );
+            }
+        }
+    }
+
+    fn registerSpecialFun(
+        self: *SmtLibRunner,
+        name: []const u8,
+        arg_sorts: []const Sort,
+        ret_sort: Sort,
+        func_id: u32,
+        role: DtRole,
+        const_euf_term: ?euf_mod.TermId,
+    ) Allocator.Error!void {
+        if (self.funs.contains(name)) return;
+        const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
+        const args_copy = try self.allocator.dupe(Sort, arg_sorts);
+        errdefer self.allocator.free(args_copy);
+        const idx = self.fun_list.items.len;
+        try self.fun_list.append(self.allocator, .{
+            .name = name_copy,
+            .arg_sorts = args_copy,
+            .ret_sort = ret_sort,
+            .func_id = func_id,
+            .dt_role = role,
+            .const_euf_term = const_euf_term,
+        });
+        errdefer _ = self.fun_list.pop();
+        try self.funs.put(self.allocator, name_copy, idx);
+    }
+
+    fn sortToDtFieldSpec(sel_fid: u32, s: Sort) dt_mod.FieldSpec {
+        return switch (s) {
+            .uninterpreted => |sid| .{ .selector_func_id = sel_fid, .kind = .uf, .param = sid },
+            .int => .{ .selector_func_id = sel_fid, .kind = .int, .param = 0 },
+            .bv => |w| .{ .selector_func_id = sel_fid, .kind = .bv, .param = w },
+            .bool_ => .{ .selector_func_id = sel_fid, .kind = .bool_, .param = 0 },
+            .array => |asid| .{ .selector_func_id = sel_fid, .kind = .array, .param = asid },
+            .datatype => |dtid| .{ .selector_func_id = sel_fid, .kind = .datatype, .param = dtid },
+        };
+    }
+
+    fn valToDtFieldTerm(self: *SmtLibRunner, v: *const EvalVal) SmtLibError!euf_mod.TermId {
+        return switch (v.*) {
+            .uf => |u| u.term,
+            .array => |a| a.term,
+            .datatype => |d| d.term,
+            .int => |*li| try self.intToEufTerm(li),
+            .bv => |bv_val| blk: {
+                const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                try self.smt.registerSharedBvTerm(et, bv_val);
+                break :blk et;
+            },
+            .bool_ => |lit| blk: {
+                const bc = try self.smt.ensureDtBoolConsts();
+                const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                const eq_t = try self.smt.mkEufEq(et, bc.t);
+                const eq_f = try self.smt.mkEufEq(et, bc.f);
+                try self.smt.assertClause(&.{ sat.neg(lit), eq_t });
+                try self.smt.assertClause(&.{ lit, eq_f });
+                break :blk et;
+            },
+        };
+    }
+
+    fn dtFieldTermToVal(self: *SmtLibRunner, term: euf_mod.TermId, ret_sort: Sort) SmtLibError!EvalVal {
+        return switch (ret_sort) {
+            .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = term } },
+            .datatype => |dt_id| blk: {
+                try self.smt.registerDatatypeTerm(term, dt_id);
+                break :blk .{ .datatype = .{ .sort_id = dt_id, .term = term } };
+            },
+            .array => |asid| blk: {
+                try self.smt.registerArrayTerm(term, asid);
+                break :blk .{ .array = .{ .sort_id = asid, .term = term } };
+            },
+            .bool_ => blk: {
+                if (self.smt.dt_bool_true_term) |bt| {
+                    break :blk .{ .bool_ = try self.smt.mkEufEq(term, bt) };
+                }
+                break :blk .{ .bool_ = try self.smt.mkEufEq(term, self.bool_true_euf) };
+            },
+            .int => blk: {
+                const lv = self.smt.euf_to_lia_var.get(term) orelse blk2: {
+                    const fresh = try self.smt.newIntVar();
+                    try self.smt.registerSharedIntTerm(term, fresh);
+                    break :blk2 fresh;
+                };
+                var li: LinearInt = .{ .euf_term = term };
+                errdefer li.deinit(self.allocator);
+                try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                break :blk .{ .int = li };
+            },
+            .bv => |w| blk: {
+                if (self.smt.getSharedBvVal(term)) |existing| break :blk .{ .bv = existing };
+                const fresh = try self.smt.bv.bvFresh(w);
+                try self.smt.registerSharedBvTerm(term, fresh);
+                break :blk .{ .bv = fresh };
+            },
+        };
+    }
+
     fn declareSort(self: *SmtLibRunner, name: []const u8) Allocator.Error!u32 {
         if (self.sorts.get(name)) |id| return id;
         const id: u32 = @intCast(self.sort_names.items.len);
@@ -407,6 +694,7 @@ pub const SmtLibRunner = struct {
             .atom => |a| {
                 if (std.mem.eql(u8, a, "Bool")) return .bool_;
                 if (std.mem.eql(u8, a, "Int")) return .int;
+                if (self.dt_sorts.get(a)) |dt_id| return .{ .datatype = dt_id };
                 const sid = self.sorts.get(a) orelse try self.declareSort(a);
                 return .{ .uninterpreted = sid };
             },
@@ -460,6 +748,11 @@ pub const SmtLibRunner = struct {
                 .array => |asid| {
                     const et = try self.smt.mkEufConst(fid);
                     try self.smt.registerArrayTerm(et, asid);
+                    decl.const_euf_term = et;
+                },
+                .datatype => |dt_id| {
+                    const et = try self.smt.mkEufConst(fid);
+                    try self.smt.registerDatatypeTerm(et, dt_id);
                     decl.const_euf_term = et;
                 },
             }
@@ -549,6 +842,7 @@ pub const SmtLibRunner = struct {
                     .bv => .{ .bv = decl.const_bv.? },
                     .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
                     .array => |asid| .{ .array = .{ .sort_id = asid, .term = decl.const_euf_term.? } },
+                    .datatype => |dt_id| .{ .datatype = .{ .sort_id = dt_id, .term = decl.const_euf_term.? } },
                 };
             },
             .list => |items| {
@@ -713,6 +1007,16 @@ pub const SmtLibRunner = struct {
                             try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
                             try self.smt.assertClause(&.{ cond, eq_e });
                             break :blk .{ .array = .{ .sort_id = ta.sort_id, .term = res_t } };
+                        },
+                        .datatype => |td| blk: {
+                            const sym = self.smt.newFuncSymbol();
+                            const res_t = try self.smt.mkEufConst(sym);
+                            try self.smt.registerDatatypeTerm(res_t, td.sort_id);
+                            const eq_t = try self.smt.mkEufEq(res_t, td.term);
+                            const eq_e = try self.smt.mkEufEq(res_t, e.datatype.term);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .datatype = .{ .sort_id = td.sort_id, .term = res_t } };
                         },
                     };
                 }
@@ -880,6 +1184,11 @@ pub const SmtLibRunner = struct {
                     try self.smt.registerArrayTerm(et, asid);
                     break :blk .{ .array = .{ .sort_id = asid, .term = et } };
                 },
+                .datatype => |dt_id| blk: {
+                    const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                    try self.smt.registerDatatypeTerm(et, dt_id);
+                    break :blk .{ .datatype = .{ .sort_id = dt_id, .term = et } };
+                },
             };
             errdefer sk_val.deinit(self.allocator);
             try self.let_env.append(self.allocator, .{ .name = bname, .val = sk_val });
@@ -936,6 +1245,8 @@ pub const SmtLibRunner = struct {
                 defer v.deinit(self.allocator);
                 const gt: euf_mod.TermId = switch (v) {
                     .uf => |u| u.term,
+                    .datatype => |d| d.term,
+                    .array => |ar| ar.term,
                     .int => |*li| try self.intToEufTerm(li),
                     else => return error.UnsupportedTerm,
                 };
@@ -1111,6 +1422,16 @@ pub const SmtLibRunner = struct {
             const extra = std.fmt.parseInt(u8, idx_list[2].atom, 10) catch return error.ParseError;
             return .{ .bv = try bv_mod.BvBuilder.bvSignExt(try self.evalBv(args[0]), extra) };
         }
+        if (std.mem.eql(u8, op, "is")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const fidx = self.funs.get(idx_list[2].atom) orelse return error.UnknownSymbol;
+            const decl = self.fun_list.items[fidx];
+            if (decl.dt_role != .ctor) return error.TypeMismatch;
+            var av = try self.evalTerm(args[0]);
+            defer av.deinit(self.allocator);
+            if (av != .datatype or av.datatype.sort_id != decl.dt_role.ctor.dt_id) return error.TypeMismatch;
+            return .{ .bool_ = try self.smt.mkDtTester(decl.dt_role.ctor.dt_id, decl.dt_role.ctor.ctor_idx, av.datatype.term) };
+        }
         return error.UnsupportedTerm;
     }
 
@@ -1210,6 +1531,35 @@ pub const SmtLibRunner = struct {
         const decl = self.fun_list.items[fidx];
         if (args.len != decl.arg_sorts.len) return error.ArityMismatch;
 
+        switch (decl.dt_role) {
+            .tester => |t| {
+                var av = try self.evalTerm(args[0]);
+                defer av.deinit(self.allocator);
+                if (av != .datatype or av.datatype.sort_id != t.dt_id) return error.TypeMismatch;
+                return .{ .bool_ = try self.smt.mkDtTester(t.dt_id, t.ctor_idx, av.datatype.term) };
+            },
+            .selector => |s| {
+                var av = try self.evalTerm(args[0]);
+                defer av.deinit(self.allocator);
+                if (av != .datatype or av.datatype.sort_id != s.dt_id) return error.TypeMismatch;
+                const sel_t = try self.smt.mkDtSelect(s.dt_id, s.ctor_idx, s.field_idx, av.datatype.term);
+                return self.dtFieldTermToVal(sel_t, decl.ret_sort);
+            },
+            .ctor => |c| {
+                const euf_args = try self.allocator.alloc(euf_mod.TermId, args.len);
+                defer self.allocator.free(euf_args);
+                for (args, decl.arg_sorts, 0..) |arg, expected_sort, idx| {
+                    var v = try self.evalTerm(arg);
+                    defer v.deinit(self.allocator);
+                    if (!v.sortOf().eql(expected_sort)) return error.TypeMismatch;
+                    euf_args[idx] = try self.valToDtFieldTerm(&v);
+                }
+                const ctor_t = try self.smt.mkDtConstruct(c.dt_id, c.ctor_idx, euf_args);
+                return .{ .datatype = .{ .sort_id = c.dt_id, .term = ctor_t } };
+            },
+            .none => {},
+        }
+
         const euf_args = try self.allocator.alloc(euf_mod.TermId, args.len);
         defer self.allocator.free(euf_args);
 
@@ -1217,34 +1567,11 @@ pub const SmtLibRunner = struct {
             var v = try self.evalTerm(arg);
             defer v.deinit(self.allocator);
             if (!v.sortOf().eql(expected_sort)) return error.TypeMismatch;
-            euf_args[idx] = switch (v) {
-                .uf => |u| u.term,
-                .int => |*li| try self.intToEufTerm(li),
-                else => return error.UnsupportedTerm,
-            };
+            euf_args[idx] = try self.valToDtFieldTerm(&v);
         }
 
         const app_term = try self.smt.mkEufApp(decl.func_id, euf_args);
-        return switch (decl.ret_sort) {
-            .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = app_term } },
-            .bool_ => .{ .bool_ = try self.smt.mkEufEq(app_term, self.bool_true_euf) },
-            .int => blk: {
-                const lv = self.smt.euf_to_lia_var.get(app_term) orelse blk2: {
-                    const fresh = try self.smt.newIntVar();
-                    try self.smt.registerSharedIntTerm(app_term, fresh);
-                    break :blk2 fresh;
-                };
-                var li: LinearInt = .{ .euf_term = app_term };
-                errdefer li.deinit(self.allocator);
-                try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
-                break :blk .{ .int = li };
-            },
-            .bv => error.UnsupportedTerm,
-            .array => |asid| blk: {
-                try self.smt.registerArrayTerm(app_term, asid);
-                break :blk .{ .array = .{ .sort_id = asid, .term = app_term } };
-            },
-        };
+        return self.dtFieldTermToVal(app_term, decl.ret_sort);
     }
 
     fn evalEqPair(self: *SmtLibRunner, a: *const EvalVal, b: *const EvalVal) SmtLibError!sat.Lit {
@@ -1253,6 +1580,7 @@ pub const SmtLibRunner = struct {
             .bool_ => |la| try self.smt.mkIff(la, b.bool_),
             .uf => |ua| try self.smt.mkEufEq(ua.term, b.uf.term),
             .array => |aa| try self.smt.mkEufEq(aa.term, b.array.term),
+            .datatype => |da| try self.smt.mkEufEq(da.term, b.datatype.term),
             .bv => |ba| try self.smt.blastBvPred(try self.smt.bv.bvEq(ba, b.bv)),
             .int => |*ia| blk: {
                 var diff = try ia.clone(self.allocator);
@@ -1378,6 +1706,16 @@ pub const SmtLibRunner = struct {
                 .array => |asid| {
                     const rep = self.smt.getEufRep(decl.const_euf_term.?);
                     try writer.print("  (define-fun {s} () Array!{d} arr!val!{d})\n", .{ decl.name, asid, rep });
+                },
+                .datatype => |dt_id| {
+                    if (decl.dt_role == .ctor) continue;
+                    const rep = self.smt.getEufRep(decl.const_euf_term.?);
+                    try writer.print("  (define-fun {s} () {s} {s}!val!{d})\n", .{
+                        decl.name,
+                        self.dt_names.items[dt_id],
+                        self.dt_names.items[dt_id],
+                        rep,
+                    });
                 },
                 .uninterpreted => |sid| {
                     const rep = self.smt.getEufRep(decl.const_euf_term.?);

@@ -6,12 +6,16 @@ const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const proof = @import("proof.zig");
 const expr = @import("expr.zig");
+const proof_io = @import("proof_io.zig");
 const quant_mod = @import("quant.zig");
 const arrays_mod = @import("arrays.zig");
+const dt_mod = @import("datatypes.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
 pub const ArraySolver = arrays_mod.ArraySolver;
 pub const ArraySortId = arrays_mod.ArraySortId;
 pub const ArraySortSpec = arrays_mod.ArraySortSpec;
+pub const DatatypeSolver = dt_mod.DatatypeSolver;
+pub const DatatypeId = dt_mod.DatatypeId;
 
 pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
@@ -69,6 +73,7 @@ pub const SmtSolver = struct {
     bv: BvBuilder,
     quant: QuantEngine,
     arrays: ArraySolver,
+    datatypes: DatatypeSolver,
 
     // Mapping from SAT variable -> theory atom index (`maxInt(u32)` if pure boolean).
     var_to_euf_atom: std.ArrayList(u32) = .empty,
@@ -93,6 +98,14 @@ pub const SmtSolver = struct {
     // Last SAT model from LIA (owned and freed on next solve / deinit)
     last_lia_model: ?lia_mod.Model = null,
 
+    // Shared Bool <-> EUF constants for datatype Bool fields
+    dt_bool_true_term: ?TermId = null,
+    dt_bool_false_term: ?TermId = null,
+
+    // Unified CDCL(T) SMT proof logging (`enable_proof_log == true`)
+    enable_proof_log: bool = false,
+    smt_steps: std.ArrayList(proof.SmtStep) = .empty,
+
     // Reusable theory conflict & scratch buffers
     theory_conflict_buf: std.ArrayList(sat.Lit) = .empty,
     next_func_id: u32 = 1,
@@ -106,7 +119,15 @@ pub const SmtSolver = struct {
             .bv = try BvBuilder.init(allocator),
             .quant = QuantEngine.init(allocator),
             .arrays = ArraySolver.init(allocator),
+            .datatypes = DatatypeSolver.init(allocator),
         };
+    }
+
+    pub fn initWithProofLog(allocator: Allocator) Allocator.Error!SmtSolver {
+        var s = try SmtSolver.init(allocator);
+        s.enable_proof_log = true;
+        s.sat.enable_proof_log = true;
+        return s;
     }
 
     pub fn deinit(self: *SmtSolver) void {
@@ -124,7 +145,10 @@ pub const SmtSolver = struct {
         self.shared_bv_terms.deinit(self.allocator);
         self.euf_to_bv_idx.deinit(self.allocator);
         self.bv_eq_linked.deinit(self.allocator);
+        for (self.smt_steps.items) |*st| st.deinit(self.allocator);
+        self.smt_steps.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
+        self.datatypes.deinit();
         self.arrays.deinit();
         self.quant.deinit();
         self.bv.deinit();
@@ -366,6 +390,153 @@ pub const SmtSolver = struct {
         return term;
     }
 
+    // --- Algebraic Datatypes (`QF_DT`) API ---
+
+    pub fn reserveDatatype(self: *SmtSolver) Allocator.Error!DatatypeId {
+        const tag_fid = self.newFuncSymbol();
+        return self.datatypes.reserveDatatype(tag_fid);
+    }
+
+    /// Finalizes a datatype's constructors, creating permanent pairwise-distinct tag constants
+    /// and canonical nullary constructor terms.
+    pub fn finalizeDatatype(self: *SmtSolver, dt_id: DatatypeId, specs: []const dt_mod.CtorSpec) Error!void {
+        const tag_terms = try self.allocator.alloc(TermId, specs.len);
+        defer self.allocator.free(tag_terms);
+        const null_terms = try self.allocator.alloc(?TermId, specs.len);
+        defer self.allocator.free(null_terms);
+
+        for (0..specs.len) |i| {
+            tag_terms[i] = try self.mkEufConst(self.newFuncSymbol());
+            null_terms[i] = if (specs[i].fields.len == 0) try self.mkEufConst(specs[i].func_id) else null;
+        }
+
+        // Permanent pairwise disequalities `tau_i != tau_j` at level 0.
+        for (0..specs.len) |i| {
+            for (i + 1..specs.len) |j| {
+                const eq_ij = try self.mkEufEq(tag_terms[i], tag_terms[j]);
+                try self.assertLit(sat.neg(eq_ij));
+            }
+        }
+
+        try self.datatypes.populateDatatype(dt_id, specs, tag_terms, null_terms);
+
+        // Register nullary constructor constants and bind `tag_D(c_k) == tau_k`.
+        const dt_info = self.datatypes.datatypeInfo(dt_id);
+        for (dt_info.ctors, 0..) |cinfo, idx| {
+            if (cinfo.nullary_term) |nt| {
+                _ = try self.datatypes.recordCtorApp(nt, dt_id, @intCast(idx), &.{}, 0);
+                const tag_app = try self.mkEufApp(dt_info.tag_func_id, &.{nt});
+                const eq_tag = try self.mkEufEq(tag_app, cinfo.tag_term);
+                try self.assertLit(eq_tag);
+            }
+        }
+    }
+
+    pub fn registerDatatypeTerm(self: *SmtSolver, term: TermId, dt_id: DatatypeId) Allocator.Error!void {
+        try self.datatypes.registerDtTerm(term, dt_id, 0);
+    }
+
+    /// Constructs `t = C_k(args...)`, eagerly asserting `tag_D(t) == tau_k` and `sel_{k,r}(t) == args[r]`
+    /// at level 0 so EUF congruence closure handles constructor disjointness & injectivity in O(1)!
+    pub fn mkDtConstruct(self: *SmtSolver, dt_id: DatatypeId, ctor_idx: u32, args: []const TermId) Error!TermId {
+        return self.mkDtConstructAtDepth(dt_id, ctor_idx, args, 0);
+    }
+
+    fn mkDtConstructAtDepth(self: *SmtSolver, dt_id: DatatypeId, ctor_idx: u32, args: []const TermId, depth: u8) Error!TermId {
+        const dt_info = self.datatypes.datatypeInfo(dt_id);
+        const cinfo = dt_info.ctors[ctor_idx];
+        if (cinfo.nullary_term) |nt| return nt;
+
+        const term = try self.mkEufApp(cinfo.func_id, args);
+        const is_new = try self.datatypes.recordCtorApp(term, dt_id, ctor_idx, args, depth);
+        if (is_new) {
+            self.sat.backtrack(0);
+            self.backtrack(0);
+            const saved_scopes = self.sat.scope_lits.items.len;
+            self.sat.scope_lits.items.len = 0;
+            defer self.sat.scope_lits.items.len = saved_scopes;
+
+            const tag_app = try self.mkEufApp(dt_info.tag_func_id, &.{term});
+            try self.assertLit(try self.mkEufEq(tag_app, cinfo.tag_term));
+
+            for (cinfo.fields, args) |fspec, arg_t| {
+                const sel_t = try self.mkEufApp(fspec.selector_func_id, &.{term});
+                try self.ensureFieldTermBridged(sel_t, fspec);
+                try self.assertLit(try self.mkEufEq(sel_t, arg_t));
+            }
+        }
+        return term;
+    }
+
+    pub fn mkDtSelect(self: *SmtSolver, dt_id: DatatypeId, ctor_idx: u32, field_idx: u32, arg: TermId) Error!TermId {
+        const dt_info = self.datatypes.datatypeInfo(dt_id);
+        const fspec = dt_info.ctors[ctor_idx].fields[field_idx];
+        const sel_t = try self.mkEufApp(fspec.selector_func_id, &.{arg});
+        try self.datatypes.recordSelApp(sel_t, arg, dt_id, ctor_idx, field_idx);
+        try self.ensureFieldTermBridged(sel_t, fspec);
+        return sel_t;
+    }
+
+    pub fn mkDtTester(self: *SmtSolver, dt_id: DatatypeId, ctor_idx: u32, arg: TermId) Error!sat.Lit {
+        const arg_depth = self.datatypes.term_depth.get(arg) orelse 0;
+        try self.datatypes.registerDtTerm(arg, dt_id, arg_depth);
+        const dt_info = self.datatypes.datatypeInfo(dt_id);
+        const cinfo = dt_info.ctors[ctor_idx];
+        if (cinfo.nullary_term) |nt| {
+            return self.mkEufEq(arg, nt);
+        }
+        const tag_app = try self.mkEufApp(dt_info.tag_func_id, &.{arg});
+        return self.mkEufEq(tag_app, cinfo.tag_term);
+    }
+
+    pub fn ensureDtBoolConsts(self: *SmtSolver) Error!struct { t: TermId, f: TermId } {
+        if (self.dt_bool_true_term) |t| return .{ .t = t, .f = self.dt_bool_false_term.? };
+        self.sat.backtrack(0);
+        self.backtrack(0);
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const t = try self.mkEufConst(self.newFuncSymbol());
+        const f = try self.mkEufConst(self.newFuncSymbol());
+        try self.assertLit(sat.neg(try self.mkEufEq(t, f)));
+        self.dt_bool_true_term = t;
+        self.dt_bool_false_term = f;
+        return .{ .t = t, .f = f };
+    }
+
+    fn ensureFieldTermBridged(self: *SmtSolver, term: TermId, fspec: dt_mod.FieldSpec) Error!void {
+        switch (fspec.kind) {
+            .uf => {},
+            .int => {
+                if (!self.euf_to_lia_var.contains(term)) {
+                    const lv = try self.newIntVar();
+                    try self.registerSharedIntTerm(term, lv);
+                }
+            },
+            .bv => {
+                if (!self.euf_to_bv_idx.contains(term)) {
+                    const bv_v = try self.bv.bvFresh(@intCast(fspec.param));
+                    try self.registerSharedBvTerm(term, bv_v);
+                }
+            },
+            .bool_ => {
+                const bc = try self.ensureDtBoolConsts();
+                self.sat.backtrack(0);
+                self.backtrack(0);
+                const saved_scopes = self.sat.scope_lits.items.len;
+                self.sat.scope_lits.items.len = 0;
+                defer self.sat.scope_lits.items.len = saved_scopes;
+                const eq_t = try self.mkEufEq(term, bc.t);
+                const eq_f = try self.mkEufEq(term, bc.f);
+                try self.sat.addBinary(eq_t, eq_f);
+                try self.syncVarTables();
+            },
+            .array => try self.registerArrayTerm(term, fspec.param),
+            .datatype => {},
+        }
+    }
+
     // --- Bit-Vector (`QF_BV`) Bridge ---
 
     pub fn blastBvPred(self: *SmtSolver, pred: bv_mod.AigLit) sat.Error!sat.Lit {
@@ -392,6 +563,20 @@ pub const SmtSolver = struct {
             m.deinit();
             self.last_lia_model = null;
         }
+        if (self.enable_proof_log) {
+            // Flush any root-level RUP steps recorded during `assertClause`/`assertLit`.
+            for (self.sat.rup_steps.items) |st| switch (st) {
+                .add => |l| try self.smt_steps.append(self.allocator, .{ .rup_add = l }),
+                .delete => |l| try self.smt_steps.append(self.allocator, .{ .rup_del = l }),
+            };
+            self.sat.rup_steps.clearRetainingCapacity();
+            self.sat.lock_orig_clauses = true;
+            self.sat.proof_step_sink = &self.smt_steps;
+        }
+        defer if (self.enable_proof_log) {
+            self.sat.proof_step_sink = null;
+            self.sat.lock_orig_clauses = false;
+        };
         const res = self.sat.solveWithTheory(assumptions, self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidVar => return error.InvalidVar,
@@ -421,6 +606,130 @@ pub const SmtSolver = struct {
         return self.euf.find(t);
     }
 
+    /// Exports a self-contained unified CDCL(T) SMT proof bundle (`Problem` + `ProofCertificate.smt`)
+    /// independently verifiable by `ProofChecker.verify` and serializable via `proof_io`!
+    pub fn buildProof(self: *const SmtSolver, allocator: Allocator) Allocator.Error!proof_io.OwnedProofBundle {
+        var bundle: proof_io.OwnedProofBundle = .{
+            .allocator = allocator,
+            .cert = .{ .smt = .{ .steps = &.{} } },
+        };
+        errdefer bundle.deinit();
+
+        // 1. Original CNF clauses
+        if (self.sat.orig_clauses_log.items.len > 0) {
+            const cls = try allocator.alloc([]u32, self.sat.orig_clauses_log.items.len);
+            var built: usize = 0;
+            errdefer {
+                for (cls[0..built]) |c| allocator.free(c);
+                allocator.free(cls);
+            }
+            for (self.sat.orig_clauses_log.items, 0..) |c, i| {
+                cls[i] = try allocator.dupe(u32, c);
+                built = i + 1;
+            }
+            bundle.clauses = cls;
+        }
+
+        // 2. EUF AppNodes
+        if (self.euf.nodes.items.len > 0) {
+            const apps = try allocator.alloc(proof.AppNode, self.euf.nodes.items.len);
+            var built: usize = 0;
+            errdefer {
+                for (apps[0..built]) |an| allocator.free(an.args);
+                allocator.free(apps);
+            }
+            for (self.euf.nodes.items, 0..) |n, i| {
+                apps[i] = .{
+                    .func_id = n.func_id,
+                    .args = try allocator.dupe(u32, self.euf.arg_pool.items[n.args_offset..][0..n.args_len]),
+                };
+                built = i + 1;
+            }
+            bundle.app_nodes = apps;
+        }
+
+        // 3. SMT Atom Dictionary (`smt_euf_atoms`, `smt_lia_atoms`, `smt_shared_ints`)
+        if (self.euf_atoms.items.len > 0) {
+            const eas = try allocator.alloc(proof.SmtEufAtom, self.euf_atoms.items.len);
+            for (self.euf_atoms.items, 0..) |ea, i| {
+                eas[i] = .{ .sat_var = ea.sat_var, .lhs = ea.lhs, .rhs = ea.rhs };
+            }
+            bundle.smt_euf_atoms = eas;
+        }
+        if (self.lia_atoms.items.len > 0) {
+            const las = try allocator.alloc(proof.SmtLiaAtom, self.lia_atoms.items.len);
+            var built: usize = 0;
+            errdefer {
+                for (las[0..built]) |la| allocator.free(la.terms);
+                allocator.free(las);
+            }
+            for (self.lia_atoms.items, 0..) |la, i| {
+                const tcopy = try allocator.alloc(proof.Term, la.terms.len);
+                for (la.terms, 0..) |t, k| tcopy[k] = .{ .var_id = t.var_id, .coeff = t.coeff };
+                las[i] = .{ .sat_var = la.sat_var, .terms = tcopy, .rhs = la.rhs };
+                built = i + 1;
+            }
+            bundle.smt_lia_atoms = las;
+        }
+        if (self.shared_int_terms.items.len > 0) {
+            const sis = try allocator.alloc(proof.SmtSharedInt, self.shared_int_terms.items.len);
+            for (self.shared_int_terms.items, 0..) |si, i| {
+                sis[i] = .{ .euf_term = si.euf_term, .lia_var = si.lia_var };
+            }
+            bundle.smt_shared_ints = sis;
+        }
+
+        // 4. Deep-clone recorded `smt_steps` (plus any pre-solve `sat.rup_steps` if `checkSat` short-circuited!)
+        const total_steps = self.sat.rup_steps.items.len + self.smt_steps.items.len;
+        const steps = try allocator.alloc(proof.SmtStep, total_steps);
+        var s_built: usize = 0;
+        errdefer {
+            for (steps[0..s_built]) |*st| st.deinit(allocator);
+            allocator.free(steps);
+        }
+        for (self.sat.rup_steps.items) |rst| {
+            steps[s_built] = switch (rst) {
+                .add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
+                .delete => |l| .{ .rup_del = try allocator.dupe(u32, l) },
+            };
+            s_built += 1;
+        }
+        for (self.smt_steps.items) |st| {
+            steps[s_built] = switch (st) {
+                .rup_add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
+                .rup_del => |l| .{ .rup_del = try allocator.dupe(u32, l) },
+                .euf_lemma => |el| blk: {
+                    const cl = try allocator.dupe(u32, el.clause);
+                    errdefer allocator.free(cl);
+                    const csteps = try allocator.alloc(proof.CongruenceStep, el.cert.steps.len);
+                    var cb: usize = 0;
+                    errdefer {
+                        for (csteps[0..cb]) |cs| if (cs == .cong) allocator.free(cs.cong.arg_steps);
+                        allocator.free(csteps);
+                    }
+                    for (el.cert.steps, 0..) |cs, ci| {
+                        csteps[ci] = switch (cs) {
+                            .cong => |cg| .{ .cong = .{ .lhs_node = cg.lhs_node, .rhs_node = cg.rhs_node, .arg_steps = try allocator.dupe(u32, cg.arg_steps) } },
+                            else => cs,
+                        };
+                        cb = ci + 1;
+                    }
+                    break :blk .{ .euf_lemma = .{ .clause = cl, .cert = .{ .steps = csteps } } };
+                },
+                .lia_lemma => |ll| blk: {
+                    const cl = try allocator.dupe(u32, ll.clause);
+                    errdefer allocator.free(cl);
+                    const pb = try proof_io.clonePresburgerNode(allocator, &ll.cert);
+                    break :blk .{ .lia_lemma = .{ .clause = cl, .cert = pb } };
+                },
+                .no_bridge => |nb| .{ .no_bridge = nb },
+            };
+            s_built += 1;
+        }
+        bundle.cert = .{ .smt = .{ .steps = steps } };
+        return bundle;
+    }
+
     // --- CDCL(T) Theory Callbacks invoked by `SatSolver.solveWithTheory` ---
 
     pub fn propagate(self: *SmtSolver, sat_solver: *SatSolver, trail_start: usize) Error!sat.TheoryAction {
@@ -440,6 +749,7 @@ pub const SmtSolver = struct {
                 else
                     try self.euf.assertNeq(atom.lhs, atom.rhs, lit, cur_level);
                 if (conflict_opt) |clits| {
+                    if (self.enable_proof_log) try self.recordEufLemma(clits);
                     return .{ .conflict = clits };
                 }
             }
@@ -459,6 +769,12 @@ pub const SmtSolver = struct {
         // 3. Eager EUF theory propagation on tracked equality atoms.
         for (self.euf.eq_atoms.items) |ea| {
             if (sat_solver.litVal(ea.pos_lit) == .unassigned and self.euf.areEqual(ea.lhs, ea.rhs)) {
+                if (self.enable_proof_log and cur_level == 0) {
+                    var rbuf: std.ArrayList(sat.Lit) = .empty;
+                    defer rbuf.deinit(self.allocator);
+                    try self.explain(sat_solver, ea.pos_lit, &rbuf);
+                    try sat_solver.logRupAdd(&.{ea.pos_lit});
+                }
                 _ = try sat_solver.enqueueTheoryLit(ea.pos_lit);
             }
         }
@@ -480,6 +796,7 @@ pub const SmtSolver = struct {
         for (reasons.items) |r| {
             try out.append(self.allocator, sat.neg(r));
         }
+        if (self.enable_proof_log) try self.recordEufLemma(out.items);
     }
 
     pub fn backtrack(self: *SmtSolver, target_level: u32) void {
@@ -511,6 +828,77 @@ pub const SmtSolver = struct {
                     const ax = self.quant.axioms.items[mb.axiom_idx];
                     const inst_lit = try self.instantiatePatFormula(ax.body, mb.subst);
                     try sat_solver.addBinary(sat.neg(ax.guard_lit), inst_lit);
+                }
+                try self.syncVarTables();
+                return .recheck;
+            }
+        }
+
+        // 0a. Algebraic Datatypes (`QF_DT`): exact occurs-check acyclicity + lazy exhaustiveness & eta-expansion!
+        if (self.datatypes.hasDatatypes()) {
+            var cycle: std.ArrayList(dt_mod.CycleEdge) = .empty;
+            defer cycle.deinit(self.allocator);
+            if (try self.datatypes.detectCycle(&self.euf, &cycle)) {
+                self.theory_conflict_buf.clearRetainingCapacity();
+                var seen_lits: std.AutoHashMapUnmanaged(sat.Lit, void) = .empty;
+                defer seen_lits.deinit(self.allocator);
+                var reasons: std.ArrayList(sat.Lit) = .empty;
+                defer reasons.deinit(self.allocator);
+
+                const clen = cycle.items.len;
+                for (0..clen) |m| {
+                    const u_child = cycle.items[m].child_term;
+                    const next_ctor = cycle.items[(m + 1) % clen].ctor_term;
+                    reasons.clearRetainingCapacity();
+                    try self.euf.explainEqual(u_child, next_ctor, &reasons);
+                    for (reasons.items) |r| {
+                        const nl = sat.neg(r);
+                        const gop = try seen_lits.getOrPut(self.allocator, nl);
+                        if (!gop.found_existing) try self.theory_conflict_buf.append(self.allocator, nl);
+                    }
+                }
+                return .{ .conflict = self.theory_conflict_buf.items };
+            }
+
+            var dt_actions: std.ArrayList(dt_mod.PendingDtAction) = .empty;
+            defer dt_actions.deinit(self.allocator);
+            try self.datatypes.collectPendingActions(&self.euf, &dt_actions);
+            if (dt_actions.items.len > 0) {
+                sat_solver.backtrack(0);
+                self.backtrack(0);
+                const saved_scopes = sat_solver.scope_lits.items.len;
+                sat_solver.scope_lits.items.len = 0;
+                defer sat_solver.scope_lits.items.len = saved_scopes;
+
+                var lits_buf: std.ArrayList(sat.Lit) = .empty;
+                defer lits_buf.deinit(self.allocator);
+                var sel_args: std.ArrayList(TermId) = .empty;
+                defer sel_args.deinit(self.allocator);
+
+                for (dt_actions.items) |act| {
+                    switch (act) {
+                        .exhaustiveness => |ex| {
+                            const dt_info = self.datatypes.datatypeInfo(ex.dt_id);
+                            lits_buf.clearRetainingCapacity();
+                            for (0..dt_info.ctors.len) |ci| {
+                                try lits_buf.append(self.allocator, try self.mkDtTester(ex.dt_id, @intCast(ci), ex.term));
+                            }
+                            try sat_solver.addClause(lits_buf.items);
+                        },
+                        .eta_expand => |eta| {
+                            const dt_info = self.datatypes.datatypeInfo(eta.dt_id);
+                            const cinfo = dt_info.ctors[eta.ctor_idx];
+                            sel_args.clearRetainingCapacity();
+                            for (0..cinfo.fields.len) |fi| {
+                                const st = try self.mkDtSelect(eta.dt_id, eta.ctor_idx, @intCast(fi), eta.term);
+                                try sel_args.append(self.allocator, st);
+                            }
+                            const ctor_t = try self.mkDtConstructAtDepth(eta.dt_id, eta.ctor_idx, sel_args.items, eta.next_depth);
+                            const is_c = try self.mkDtTester(eta.dt_id, eta.ctor_idx, eta.term);
+                            const eq_t = try self.mkEufEq(eta.term, ctor_t);
+                            try sat_solver.addBinary(sat.neg(is_c), eq_t);
+                        },
+                    }
                 }
                 try self.syncVarTables();
                 return .recheck;
@@ -671,6 +1059,9 @@ pub const SmtSolver = struct {
             .unsat => |*cert| {
                 defer cert.deinit(self.allocator);
                 try self.extractMinimalLiaConflict(cert, n_lia_trail, shared_eqs.items);
+                if (self.enable_proof_log) {
+                    try self.recordLiaConflictWithProof(sat_solver, cert, n_lia_trail, shared_eqs.items);
+                }
                 return .{ .conflict = self.theory_conflict_buf.items };
             },
             .sat => |model| {
@@ -723,7 +1114,8 @@ pub const SmtSolver = struct {
                     const euf_conflict = try self.euf.assertEq(ti.euf_term, tj.euf_term, sat.invalid_clause, cur_lvl + 1);
                     defer self.euf.backtrack(cur_lvl);
 
-                    if (euf_conflict) |raw_euf_cl| {
+                    if (!self.enable_proof_log and euf_conflict != null) {
+                        const raw_euf_cl = euf_conflict.?;
                         // Combine LIA proof reasons for `ti == tj` + EUF reasons (excluding sentinel `invalid_clause`)!
                         self.theory_conflict_buf.clearRetainingCapacity();
                         var seen_lits: std.AutoHashMapUnmanaged(sat.Lit, void) = .empty;
@@ -769,6 +1161,18 @@ pub const SmtSolver = struct {
             .{ .var_id = ti.lia_var, .coeff = -1 },
         }, 0);
 
+        if (self.enable_proof_log) {
+            const atom = self.euf_atoms.items[self.var_to_euf_atom.items[sat.varOf(e_lit)]];
+            const va = self.euf_to_lia_var.get(atom.lhs).?;
+            const le_actual = if (va == ti.lia_var) le_lit else ge_lit;
+            const ge_actual = if (va == ti.lia_var) ge_lit else le_lit;
+            try self.smt_steps.append(self.allocator, .{ .no_bridge = .{
+                .eq_var = sat.varOf(e_lit),
+                .le_var = sat.varOf(le_actual),
+                .ge_var = sat.varOf(ge_actual),
+            } });
+        }
+
         try sat_solver.addBinary(sat.neg(e_lit), le_lit);
         try sat_solver.addBinary(sat.neg(e_lit), ge_lit);
         try sat_solver.addTernary(e_lit, sat.neg(le_lit), sat.neg(ge_lit));
@@ -804,6 +1208,135 @@ pub const SmtSolver = struct {
             .or_ => |b| try self.mkOr(try self.instantiatePatFormula(b.lhs, subst), try self.instantiatePatFormula(b.rhs, subst)),
             .implies => |b| try self.mkOr(sat.neg(try self.instantiatePatFormula(b.lhs, subst)), try self.instantiatePatFormula(b.rhs, subst)),
         };
+    }
+
+    fn ensureProofEufEqAtom(self: *SmtSolver, sat_solver: *SatSolver, lhs: TermId, rhs: TermId) sat.Error!sat.Lit {
+        const key = pairKey(lhs, rhs);
+        if (self.interface_eq_map.get(key)) |existing| return existing;
+        const v = try sat_solver.newVar();
+        try self.syncVarTables();
+        const pos = sat.posLit(v);
+        const atom_idx: u32 = @intCast(self.euf_atoms.items.len);
+        try self.euf_atoms.append(self.allocator, .{ .sat_var = v, .lhs = lhs, .rhs = rhs });
+        self.var_to_euf_atom.items[v] = atom_idx;
+        try self.euf.trackEqAtom(pos, lhs, rhs);
+        try self.interface_eq_map.put(self.allocator, key, pos);
+        return pos;
+    }
+
+    fn recordEufLemma(self: *SmtSolver, clits: []const sat.Lit) Allocator.Error!void {
+        var eq_idx_map: std.AutoHashMapUnmanaged(sat.Lit, u32) = .empty;
+        defer eq_idx_map.deinit(self.allocator);
+
+        var next_eq_idx: u32 = 0;
+        var diseq_atom: ?EufAtom = null;
+        for (clits) |lit| {
+            const nl = sat.neg(lit);
+            const euf_idx = self.var_to_euf_atom.items[sat.varOf(nl)];
+            const atom = self.euf_atoms.items[euf_idx];
+            if (!sat.isNeg(nl)) {
+                try eq_idx_map.put(self.allocator, nl, next_eq_idx);
+                next_eq_idx += 1;
+            } else {
+                diseq_atom = atom;
+            }
+        }
+        const da = diseq_atom orelse return;
+        var ccert = try self.euf.buildCongruenceCert(self.allocator, da.lhs, da.rhs, &eq_idx_map);
+        errdefer ccert.deinit(self.allocator);
+        const cl_copy = try self.allocator.dupe(u32, clits);
+        errdefer self.allocator.free(cl_copy);
+        try self.smt_steps.append(self.allocator, .{ .euf_lemma = .{
+            .clause = cl_copy,
+            .cert = ccert.congruence,
+        } });
+    }
+
+    fn recordLiaConflictWithProof(
+        self: *SmtSolver,
+        sat_solver: *SatSolver,
+        cert: *const proof.ProofCertificate,
+        n_lia_trail: u32,
+        shared_eqs: anytype,
+    ) Error!void {
+        var used_cidx: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer used_cidx.deinit(self.allocator);
+        const total_base = n_lia_trail + @as(u32, @intCast(shared_eqs.len)) * 2;
+        switch (cert.*) {
+            .farkas => |f| for (f.multipliers) |fw| {
+                if (fw.constraint_idx < total_base) try used_cidx.put(self.allocator, fw.constraint_idx, {});
+            },
+            .presburger => |*p| try collectPresburgerIndices(self.allocator, p, total_base, &used_cidx),
+            else => {},
+        }
+
+        // Collect ordered minimal `lia_trail` rows and shared EUF equalities.
+        var mini_solver = lia_mod.LiaSolver.init(self.allocator);
+        defer mini_solver.deinit();
+        var lia_clause: std.ArrayList(u32) = .empty;
+        defer lia_clause.deinit(self.allocator);
+
+        for (0..n_lia_trail) |t_idx| {
+            if (!used_cidx.contains(@intCast(t_idx))) continue;
+            const entry = self.lia_trail.items[t_idx];
+            const atom = self.lia_atoms.items[entry.atom_idx];
+            if (!entry.negated) {
+                try mini_solver.addLe(atom.terms, atom.rhs);
+            } else {
+                const plus_one = expr.checkedAdd(atom.rhs, 1) orelse return error.Overflow;
+                try mini_solver.addGe(atom.terms, plus_one);
+            }
+            try lia_clause.append(self.allocator, sat.neg(entry.lit));
+        }
+
+        var any_shared = false;
+        for (shared_eqs, 0..) |seq, m| {
+            const b0: u32 = n_lia_trail + @as(u32, @intCast(m)) * 2;
+            if (!used_cidx.contains(b0) and !used_cidx.contains(b0 + 1)) continue;
+            any_shared = true;
+
+            const e_lit = try self.ensureProofEufEqAtom(sat_solver, seq.a, seq.b);
+            // Emit `euf_lemma` proving `[e_lit, ~r_1, ..., ~r_p]`.
+            var euf_cl: std.ArrayList(sat.Lit) = .empty;
+            defer euf_cl.deinit(self.allocator);
+            try euf_cl.append(self.allocator, e_lit);
+            var euf_reasons: std.ArrayList(sat.Lit) = .empty;
+            defer euf_reasons.deinit(self.allocator);
+            const atom = self.euf_atoms.items[self.var_to_euf_atom.items[sat.varOf(e_lit)]];
+            try self.euf.explainEqual(atom.lhs, atom.rhs, &euf_reasons);
+            for (euf_reasons.items) |r| try euf_cl.append(self.allocator, sat.neg(r));
+            try self.recordEufLemma(euf_cl.items);
+
+            // Match `ProofChecker.verifySmt` exact row order for `posLit(e_var)`: `(va - vb <= 0)`, `(vb - va <= 0)`.
+            const va = self.euf_to_lia_var.get(atom.lhs).?;
+            const vb = self.euf_to_lia_var.get(atom.rhs).?;
+            try mini_solver.addLe(&.{ .{ .var_id = va, .coeff = 1 }, .{ .var_id = vb, .coeff = -1 } }, 0);
+            try mini_solver.addLe(&.{ .{ .var_id = vb, .coeff = 1 }, .{ .var_id = va, .coeff = -1 } }, 0);
+            try lia_clause.append(self.allocator, sat.neg(e_lit));
+        }
+
+        var mini_res = try mini_solver.solve();
+        defer mini_res.deinit(self.allocator);
+        if (mini_res != .unsat) return;
+
+        const pb_node: proof.PresburgerNode = switch (mini_res.unsat) {
+            .farkas => |f| .{ .farkas = try self.allocator.dupe(proof.FarkasWeight, f.multipliers) },
+            .presburger => |*p| try proof_io.clonePresburgerNode(self.allocator, p),
+            else => return,
+        };
+        errdefer pb_node.deinit(self.allocator);
+        const cl_copy = try self.allocator.dupe(u32, lia_clause.items);
+        errdefer self.allocator.free(cl_copy);
+        try self.smt_steps.append(self.allocator, .{ .lia_lemma = .{
+            .clause = cl_copy,
+            .cert = pb_node,
+        } });
+
+        // When shared EUF equalities were resolved out into `theory_conflict_buf`,
+        // `theory_conflict_buf` is 1-step RUP from the emitted `euf_lemma`(s) + `lia_lemma`!
+        if (any_shared) {
+            try sat_solver.logRupAdd(self.theory_conflict_buf.items);
+        }
     }
 
     fn extractMinimalLiaConflict(

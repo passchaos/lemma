@@ -27,6 +27,11 @@ pub const bv_opt = @import("bv_opt.zig");
 pub const omt = @import("omt.zig");
 pub const nia = @import("nia.zig");
 
+// Phase 5 CaDiCaL-Grade Inprocessing, Algebraic Datatypes (QF_DT) & Proof Certificate I/O modules
+pub const inprocess = @import("inprocess.zig");
+pub const datatypes = @import("datatypes.zig");
+pub const proof_io = @import("proof_io.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;
@@ -70,6 +75,9 @@ pub const MaxSmtOptimizer = omt.MaxSmtOptimizer;
 pub const OmtOptimizer = omt.OmtOptimizer;
 pub const NiaSolver = nia.NiaSolver;
 pub const NraSolver = nia.NraSolver;
+
+pub const DatatypeSolver = datatypes.DatatypeSolver;
+pub const OwnedProofBundle = proof_io.OwnedProofBundle;
 
 test {
     _ = @import("tests.zig");

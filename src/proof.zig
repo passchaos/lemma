@@ -1,8 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Independent trusted proof-checking kernel for `lemma` (< 500 lines, stdlib-only).
-/// Soundness of UNSAT verification depends solely on this file.
+/// Independent trusted proof-checking kernel for `lemma` (< 650 lines, stdlib-only).
+/// Soundness of UNSAT verification (Farkas, Presburger, Interval, EUF, RUP, combined SMT)
+/// depends solely on this file.
 pub const Term = struct { var_id: u32, coeff: i128 };
 pub const LinearConstraint = struct { terms: []const Term, rhs: i128 };
 pub const DivConstraint = struct { terms: []const Term, constant: i128, divisor: i128 };
@@ -11,6 +12,10 @@ pub const AppNode = struct { func_id: u32, args: []const u32 };
 pub const FarkasWeight = struct { constraint_idx: u32, weight: i128 };
 pub const FarkasCert = struct { multipliers: []const FarkasWeight };
 
+pub const SmtEufAtom = struct { sat_var: u32, lhs: u32, rhs: u32 };
+pub const SmtLiaAtom = struct { sat_var: u32, terms: []const Term, rhs: i128 };
+pub const SmtSharedInt = struct { euf_term: u32, lia_var: u32 };
+
 pub const Problem = struct {
     inequalities: []const LinearConstraint = &.{},
     divisibilities: []const DivConstraint = &.{},
@@ -18,15 +23,15 @@ pub const Problem = struct {
     equalities: []const EqPair = &.{},
     disequality: ?EqPair = null,
     app_nodes: []const AppNode = &.{},
-    /// Original CNF clauses for DRAT/RUP verification (literals encoded as `(var << 1) | sign`).
+    /// Original CNF clauses for DRAT/RUP & combined SMT verification (`(var << 1) | sign`).
     clauses: []const []const u32 = &.{},
+    /// Atom dictionary for combined CDCL(T) SMT proofs (`smt` certificate variant).
+    smt_euf_atoms: []const SmtEufAtom = &.{},
+    smt_lia_atoms: []const SmtLiaAtom = &.{},
+    smt_shared_ints: []const SmtSharedInt = &.{},
 };
 
-pub const RupStep = union(enum) {
-    add: []const u32,
-    delete: []const u32,
-};
-
+pub const RupStep = union(enum) { add: []const u32, delete: []const u32 };
 pub const RupCert = struct { steps: []const RupStep };
 
 pub const CuttingPlaneStep = union(enum) {
@@ -77,12 +82,39 @@ pub const CongruenceStep = union(enum) {
 
 pub const CongruenceCert = struct { steps: []const CongruenceStep };
 
+pub const SmtStep = union(enum) {
+    rup_add: []const u32,
+    rup_del: []const u32,
+    euf_lemma: struct { clause: []const u32, cert: CongruenceCert },
+    lia_lemma: struct { clause: []const u32, cert: PresburgerNode },
+    no_bridge: struct { eq_var: u32, le_var: u32, ge_var: u32 },
+
+    pub fn deinit(self: *const SmtStep, allocator: Allocator) void {
+        switch (self.*) {
+            .rup_add, .rup_del => |l| allocator.free(l),
+            .euf_lemma => |e| {
+                allocator.free(e.clause);
+                for (e.cert.steps) |st| if (st == .cong) allocator.free(st.cong.arg_steps);
+                allocator.free(e.cert.steps);
+            },
+            .lia_lemma => |l| {
+                allocator.free(l.clause);
+                l.cert.deinit(allocator);
+            },
+            .no_bridge => {},
+        }
+    }
+};
+
+pub const SmtProof = struct { steps: []const SmtStep };
+
 pub const ProofCertificate = union(enum) {
     farkas: FarkasCert,
     presburger: PresburgerNode,
     interval: IntervalCert,
     congruence: CongruenceCert,
     rup: RupCert,
+    smt: SmtProof,
 
     pub fn deinit(self: *ProofCertificate, allocator: Allocator) void {
         switch (self.*) {
@@ -95,10 +127,13 @@ pub const ProofCertificate = union(enum) {
             },
             .rup => |r| {
                 for (r.steps) |st| switch (st) {
-                    .add => |l| allocator.free(l),
-                    .delete => |l| allocator.free(l),
+                    .add, .delete => |l| allocator.free(l),
                 };
                 allocator.free(r.steps);
+            },
+            .smt => |s| {
+                for (s.steps) |*st| st.deinit(allocator);
+                allocator.free(s.steps);
             },
         }
     }
@@ -107,12 +142,10 @@ pub const ProofCertificate = union(enum) {
 const OwnedConstraint = struct { terms: []Term, rhs: i128 };
 
 pub const ProofChecker = struct {
-    /// Fail-closed verification: returns `true` iff `cert` is a sound UNSAT proof of `problem`.
     pub fn verify(allocator: Allocator, problem: Problem, cert: ProofCertificate) bool {
         return verifyChecked(allocator, problem, cert) catch false;
     }
 
-    /// Like `verify`, but propagates `error.OutOfMemory` instead of collapsing it to `false`.
     pub fn verifyChecked(allocator: Allocator, problem: Problem, cert: ProofCertificate) Allocator.Error!bool {
         return switch (cert) {
             .farkas => |f| verifyPresburgerRoot(allocator, problem, &.{ .farkas = f.multipliers }),
@@ -120,6 +153,7 @@ pub const ProofChecker = struct {
             .interval => |iv| verifyInterval(problem, iv),
             .congruence => |cg| verifyCongruence(allocator, problem, cg),
             .rup => |r| verifyRup(allocator, problem.clauses, r),
+            .smt => |s| verifySmt(allocator, problem, s),
         };
     }
 
@@ -133,13 +167,7 @@ pub const ProofChecker = struct {
         return verifyPresburgerNode(allocator, problem, &base, root, 0);
     }
 
-    fn verifyPresburgerNode(
-        allocator: Allocator,
-        problem: Problem,
-        constraints: *std.ArrayList(OwnedConstraint),
-        node: *const PresburgerNode,
-        depth: u32,
-    ) Allocator.Error!bool {
+    fn verifyPresburgerNode(allocator: Allocator, problem: Problem, constraints: *std.ArrayList(OwnedConstraint), node: *const PresburgerNode, depth: u32) Allocator.Error!bool {
         if (depth > 256) return false;
         switch (node.*) {
             .farkas => |weights| {
@@ -159,9 +187,7 @@ pub const ProofChecker = struct {
                 const mark = constraints.items.len;
                 defer truncateConstraints(allocator, constraints, mark);
                 if (!(try applySteps(allocator, constraints, s.derived))) return false;
-                return s.final_idx < constraints.items.len and
-                    constraints.items[s.final_idx].terms.len == 0 and
-                    constraints.items[s.final_idx].rhs < 0;
+                return s.final_idx < constraints.items.len and constraints.items[s.final_idx].terms.len == 0 and constraints.items[s.final_idx].rhs < 0;
             },
             .with_cuts => |wc| {
                 const mark = constraints.items.len;
@@ -172,8 +198,7 @@ pub const ProofChecker = struct {
             .branch_split => |b| {
                 if (b.split_val == std.math.maxInt(i128)) return false;
                 const neg_rhs = checked(.sub, 0, checked(.add, b.split_val, 1) orelse return false) orelse return false;
-                const sides = .{ .{ @as(i128, 1), b.split_val, b.left }, .{ @as(i128, -1), neg_rhs, b.right } };
-                inline for (sides) |side| {
+                inline for (.{ .{ @as(i128, 1), b.split_val, b.left }, .{ @as(i128, -1), neg_rhs, b.right } }) |side| {
                     const mark = constraints.items.len;
                     defer truncateConstraints(allocator, constraints, mark);
                     const terms = try allocator.dupe(Term, &.{.{ .var_id = b.var_id, .coeff = side[0] }});
@@ -188,25 +213,22 @@ pub const ProofChecker = struct {
 
     fn verifyInterval(problem: Problem, cert: IntervalCert) bool {
         return switch (cert) {
-            .empty_bounds => |eb| {
-                const lo = extractUniBound(problem.inequalities, eb.lo_constraint_idx, eb.var_id, true) orelse return false;
-                const hi = extractUniBound(problem.inequalities, eb.hi_constraint_idx, eb.var_id, false) orelse return false;
-                return lo > hi;
-            },
-            .bounds_mod_conflict => |bm| {
+            .empty_bounds => |eb| (extractUniBound(problem.inequalities, eb.lo_constraint_idx, eb.var_id, true) orelse return false) >
+                (extractUniBound(problem.inequalities, eb.hi_constraint_idx, eb.var_id, false) orelse return false),
+            .bounds_mod_conflict => |bm| blk: {
                 const lo = extractUniBound(problem.inequalities, bm.lo_constraint_idx, bm.var_id, true) orelse return false;
                 const hi = extractUniBound(problem.inequalities, bm.hi_constraint_idx, bm.var_id, false) orelse return false;
-                if (lo > hi) return true;
+                if (lo > hi) break :blk true;
                 const cong = extractUniMod(problem.divisibilities, bm.div_idx, bm.var_id) orelse return false;
                 const rem_lo = floorMod(checked(.sub, lo, cong.rem) orelse return false, cong.mod) orelse return false;
                 const delta = if (rem_lo == 0) 0 else checked(.sub, cong.mod, rem_lo) orelse return false;
-                return (checked(.add, lo, delta) orelse return false) > hi;
+                break :blk (checked(.add, lo, delta) orelse return false) > hi;
             },
-            .mod_mod_conflict => |mm| {
+            .mod_mod_conflict => |mm| blk: {
                 const ca = extractUniMod(problem.divisibilities, mm.div_a_idx, mm.var_id) orelse return false;
                 const cb = extractUniMod(problem.divisibilities, mm.div_b_idx, mm.var_id) orelse return false;
                 const g = gcdU128(@intCast(ca.mod), @intCast(cb.mod));
-                return g > 0 and (absU128(checked(.sub, ca.rem, cb.rem) orelse return false) % g != 0);
+                break :blk g > 0 and (absU128(checked(.sub, ca.rem, cb.rem) orelse return false) % g != 0);
             },
         };
     }
@@ -224,11 +246,8 @@ pub const ProofChecker = struct {
                 .refl => |n| .{ .lhs = n, .rhs = n },
                 .symm => |s| if (s < derived.items.len) .{ .lhs = derived.items[s].rhs, .rhs = derived.items[s].lhs } else return false,
                 .trans => |t| blk: {
-                    if (t.left_step >= derived.items.len or t.right_step >= derived.items.len) return false;
-                    const p1 = derived.items[t.left_step];
-                    const p2 = derived.items[t.right_step];
-                    if (p1.rhs != p2.lhs) return false;
-                    break :blk .{ .lhs = p1.lhs, .rhs = p2.rhs };
+                    if (t.left_step >= derived.items.len or t.right_step >= derived.items.len or derived.items[t.left_step].rhs != derived.items[t.right_step].lhs) return false;
+                    break :blk .{ .lhs = derived.items[t.left_step].lhs, .rhs = derived.items[t.right_step].rhs };
                 },
                 .cong => |cg| blk: {
                     if (cg.lhs_node >= problem.app_nodes.len or cg.rhs_node >= problem.app_nodes.len) return false;
@@ -247,87 +266,215 @@ pub const ProofChecker = struct {
         return (last.lhs == diseq.lhs and last.rhs == diseq.rhs) or (last.lhs == diseq.rhs and last.rhs == diseq.lhs);
     }
 
+    fn checkRupClause(active: []const []const u32, clause: []const u32, assigns: []u8) bool {
+        @memset(assigns, 0);
+        for (clause) |lit| {
+            const v = lit >> 1;
+            if (v >= assigns.len) return false;
+            const want: u8 = if ((lit & 1) == 0) 2 else 1;
+            if (assigns[v] != 0 and assigns[v] != want) return true;
+            assigns[v] = want;
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (active) |c| {
+                var sat_c = false;
+                var unass: usize = 0;
+                var unit_lit: u32 = 0;
+                for (c) |l| {
+                    const av = assigns[l >> 1];
+                    if (av == 0) {
+                        if (unass == 0 or unit_lit != l) {
+                            unass += 1;
+                            unit_lit = l;
+                        }
+                    } else if ((av == 1) == ((l & 1) == 0)) {
+                        sat_c = true;
+                        break;
+                    }
+                }
+                if (sat_c) continue;
+                if (unass == 0) return true;
+                if (unass == 1) {
+                    assigns[unit_lit >> 1] = if ((unit_lit & 1) == 0) 1 else 2;
+                    changed = true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn verifyRup(allocator: Allocator, orig_clauses: []const []const u32, cert: RupCert) Allocator.Error!bool {
         var active: std.ArrayList([]const u32) = .empty;
         defer active.deinit(allocator);
         try active.appendSlice(allocator, orig_clauses);
 
         var max_var: u32 = 0;
-        for (orig_clauses) |c| for (c) |l| if ((l >> 1) > max_var) {
-            max_var = l >> 1;
+        for (orig_clauses) |c| for (c) |l| {
+            max_var = @max(max_var, l >> 1);
         };
-        for (cert.steps) |st| {
-            const lits = switch (st) {
-                .add => |l| l,
-                .delete => |l| l,
-            };
-            for (lits) |l| if ((l >> 1) > max_var) {
-                max_var = l >> 1;
-            };
-        }
+        for (cert.steps) |st| switch (st) {
+            .add, .delete => |lits| for (lits) |l| {
+                max_var = @max(max_var, l >> 1);
+            },
+        };
         const assigns = try allocator.alloc(u8, @as(usize, max_var) + 1);
         defer allocator.free(assigns);
 
         for (cert.steps) |st| switch (st) {
             .delete => |del_lits| {
-                for (active.items, 0..) |c, idx| {
-                    if (std.mem.eql(u32, c, del_lits)) {
-                        _ = active.swapRemove(idx);
-                        break;
-                    }
-                }
+                for (active.items, 0..) |c, idx| if (std.mem.eql(u32, c, del_lits)) {
+                    _ = active.swapRemove(idx);
+                    break;
+                };
             },
             .add => |clause| {
-                @memset(assigns, 0);
-                var conflict = false;
-                for (clause) |lit| {
-                    const v = lit >> 1;
-                    const want: u8 = if ((lit & 1) == 0) 2 else 1; // assign `lit` FALSE
-                    if (assigns[v] != 0 and assigns[v] != want) {
-                        conflict = true;
-                        break;
-                    }
-                    assigns[v] = want;
-                }
-                var changed = !conflict;
-                while (changed) {
-                    changed = false;
-                    for (active.items) |c| {
-                        var sat = false;
-                        var unass: usize = 0;
-                        var unit_lit: u32 = 0;
-                        for (c) |l| {
-                            const av = assigns[l >> 1];
-                            if (av == 0) {
-                                if (unass == 0 or unit_lit != l) {
-                                    unass += 1;
-                                    unit_lit = l;
-                                }
-                            } else if ((av == 1) == ((l & 1) == 0)) {
-                                sat = true;
-                                break;
-                            }
-                        }
-                        if (sat) continue;
-                        if (unass == 0) {
-                            conflict = true;
-                            changed = false;
-                            break;
-                        }
-                        if (unass == 1) {
-                            assigns[unit_lit >> 1] = if ((unit_lit & 1) == 0) 1 else 2;
-                            changed = true;
-                        }
-                    }
-                }
-                if (!conflict) return false;
+                if (!checkRupClause(active.items, clause, assigns)) return false;
                 if (clause.len == 0) return true;
                 try active.append(allocator, clause);
             },
         };
         return false;
     }
+
+    fn verifySmt(allocator: Allocator, problem: Problem, smt_proof: SmtProof) Allocator.Error!bool {
+        var euf_map: std.AutoHashMapUnmanaged(u32, EqPair) = .empty;
+        defer euf_map.deinit(allocator);
+        for (problem.smt_euf_atoms) |a| if ((try euf_map.fetchPut(allocator, a.sat_var, .{ .lhs = a.lhs, .rhs = a.rhs })) != null) return false;
+        var lia_map: std.AutoHashMapUnmanaged(u32, LinearConstraint) = .empty;
+        defer lia_map.deinit(allocator);
+        for (problem.smt_lia_atoms) |a| if ((try lia_map.fetchPut(allocator, a.sat_var, .{ .terms = a.terms, .rhs = a.rhs })) != null) return false;
+        var shared_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer shared_map.deinit(allocator);
+        for (problem.smt_shared_ints) |si| if ((try shared_map.fetchPut(allocator, si.euf_term, si.lia_var)) != null) return false;
+
+        var bridge_clauses: std.ArrayList([3]u32) = .empty;
+        defer bridge_clauses.deinit(allocator);
+        var bridge_cap: usize = 0;
+        for (smt_proof.steps) |st| if (st == .no_bridge) {
+            bridge_cap += 3;
+        };
+        try bridge_clauses.ensureTotalCapacity(allocator, bridge_cap);
+
+        var active: std.ArrayList([]const u32) = .empty;
+        defer active.deinit(allocator);
+        try active.appendSlice(allocator, problem.clauses);
+
+        var max_var: u32 = 0;
+        for (problem.clauses) |c| for (c) |l| {
+            max_var = @max(max_var, l >> 1);
+        };
+        for (smt_proof.steps) |st| switch (st) {
+            .rup_add, .rup_del => |l| for (l) |x| {
+                max_var = @max(max_var, x >> 1);
+            },
+            .euf_lemma => |e| for (e.clause) |x| {
+                max_var = @max(max_var, x >> 1);
+            },
+            .lia_lemma => |l| for (l.clause) |x| {
+                max_var = @max(max_var, x >> 1);
+            },
+            .no_bridge => |nb| max_var = @max(max_var, @max(nb.eq_var, @max(nb.le_var, nb.ge_var))),
+        };
+        const assigns = try allocator.alloc(u8, @as(usize, max_var) + 1);
+        defer allocator.free(assigns);
+
+        for (smt_proof.steps) |st| switch (st) {
+            .rup_del => |del_lits| {
+                for (active.items, 0..) |c, idx| if (std.mem.eql(u32, c, del_lits)) {
+                    _ = active.swapRemove(idx);
+                    break;
+                };
+            },
+            .rup_add => |clause| {
+                if (!checkRupClause(active.items, clause, assigns)) return false;
+                if (clause.len == 0) return true;
+                try active.append(allocator, clause);
+            },
+            .euf_lemma => |el| {
+                var eqs: std.ArrayList(EqPair) = .empty;
+                defer eqs.deinit(allocator);
+                var diseq: ?EqPair = null;
+                for (el.clause) |lit| {
+                    const nl = lit ^ 1;
+                    const pair = euf_map.get(nl >> 1) orelse return false;
+                    if ((nl & 1) == 0) {
+                        try eqs.append(allocator, pair);
+                    } else {
+                        if (diseq != null) return false;
+                        diseq = pair;
+                    }
+                }
+                const sub: Problem = .{ .equalities = eqs.items, .disequality = diseq, .app_nodes = problem.app_nodes };
+                if (!(try verifyCongruence(allocator, sub, el.cert))) return false;
+                if (el.clause.len == 0) return true;
+                try active.append(allocator, el.clause);
+            },
+            .lia_lemma => |ll| {
+                var owned_rows: std.ArrayList(OwnedConstraint) = .empty;
+                defer {
+                    truncateConstraints(allocator, &owned_rows, 0);
+                    owned_rows.deinit(allocator);
+                }
+                var lin_views: std.ArrayList(LinearConstraint) = .empty;
+                defer lin_views.deinit(allocator);
+
+                for (ll.clause) |lit| {
+                    const nl = lit ^ 1;
+                    const sv = nl >> 1;
+                    if (lia_map.get(sv)) |lc| {
+                        if ((nl & 1) == 0) {
+                            try lin_views.append(allocator, lc);
+                        } else {
+                            const nrhs = checked(.sub, 0, checked(.add, lc.rhs, 1) orelse return false) orelse return false;
+                            if (!(try appendScaledRow(allocator, &owned_rows, lc.terms, -1, null, 0, nrhs))) return false;
+                            const last = owned_rows.items[owned_rows.items.len - 1];
+                            try lin_views.append(allocator, .{ .terms = last.terms, .rhs = last.rhs });
+                        }
+                    } else if ((nl & 1) == 0) {
+                        const ep = euf_map.get(sv) orelse return false;
+                        const va = shared_map.get(ep.lhs) orelse return false;
+                        const vb = shared_map.get(ep.rhs) orelse return false;
+                        inline for (.{ .{ va, vb }, .{ vb, va } }) |pair| {
+                            const t = try allocator.dupe(Term, &.{ .{ .var_id = pair[0], .coeff = 1 }, .{ .var_id = pair[1], .coeff = -1 } });
+                            errdefer allocator.free(t);
+                            try owned_rows.append(allocator, .{ .terms = t, .rhs = 0 });
+                            try lin_views.append(allocator, .{ .terms = t, .rhs = 0 });
+                        }
+                    } else return false;
+                }
+                const sub: Problem = .{ .inequalities = lin_views.items };
+                if (!(try verifyPresburgerRoot(allocator, sub, &ll.cert))) return false;
+                if (ll.clause.len == 0) return true;
+                try active.append(allocator, ll.clause);
+            },
+            .no_bridge => |nb| {
+                const ep = euf_map.get(nb.eq_var) orelse return false;
+                const va = shared_map.get(ep.lhs) orelse return false;
+                const vb = shared_map.get(ep.rhs) orelse return false;
+                const le = lia_map.get(nb.le_var) orelse return false;
+                const ge = lia_map.get(nb.ge_var) orelse return false;
+                if (!isDiffZeroRow(le, va, vb) or !isDiffZeroRow(ge, vb, va)) return false;
+
+                const idx = bridge_clauses.items.len;
+                bridge_clauses.appendAssumeCapacity(.{ (nb.eq_var << 1) | 1, nb.le_var << 1, 0 });
+                bridge_clauses.appendAssumeCapacity(.{ (nb.eq_var << 1) | 1, nb.ge_var << 1, 0 });
+                bridge_clauses.appendAssumeCapacity(.{ nb.eq_var << 1, (nb.le_var << 1) | 1, (nb.ge_var << 1) | 1 });
+                try active.append(allocator, bridge_clauses.items[idx][0..2]);
+                try active.append(allocator, bridge_clauses.items[idx + 1][0..2]);
+                try active.append(allocator, bridge_clauses.items[idx + 2][0..3]);
+            },
+        };
+        return false;
+    }
 };
+
+fn isDiffZeroRow(lc: LinearConstraint, pos_v: u32, neg_v: u32) bool {
+    if (lc.rhs != 0 or lc.terms.len != 2 or pos_v == neg_v) return false;
+    return (lc.terms[0].var_id == pos_v and lc.terms[0].coeff == 1 and lc.terms[1].var_id == neg_v and lc.terms[1].coeff == -1) or
+        (lc.terms[1].var_id == pos_v and lc.terms[1].coeff == 1 and lc.terms[0].var_id == neg_v and lc.terms[0].coeff == -1);
+}
 
 fn buildBaseConstraints(allocator: Allocator, problem: Problem, out: *std.ArrayList(OwnedConstraint)) Allocator.Error!bool {
     if (problem.divisibilities.len > 0) {
@@ -403,19 +550,11 @@ fn addAcc(allocator: Allocator, acc: *std.AutoHashMapUnmanaged(u32, i128), var_i
 }
 
 fn mapToTerms(allocator: Allocator, acc: *const std.AutoHashMapUnmanaged(u32, i128)) Allocator.Error![]Term {
-    var count: usize = 0;
+    var list: std.ArrayList(Term) = .empty;
+    errdefer list.deinit(allocator);
     var it = acc.iterator();
-    while (it.next()) |e| if (e.value_ptr.* != 0) {
-        count += 1;
-    };
-    const out = try allocator.alloc(Term, count);
-    var idx: usize = 0;
-    var it2 = acc.iterator();
-    while (it2.next()) |e| if (e.value_ptr.* != 0) {
-        out[idx] = .{ .var_id = e.key_ptr.*, .coeff = e.value_ptr.* };
-        idx += 1;
-    };
-    return out;
+    while (it.next()) |e| if (e.value_ptr.* != 0) try list.append(allocator, .{ .var_id = e.key_ptr.*, .coeff = e.value_ptr.* });
+    return list.toOwnedSlice(allocator);
 }
 
 fn sumUniCoeff(terms: []const Term, var_id: u32) ?i128 {
@@ -470,15 +609,8 @@ fn absU128(x: i128) u128 {
     return if (x < 0) @as(u128, 0) -% @as(u128, @bitCast(x)) else @as(u128, @intCast(x));
 }
 
-fn gcdU128(a_in: u128, b_in: u128) u128 {
-    var a = a_in;
-    var b = b_in;
-    while (b != 0) {
-        const t = a % b;
-        a = b;
-        b = t;
-    }
-    return a;
+fn gcdU128(a: u128, b: u128) u128 {
+    return if (b == 0) a else gcdU128(b, a % b);
 }
 
 fn floorDiv(a: i128, b: i128) ?i128 {

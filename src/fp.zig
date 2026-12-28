@@ -128,7 +128,20 @@ pub const FpFormat = enum {
 pub const FpVal = struct {
     fmt: FpFormat,
     bits: BvVal,
+
+    pub fn isConst(self: FpVal) ?u64 {
+        return self.bits.isConst();
+    }
 };
+
+fn bvLexLess(a: BvVal, b: BvVal) bool {
+    var i: usize = a.width;
+    while (i > 0) {
+        i -= 1;
+        if (a.bits[i] != b.bits[i]) return a.bits[i] < b.bits[i];
+    }
+    return false;
+}
 
 /// Exact IEEE-754-2008 Floating-Point (`QF_FP`, Round-to-Nearest-Even) circuit builder
 /// backed by `BvBuilder`'s structurally hashconsed AIG.
@@ -568,10 +581,37 @@ pub const FpBuilder = struct {
     }
 
     /// Exact IEEE-754 RNE `a + b` (all 5 formats: FP8 E4M3FN, BF16, F16, F32, F64!).
-    pub fn fpAdd(self: *FpBuilder, a: FpVal, b: FpVal) FpError!FpVal {
-        if (a.fmt != b.fmt) return error.WidthMismatch;
-        const fmt = a.fmt;
+    pub fn fpAdd(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+        if (a_in.fmt != b_in.fmt) return error.WidthMismatch;
+        const fmt = a_in.fmt;
         const fi = fmt.info();
+
+        // 1. Exact 0-ULP SoftFloat constant folding!
+        if (a_in.isConst()) |ca| {
+            if (b_in.isConst()) |cb| {
+                return fpConst(fmt, SoftFloat.add(fmt, ca, cb));
+            }
+        }
+
+        // 2. Canonicalize commutative operand order (`a + b === b + a` in IEEE-754 RNE with canonical qNaN).
+        const a = if (bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
+        const b = if (bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
+
+        // 3. Exact 0-ULP IEEE-754 algebraic identities when one operand is constant!
+        if (a.isConst() != null or b.isConst() != null) {
+            const var_op = if (b.isConst() != null) a else b;
+            const cst = if (b.isConst()) |cb| cb else a.isConst().?;
+            if (SoftFloat.isNaN(fmt, cst)) return fpCanonicalNaN(fmt);
+            if (cst == fi.neg_zero) {
+                // `x + (-0.0)`: bitwise identity on all non-NaN (including `-0.0` and `+0.0`), canonicalizes NaN!
+                return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), var_op);
+            }
+            if (cst == fi.pos_zero) {
+                // `x + (+0.0)`: turns `-0.0` into `+0.0`, preserves all other non-NaNs, canonicalizes NaN!
+                const non_zero = try self.fpIte(try self.fpIsZero(var_op), try fpPosZero(fmt), var_op);
+                return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), non_zero);
+            }
+        }
         const p = fi.sig_bits;
         const acc_w: u8 = p + 4; // 1 overflow bit + p sig bits + 3 guard/round/sticky bits
         if (acc_w > 64) return error.FormatTooWideForExactArith;
@@ -660,11 +700,55 @@ pub const FpBuilder = struct {
         return self.fpAdd(a, fpNeg(b));
     }
 
-    /// Exact IEEE-754 RNE `a * b` (FP8 E4M3FN, BF16, F16, F32!).
-    pub fn fpMul(self: *FpBuilder, a: FpVal, b: FpVal) FpError!FpVal {
-        if (a.fmt != b.fmt) return error.WidthMismatch;
-        const fmt = a.fmt;
+    /// Exact IEEE-754 RNE `a * b` (FP8 E4M3FN, BF16, F16, F32, plus exact algebraic/special F64!).
+    pub fn fpMul(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+        return self.fpMulInternal(a_in, b_in, true);
+    }
+
+    /// Raw bit-blasted `fpMul` without commutative operand sorting (for raw SAT-inprocessing CNF benchmarks).
+    pub fn fpMulBitBlastRaw(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+        return self.fpMulInternal(a_in, b_in, false);
+    }
+
+    fn fpMulInternal(self: *FpBuilder, a_in: FpVal, b_in: FpVal, canon_comm: bool) FpError!FpVal {
+        if (a_in.fmt != b_in.fmt) return error.WidthMismatch;
+        const fmt = a_in.fmt;
         const fi = fmt.info();
+
+        // 1. Exact 0-ULP SoftFloat constant folding (all 5 formats incl. F64)!
+        if (canon_comm) {
+            if (a_in.isConst()) |ca| {
+                if (b_in.isConst()) |cb| {
+                    return fpConst(fmt, SoftFloat.mul(fmt, ca, cb));
+                }
+            }
+        }
+
+        // 2. Canonicalize commutative operand order (`a * b === b * a` in IEEE-754 RNE with canonical qNaN).
+        const a = if (canon_comm and bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
+        const b = if (canon_comm and bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
+
+        // 3. Exact 0-ULP IEEE-754 algebraic identities (`x * 1.0`, `x * -1.0`, `x * ±0.0`, `x * NaN` — incl. F64!)!
+        if (a.isConst() != null or b.isConst() != null) {
+            const var_op = if (b.isConst() != null) a else b;
+            const cst = if (b.isConst()) |cb| cb else a.isConst().?;
+            const neg_one = fi.pos_one | (@as(u64, 1) << @intCast(fi.width - 1));
+            if (SoftFloat.isNaN(fmt, cst)) return fpCanonicalNaN(fmt);
+            if (cst == fi.pos_one) {
+                return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), var_op);
+            }
+            if (cst == neg_one) {
+                return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), fpNeg(var_op));
+            }
+            if (cst == fi.pos_zero or cst == fi.neg_zero) {
+                const c_sign = if (cst == fi.neg_zero) bv.aig_true else bv.aig_false;
+                const r_sign = try self.bvb.aig.mkXor(fpSign(var_op), c_sign);
+                const sz = try self.fpIte(r_sign, try fpNegZero(fmt), try fpPosZero(fmt));
+                const nan_or_inf = try self.bvb.aig.mkOr(try self.fpIsNaN(var_op), try self.fpIsInf(var_op));
+                return self.fpIte(nan_or_inf, try fpCanonicalNaN(fmt), sz);
+            }
+        }
+
         const p = fi.sig_bits;
         const prod_w: u8 = 2 * p + 2;
         if (prod_w > 64) return error.FormatTooWideForExactArith;
@@ -713,11 +797,30 @@ pub const FpBuilder = struct {
         return res;
     }
 
-    /// Exact single-rounding IEEE-754 RNE `fma(a, b, c) = a * b + c` (FP8 E4M3FN, BF16, F16, F32!).
-    pub fn fpFma(self: *FpBuilder, a: FpVal, b: FpVal, c: FpVal) FpError!FpVal {
-        if (a.fmt != b.fmt or a.fmt != c.fmt) return error.WidthMismatch;
-        const fmt = a.fmt;
+    /// Exact single-rounding IEEE-754 RNE `fma(a, b, c) = a * b + c` (FP8 E4M3FN, BF16, F16, F32, plus exact identities on F64!).
+    pub fn fpFma(self: *FpBuilder, a_in: FpVal, b_in: FpVal, c: FpVal) FpError!FpVal {
+        if (a_in.fmt != b_in.fmt or a_in.fmt != c.fmt) return error.WidthMismatch;
+        const fmt = a_in.fmt;
         const fi = fmt.info();
+
+        if (a_in.isConst()) |ca| {
+            if (b_in.isConst()) |cb| {
+                if (c.isConst()) |cc| return fpConst(fmt, SoftFloat.fma(fmt, ca, cb, cc));
+            }
+        }
+        const a = if (bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
+        const b = if (bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
+
+        if (c.isConst()) |cc| {
+            if (cc == fi.neg_zero) return self.fpMul(a, b);
+        }
+        if (b.isConst()) |cb| {
+            if (cb == fi.pos_one) return self.fpAdd(try self.fpMul(a, b), c);
+        }
+        if (a.isConst()) |ca| {
+            if (ca == fi.pos_one) return self.fpAdd(try self.fpMul(a, b), c);
+        }
+
         const p = fi.sig_bits;
         const acc_w: u8 = 2 * p + 4; // 1 overflow + 2p exact product + 3 guard/round/sticky bits
         if (acc_w > 64) return error.FormatTooWideForExactArith;
@@ -857,5 +960,751 @@ pub const FpBuilder = struct {
         res = try self.fpIte(is_inf, inf_dst, res);
         res = try self.fpIte(is_nan, try fpCanonicalNaN(dst_fmt), res);
         return res;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 7: Exact 128-Bit Software IEEE-754 RNE (`SoftFloat`) + Interval & Special-Value Abstract Domain
+// ---------------------------------------------------------------------------
+
+pub const FpClass = enum(u8) {
+    neg_inf = 0,
+    neg_norm = 1,
+    neg_sub = 2,
+    neg_zero = 3,
+    pos_zero = 4,
+    pos_sub = 5,
+    pos_norm = 6,
+    pos_inf = 7,
+    qnan = 8,
+    snan = 9,
+};
+
+/// Exact 0-ULP IEEE-754-2008 Round-to-Nearest-Even software evaluator across ALL 5 formats
+/// (`fp8_e4m3fn`, `bf16`, `f16`, `f32`, `f64`), using `u128` 108-bit exact significands for `f64` `mul`/`fma`!
+pub const SoftFloat = struct {
+    pub fn maskOf(fmt: FpFormat) u64 {
+        return bv.widthMask(fmt.info().width);
+    }
+
+    pub fn signBit(fmt: FpFormat, raw: u64) u1 {
+        return @intCast((raw >> @intCast(fmt.info().width - 1)) & 1);
+    }
+
+    pub fn rawExp(fmt: FpFormat, raw: u64) u64 {
+        const fi = fmt.info();
+        return (raw >> @intCast(fi.frac_bits)) & fi.exp_all_ones;
+    }
+
+    pub fn rawFrac(fmt: FpFormat, raw: u64) u64 {
+        const fi = fmt.info();
+        return raw & fi.frac_all_ones;
+    }
+
+    pub fn packRaw(fmt: FpFormat, sign: u1, exp_v: u64, frac_v: u64) u64 {
+        const fi = fmt.info();
+        return (@as(u64, sign) << @intCast(fi.width - 1)) |
+            ((exp_v & fi.exp_all_ones) << @intCast(fi.frac_bits)) |
+            (frac_v & fi.frac_all_ones);
+    }
+
+    pub fn isNaN(fmt: FpFormat, raw: u64) bool {
+        const fi = fmt.info();
+        const e = rawExp(fmt, raw);
+        const f = rawFrac(fmt, raw);
+        if (!fi.has_inf) return e == fi.exp_all_ones and f == fi.frac_all_ones;
+        return e == fi.exp_all_ones and f != 0;
+    }
+
+    pub fn isInf(fmt: FpFormat, raw: u64) bool {
+        const fi = fmt.info();
+        if (!fi.has_inf) return false;
+        return rawExp(fmt, raw) == fi.exp_all_ones and rawFrac(fmt, raw) == 0;
+    }
+
+    pub fn isZero(fmt: FpFormat, raw: u64) bool {
+        return rawExp(fmt, raw) == 0 and rawFrac(fmt, raw) == 0;
+    }
+
+    pub fn isSubnormal(fmt: FpFormat, raw: u64) bool {
+        return rawExp(fmt, raw) == 0 and rawFrac(fmt, raw) != 0;
+    }
+
+    pub fn classify(fmt: FpFormat, raw: u64) FpClass {
+        const s = signBit(fmt, raw);
+        if (isNaN(fmt, raw)) {
+            const fi = fmt.info();
+            if (!fi.has_inf) return .qnan;
+            const quiet_bit = (@as(u64, 1) << @intCast(fi.frac_bits - 1));
+            return if ((rawFrac(fmt, raw) & quiet_bit) != 0) .qnan else .snan;
+        }
+        if (isInf(fmt, raw)) return if (s == 1) .neg_inf else .pos_inf;
+        if (isZero(fmt, raw)) return if (s == 1) .neg_zero else .pos_zero;
+        if (isSubnormal(fmt, raw)) return if (s == 1) .neg_sub else .pos_sub;
+        return if (s == 1) .neg_norm else .pos_norm;
+    }
+
+    pub fn neg(fmt: FpFormat, raw: u64) u64 {
+        const msb: u6 = @intCast(fmt.info().width - 1);
+        return (raw ^ (@as(u64, 1) << msb)) & maskOf(fmt);
+    }
+
+    pub fn abs(fmt: FpFormat, raw: u64) u64 {
+        const msb: u6 = @intCast(fmt.info().width - 1);
+        return (raw & ~(@as(u64, 1) << msb)) & maskOf(fmt);
+    }
+
+    const Unpacked128 = struct {
+        sign: u1,
+        exp: i32, // unbiased exponent of MSB of normalized `sig`, or `1 - bias` for subnormal
+        sig: u128, // exact significand (`[1, frac]` for normal, `[0, frac]` for subnormal)
+    };
+
+    fn unpackFinite(fmt: FpFormat, raw: u64) Unpacked128 {
+        const fi = fmt.info();
+        const s = signBit(fmt, raw);
+        const e = rawExp(fmt, raw);
+        const f = rawFrac(fmt, raw);
+        if (e == 0) {
+            return .{ .sign = s, .exp = 1 - fi.bias, .sig = f };
+        }
+        return .{
+            .sign = s,
+            .exp = @as(i32, @intCast(e)) - fi.bias,
+            .sig = (@as(u128, 1) << @intCast(fi.frac_bits)) | f,
+        };
+    }
+
+    fn roundPackRne(fmt: FpFormat, sign: u1, raw_sig: u128, raw_lsb_exp: i32, extra_sticky: bool) u64 {
+        const fi = fmt.info();
+        if (raw_sig == 0 and !extra_sticky) {
+            return if (sign == 1) fi.neg_zero else fi.pos_zero;
+        }
+        const p: u8 = fi.sig_bits; // 4..53
+        const clz: u8 = @intCast(@clz(raw_sig));
+        const msb_pos: i32 = 127 - @as(i32, clz); // 0..127
+        const lead_exp: i32 = raw_lsb_exp + msb_pos;
+        const e_min: i32 = 1 - fi.bias;
+
+        // Place target `p` bits + 3 GRS bits at bits `[0 .. p + 2]` (`target_msb = p + 2`).
+        const target_msb: i32 = @as(i32, p) + 2;
+        var aligned: u128 = 0;
+        var sticky = extra_sticky;
+
+        const sub_shift: i32 = if (lead_exp < e_min) (e_min - lead_exp) else 0;
+        const net_right_shift: i32 = (msb_pos - target_msb) + sub_shift;
+
+        if (net_right_shift <= 0) {
+            const sh_l: u7 = @intCast(-net_right_shift);
+            aligned = if (sh_l < 128) (raw_sig << sh_l) else 0;
+        } else if (net_right_shift >= 128) {
+            sticky = sticky or (raw_sig != 0);
+            aligned = 0;
+        } else {
+            const sh_r: u7 = @intCast(net_right_shift);
+            const dropped_mask: u128 = (@as(u128, 1) << sh_r) - 1;
+            if ((raw_sig & dropped_mask) != 0) sticky = true;
+            aligned = raw_sig >> sh_r;
+        }
+
+        // Now `aligned` has `p` target significand bits at `[3 .. p + 2]`, guard at bit 2, round at bit 1, sticky0 at bit 0!
+        const lsb_bit: u1 = @intCast((aligned >> 3) & 1);
+        const guard_bit: u1 = @intCast((aligned >> 2) & 1);
+        const rem_sticky: bool = ((aligned & 0b11) != 0) or sticky;
+        const round_up: bool = (guard_bit == 1) and (rem_sticky or lsb_bit == 1);
+
+        var sig_p: u64 = @intCast(aligned >> 3);
+        var biased_exp: i32 = if (lead_exp < e_min) 0 else (lead_exp - e_min + 1);
+
+        if (round_up) {
+            sig_p += 1;
+            if (biased_exp == 0) {
+                if ((sig_p >> @intCast(fi.frac_bits)) != 0) biased_exp = 1;
+            } else if ((sig_p >> @intCast(p)) != 0) {
+                sig_p >>= 1;
+                biased_exp += 1;
+            }
+        }
+
+        const frac_out: u64 = sig_p & fi.frac_all_ones;
+        if (fi.has_inf) {
+            if (biased_exp >= @as(i32, @intCast(fi.exp_all_ones))) {
+                return if (sign == 1) fi.neg_inf else fi.pos_inf;
+            }
+        } else {
+            if (biased_exp > @as(i32, @intCast(fi.exp_all_ones)) or
+                (biased_exp == @as(i32, @intCast(fi.exp_all_ones)) and frac_out == fi.frac_all_ones))
+            {
+                return packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
+            }
+        }
+        return packRaw(fmt, sign, @intCast(@max(0, biased_exp)), frac_out);
+    }
+
+    pub fn add(fmt: FpFormat, a: u64, b: u64) u64 {
+        const fi = fmt.info();
+        if (fmt == .f32) {
+            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+            const r = fa + fb;
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @as(u32, @bitCast(r));
+        }
+        if (fmt == .f64) {
+            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+            const fa: f64 = @bitCast(a);
+            const fb: f64 = @bitCast(b);
+            const r = fa + fb;
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @bitCast(r);
+        }
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+        const ia = isInf(fmt, a);
+        const ib = isInf(fmt, b);
+        const sa = signBit(fmt, a);
+        const sb = signBit(fmt, b);
+        if (ia and ib) return if (sa != sb) fi.canonical_qnan else a;
+        if (ia) return a;
+        if (ib) return b;
+        const za = isZero(fmt, a);
+        const zb = isZero(fmt, b);
+        if (za and zb) return if (sa == 1 and sb == 1) fi.neg_zero else fi.pos_zero;
+        if (za) return b;
+        if (zb) return a;
+
+        const ua = unpackFinite(fmt, a);
+        const ub = unpackFinite(fmt, b);
+        const a_ge_b = ua.exp >= ub.exp;
+        const big = if (a_ge_b) ua else ub;
+        const small = if (a_ge_b) ub else ua;
+        const delta: u32 = @intCast(big.exp - small.exp);
+
+        const big_ext: u128 = big.sig << 3;
+        const small_raw: u128 = small.sig << 3;
+        var small_al: u128 = 0;
+        var sticky = false;
+        if (delta == 0) {
+            small_al = small_raw;
+        } else if (delta >= 120) {
+            small_al = 0;
+            sticky = small_raw != 0;
+        } else {
+            const sh: u7 = @intCast(delta);
+            sticky = (small_raw & ((@as(u128, 1) << sh) - 1)) != 0;
+            small_al = small_raw >> sh;
+        }
+
+        const lsb_exp = big.exp - @as(i32, fi.frac_bits) - 3;
+        if (big.sign == small.sign) {
+            return roundPackRne(fmt, big.sign, big_ext + small_al, lsb_exp, sticky);
+        }
+        if (big_ext > small_al or (big_ext == small_al and !sticky)) {
+            const diff = big_ext - small_al - @intFromBool(sticky);
+            if (diff == 0 and !sticky) return fi.pos_zero;
+            return roundPackRne(fmt, big.sign, diff, lsb_exp, sticky);
+        } else {
+            return roundPackRne(fmt, small.sign, small_al - big_ext, lsb_exp, false);
+        }
+    }
+
+    pub fn sub(fmt: FpFormat, a: u64, b: u64) u64 {
+        return add(fmt, a, neg(fmt, b));
+    }
+
+    pub fn mul(fmt: FpFormat, a: u64, b: u64) u64 {
+        const fi = fmt.info();
+        if (fmt == .f32) {
+            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+            const r = fa * fb;
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @as(u32, @bitCast(r));
+        }
+        if (fmt == .f64) {
+            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+            const fa: f64 = @bitCast(a);
+            const fb: f64 = @bitCast(b);
+            const r = fa * fb;
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @bitCast(r);
+        }
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+        const ia = isInf(fmt, a);
+        const ib = isInf(fmt, b);
+        const za = isZero(fmt, a);
+        const zb = isZero(fmt, b);
+        if ((ia and zb) or (za and ib)) return fi.canonical_qnan;
+        const rsign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
+        if (ia or ib) return if (rsign == 1) fi.neg_inf else fi.pos_inf;
+        if (za or zb) return if (rsign == 1) fi.neg_zero else fi.pos_zero;
+
+        const ua = unpackFinite(fmt, a);
+        const ub = unpackFinite(fmt, b);
+        const prod: u128 = ua.sig * ub.sig;
+        const lsb_exp: i32 = ua.exp + ub.exp - 2 * @as(i32, fi.frac_bits);
+        return roundPackRne(fmt, rsign, prod, lsb_exp, false);
+    }
+
+    pub fn fma(fmt: FpFormat, a: u64, b: u64, c: u64) u64 {
+        const fi = fmt.info();
+        if (fmt == .f32) {
+            if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
+            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+            const fc: f32 = @bitCast(@as(u32, @truncate(c)));
+            const r = @mulAdd(f32, fa, fb, fc);
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @as(u32, @bitCast(r));
+        }
+        if (fmt == .f64) {
+            if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
+            const fa: f64 = @bitCast(a);
+            const fb: f64 = @bitCast(b);
+            const fc: f64 = @bitCast(c);
+            const r = @mulAdd(f64, fa, fb, fc);
+            if (std.math.isNan(r)) return fi.canonical_qnan;
+            return @bitCast(r);
+        }
+        if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
+        const ia = isInf(fmt, a);
+        const ib = isInf(fmt, b);
+        const ic = isInf(fmt, c);
+        const za = isZero(fmt, a);
+        const zb = isZero(fmt, b);
+        const zc = isZero(fmt, c);
+        if ((ia and zb) or (za and ib)) return fi.canonical_qnan;
+        const psign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
+        const cs: u1 = signBit(fmt, c);
+        const pinf = ia or ib;
+        if (pinf and ic) return if (psign != cs) fi.canonical_qnan else c;
+        if (pinf) return if (psign == 1) fi.neg_inf else fi.pos_inf;
+        if (ic) return c;
+        const pzero = za or zb;
+        if (pzero and zc) return if (psign == 1 and cs == 1) fi.neg_zero else fi.pos_zero;
+        if (pzero) return c;
+        if (zc) return mul(fmt, a, b);
+
+        const ua = unpackFinite(fmt, a);
+        const ub = unpackFinite(fmt, b);
+        const uc = unpackFinite(fmt, c);
+        const prod_raw: u128 = ua.sig * ub.sig;
+        const p_clz: u7 = @intCast(@clz(prod_raw));
+        const p_sh: u7 = p_clz - 1;
+        const prod_ext: u128 = prod_raw << p_sh;
+        const prod_lsb: i32 = (ua.exp + ub.exp - 2 * @as(i32, fi.frac_bits)) - @as(i32, p_sh);
+
+        const c_clz: u7 = @intCast(@clz(uc.sig));
+        const c_sh: u7 = c_clz - 1;
+        const c_ext: u128 = uc.sig << c_sh;
+        const c_lsb: i32 = (uc.exp - @as(i32, fi.frac_bits)) - @as(i32, c_sh);
+
+        const p_ge_c = prod_lsb >= c_lsb;
+        const big_ext = if (p_ge_c) prod_ext else c_ext;
+        const small_ext = if (p_ge_c) c_ext else prod_ext;
+        const big_lsb = if (p_ge_c) prod_lsb else c_lsb;
+        const small_lsb = if (p_ge_c) c_lsb else prod_lsb;
+        const big_sign = if (p_ge_c) psign else cs;
+        const small_sign = if (p_ge_c) cs else psign;
+
+        const delta: u32 = @intCast(big_lsb - small_lsb);
+        var small_al: u128 = 0;
+        var sticky = false;
+        if (delta == 0) {
+            small_al = small_ext;
+        } else if (delta >= 128) {
+            small_al = 0;
+            sticky = small_ext != 0;
+        } else {
+            const sh: u7 = @intCast(delta);
+            sticky = (small_ext & ((@as(u128, 1) << sh) - 1)) != 0;
+            small_al = small_ext >> sh;
+        }
+
+        if (big_sign == small_sign) {
+            return roundPackRne(fmt, big_sign, big_ext + small_al, big_lsb, sticky);
+        }
+        if (big_ext > small_al or (big_ext == small_al and !sticky)) {
+            const diff = big_ext - small_al - @intFromBool(sticky);
+            if (diff == 0 and !sticky) return fi.pos_zero;
+            return roundPackRne(fmt, big_sign, diff, big_lsb, sticky);
+        } else {
+            return roundPackRne(fmt, small_sign, small_al - big_ext, big_lsb, false);
+        }
+    }
+
+    pub fn lt(fmt: FpFormat, a: u64, b: u64) bool {
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return false;
+        if (isZero(fmt, a) and isZero(fmt, b)) return false;
+        const sa = signBit(fmt, a);
+        const sb = signBit(fmt, b);
+        if (sa != sb) return sa == 1;
+        const mag_mask = (@as(u64, 1) << @intCast(fmt.info().width - 1)) - 1;
+        const ma = a & mag_mask;
+        const mb = b & mag_mask;
+        return if (sa == 0) ma < mb else mb < ma;
+    }
+
+    pub fn le(fmt: FpFormat, a: u64, b: u64) bool {
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return false;
+        if (isZero(fmt, a) and isZero(fmt, b)) return true;
+        return a == b or lt(fmt, a, b);
+    }
+
+    pub fn ieeeEq(fmt: FpFormat, a: u64, b: u64) bool {
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return false;
+        if (isZero(fmt, a) and isZero(fmt, b)) return true;
+        return (a & maskOf(fmt)) == (b & maskOf(fmt));
+    }
+
+    pub fn min(fmt: FpFormat, a: u64, b: u64) u64 {
+        const fi = fmt.info();
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+        if (isZero(fmt, a) and isZero(fmt, b)) {
+            return if (signBit(fmt, a) == 1 or signBit(fmt, b) == 1) fi.neg_zero else fi.pos_zero;
+        }
+        return if (lt(fmt, a, b)) a else b;
+    }
+
+    pub fn max(fmt: FpFormat, a: u64, b: u64) u64 {
+        const fi = fmt.info();
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+        if (isZero(fmt, a) and isZero(fmt, b)) {
+            return if (signBit(fmt, a) == 0 or signBit(fmt, b) == 0) fi.pos_zero else fi.neg_zero;
+        }
+        return if (lt(fmt, b, a)) a else b;
+    }
+
+    pub fn toF64(fmt: FpFormat, raw: u64) f64 {
+        if (fmt == .f64) return @bitCast(raw);
+        if (fmt == .f32) return @floatCast(@as(f32, @bitCast(@as(u32, @truncate(raw)))));
+        const s = signBit(fmt, raw);
+        if (isNaN(fmt, raw)) return std.math.nan(f64);
+        if (isInf(fmt, raw)) return if (s == 1) -std.math.inf(f64) else std.math.inf(f64);
+        if (isZero(fmt, raw)) return if (s == 1) -0.0 else 0.0;
+        const u = unpackFinite(fmt, raw);
+        const fi = fmt.info();
+        const scaled = std.math.ldexp(@as(f64, @floatFromInt(@as(u64, @intCast(u.sig)))), u.exp - @as(i32, fi.frac_bits));
+        return if (s == 1) -scaled else scaled;
+    }
+
+    pub fn fromF64Rne(fmt: FpFormat, val: f64) u64 {
+        const fi = fmt.info();
+        if (std.math.isNan(val)) return fi.canonical_qnan;
+        if (fmt == .f64) return @bitCast(val);
+        if (fmt == .f32) {
+            const f: f32 = @floatCast(val);
+            return @as(u32, @bitCast(f));
+        }
+        const bits64: u64 = @bitCast(val);
+        const s = signBit(.f64, bits64);
+        if (std.math.isInf(val)) {
+            if (fi.has_inf) return if (s == 1) fi.neg_inf else fi.pos_inf;
+            return packRaw(fmt, s, fi.exp_all_ones, fi.frac_all_ones);
+        }
+        if (val == 0.0) return if (s == 1) fi.neg_zero else fi.pos_zero;
+        const u = unpackFinite(.f64, bits64);
+        return roundPackRne(fmt, s, u.sig, u.exp - 52, false);
+    }
+
+    /// Returns 16 curated IEEE-754 boundary bit-patterns (`±0`, `±1`, `±2`, `±0.5`, `±subnormal`, `±max`, `±Inf`, `qNaN`, `alt_NaN`)!
+    pub fn boundarySamples(fmt: FpFormat) [16]u64 {
+        const fi = fmt.info();
+        const sign_bit = @as(u64, 1) << @intCast(fi.width - 1);
+        const neg_one = fi.pos_one | sign_bit;
+        const min_sub: u64 = 1;
+        const neg_min_sub: u64 = 1 | sign_bit;
+        const max_sub: u64 = fi.frac_all_ones;
+        const min_norm: u64 = @as(u64, 1) << @intCast(fi.frac_bits);
+        const max_norm: u64 = if (fi.has_inf)
+            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
+        else
+            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        const neg_max_norm = max_norm | sign_bit;
+        const alt_qnan: u64 = (fi.exp_all_ones << @intCast(fi.frac_bits)) | fi.frac_all_ones;
+        const snan_or_neg_nan: u64 = if (fi.has_inf and fi.frac_bits >= 2)
+            (fi.exp_all_ones << @intCast(fi.frac_bits)) | 1
+        else
+            alt_qnan | sign_bit;
+        const two = fromF64Rne(fmt, 2.0);
+        const half = fromF64Rne(fmt, 0.5);
+        return .{
+            fi.pos_zero,
+            fi.neg_zero,
+            fi.pos_one,
+            neg_one,
+            two,
+            half,
+            min_sub,
+            neg_min_sub,
+            max_sub,
+            min_norm,
+            max_norm,
+            neg_max_norm,
+            fi.pos_inf,
+            fi.neg_inf,
+            fi.canonical_qnan,
+            if (alt_qnan != fi.canonical_qnan) alt_qnan else snan_or_neg_nan,
+        };
+    }
+};
+
+/// Sound IEEE-754 Interval + Special-Value Abstract Domain (`FpAbsVal`) for microsecond-scale
+/// word-level `QF_FP` range, NaN-freedom, overflow-freedom, and sign verification (`Elen` `f64` & `Axiom` `f32`/`bf16`).
+pub const FpAbsVal = struct {
+    fmt: FpFormat,
+    /// Finite real interval `[lo, hi]` (`lo > hi` means no finite non-zero/zero real values).
+    lo: f64 = 1.0,
+    hi: f64 = -1.0,
+    may_neg_zero: bool = false,
+    may_pos_zero: bool = false,
+    may_neg_inf: bool = false,
+    may_pos_inf: bool = false,
+    may_nan: bool = false,
+
+    pub fn top(fmt: FpFormat) FpAbsVal {
+        const fi = fmt.info();
+        const max_norm: u64 = if (fi.has_inf)
+            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
+        else
+            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        const mf = SoftFloat.toF64(fmt, max_norm);
+        return .{
+            .fmt = fmt,
+            .lo = -mf,
+            .hi = mf,
+            .may_neg_zero = true,
+            .may_pos_zero = true,
+            .may_neg_inf = fi.has_inf,
+            .may_pos_inf = fi.has_inf,
+            .may_nan = true,
+        };
+    }
+
+    pub fn fromConst(fmt: FpFormat, raw: u64) FpAbsVal {
+        const cls = SoftFloat.classify(fmt, raw);
+        return switch (cls) {
+            .qnan, .snan => .{ .fmt = fmt, .may_nan = true },
+            .neg_inf => .{ .fmt = fmt, .may_neg_inf = true },
+            .pos_inf => .{ .fmt = fmt, .may_pos_inf = true },
+            .neg_zero => .{ .fmt = fmt, .lo = 0.0, .hi = 0.0, .may_neg_zero = true },
+            .pos_zero => .{ .fmt = fmt, .lo = 0.0, .hi = 0.0, .may_pos_zero = true },
+            .neg_norm, .neg_sub, .pos_norm, .pos_sub => blk: {
+                const v = SoftFloat.toF64(fmt, raw);
+                break :blk .{ .fmt = fmt, .lo = v, .hi = v };
+            },
+        };
+    }
+
+    /// Finite closed range `[lo_f, hi_f]` (with `may_nan = false`, `may_inf = false`).
+    pub fn finiteRange(fmt: FpFormat, lo_f: f64, hi_f: f64) FpAbsVal {
+        return .{
+            .fmt = fmt,
+            .lo = lo_f,
+            .hi = hi_f,
+            .may_neg_zero = lo_f <= 0.0 and hi_f >= 0.0,
+            .may_pos_zero = lo_f <= 0.0 and hi_f >= 0.0,
+        };
+    }
+
+    pub fn hasFinite(self: FpAbsVal) bool {
+        return self.lo <= self.hi;
+    }
+
+    pub fn canProveNotNaN(self: FpAbsVal) bool {
+        return !self.may_nan;
+    }
+
+    pub fn canProveFinite(self: FpAbsVal) bool {
+        return !self.may_nan and !self.may_neg_inf and !self.may_pos_inf;
+    }
+
+    pub fn canProveBounds(self: FpAbsVal, lo_b: f64, hi_b: f64) bool {
+        if (!self.canProveFinite()) return false;
+        if (!self.hasFinite()) return true;
+        return self.lo >= lo_b and self.hi <= hi_b;
+    }
+
+    fn formatMaxFinite(fmt: FpFormat) f64 {
+        const fi = fmt.info();
+        const max_norm: u64 = if (fi.has_inf)
+            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
+        else
+            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        return SoftFloat.toF64(fmt, max_norm);
+    }
+
+    /// Conservative outward 1-ULP rounding in target `fmt` so RNE result is guaranteed inside `[out_lo, out_hi]`!
+    fn widenRneBounds(fmt: FpFormat, raw_lo: f64, raw_hi: f64) FpAbsVal {
+        const fi = fmt.info();
+        const mf = formatMaxFinite(fmt);
+        var out: FpAbsVal = .{ .fmt = fmt };
+        if (std.math.isNan(raw_lo) or std.math.isNan(raw_hi)) {
+            out.may_nan = true;
+            return out;
+        }
+        // Step 1 ULP outward in `f64`, then round to `fmt` and step 1 `fmt`-ULP outward if needed.
+        const lo_step = std.math.nextAfter(f64, raw_lo, -std.math.inf(f64));
+        const hi_step = std.math.nextAfter(f64, raw_hi, std.math.inf(f64));
+
+        if (lo_step < -mf) {
+            if (fi.has_inf) out.may_neg_inf = true else out.may_nan = true;
+        }
+        if (hi_step > mf) {
+            if (fi.has_inf) out.may_pos_inf = true else out.may_nan = true;
+        }
+        const clamped_lo = @max(-mf, lo_step);
+        const clamped_hi = @min(mf, hi_step);
+        if (clamped_lo <= clamped_hi) {
+            var fmt_lo = SoftFloat.toF64(fmt, SoftFloat.fromF64Rne(fmt, clamped_lo));
+            if (fmt_lo > clamped_lo) {
+                const bits = SoftFloat.fromF64Rne(fmt, clamped_lo);
+                if (!SoftFloat.isZero(fmt, bits)) {
+                    const prev_b = if (SoftFloat.signBit(fmt, bits) == 0) bits - 1 else bits + 1;
+                    const pv = SoftFloat.toF64(fmt, prev_b);
+                    if (!std.math.isNan(pv) and !std.math.isInf(pv)) fmt_lo = pv;
+                } else {
+                    fmt_lo = -SoftFloat.toF64(fmt, 1);
+                }
+            }
+            var fmt_hi = SoftFloat.toF64(fmt, SoftFloat.fromF64Rne(fmt, clamped_hi));
+            if (fmt_hi < clamped_hi) {
+                const bits = SoftFloat.fromF64Rne(fmt, clamped_hi);
+                if (!SoftFloat.isZero(fmt, bits)) {
+                    const next_b = if (SoftFloat.signBit(fmt, bits) == 0) bits + 1 else bits - 1;
+                    const nv = SoftFloat.toF64(fmt, next_b);
+                    if (!std.math.isNan(nv) and !std.math.isInf(nv)) fmt_hi = nv;
+                } else {
+                    fmt_hi = SoftFloat.toF64(fmt, 1);
+                }
+            }
+            out.lo = fmt_lo;
+            out.hi = fmt_hi;
+            if (out.lo <= 0.0 and out.hi >= 0.0) {
+                out.may_pos_zero = true;
+                out.may_neg_zero = true;
+            }
+        }
+        return out;
+    }
+
+    pub fn neg(self: FpAbsVal) FpAbsVal {
+        return .{
+            .fmt = self.fmt,
+            .lo = if (self.hasFinite()) -self.hi else 1.0,
+            .hi = if (self.hasFinite()) -self.lo else -1.0,
+            .may_neg_zero = self.may_pos_zero,
+            .may_pos_zero = self.may_neg_zero,
+            .may_neg_inf = self.may_pos_inf,
+            .may_pos_inf = self.may_neg_inf,
+            .may_nan = self.may_nan,
+        };
+    }
+
+    pub fn abs(self: FpAbsVal) FpAbsVal {
+        var lo_out: f64 = 1.0;
+        var hi_out: f64 = -1.0;
+        if (self.hasFinite()) {
+            hi_out = @max(@abs(self.lo), @abs(self.hi));
+            lo_out = if (self.lo <= 0.0 and self.hi >= 0.0) 0.0 else @min(@abs(self.lo), @abs(self.hi));
+        }
+        return .{
+            .fmt = self.fmt,
+            .lo = lo_out,
+            .hi = hi_out,
+            .may_neg_zero = false,
+            .may_pos_zero = self.may_pos_zero or self.may_neg_zero,
+            .may_neg_inf = false,
+            .may_pos_inf = self.may_pos_inf or self.may_neg_inf,
+            .may_nan = self.may_nan,
+        };
+    }
+
+    pub fn add(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        var out: FpAbsVal = .{ .fmt = a.fmt };
+        out.may_nan = a.may_nan or b.may_nan or (a.may_pos_inf and b.may_neg_inf) or (a.may_neg_inf and b.may_pos_inf);
+        out.may_pos_inf = a.may_pos_inf or b.may_pos_inf;
+        out.may_neg_inf = a.may_neg_inf or b.may_neg_inf;
+        if (a.hasFinite() and b.hasFinite()) {
+            const fin = widenRneBounds(a.fmt, a.lo + b.lo, a.hi + b.hi);
+            out.lo = fin.lo;
+            out.hi = fin.hi;
+            out.may_pos_zero = fin.may_pos_zero or (a.may_pos_zero and b.may_pos_zero) or (a.may_pos_zero and b.may_neg_zero) or (a.may_neg_zero and b.may_pos_zero);
+            out.may_neg_zero = (a.may_neg_zero and b.may_neg_zero) or (a.may_neg_zero and b.lo <= 0.0 and b.hi >= 0.0 and b.may_neg_zero);
+            out.may_pos_inf = out.may_pos_inf or fin.may_pos_inf;
+            out.may_neg_inf = out.may_neg_inf or fin.may_neg_inf;
+            out.may_nan = out.may_nan or fin.may_nan;
+        }
+        return out;
+    }
+
+    pub fn sub(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        return add(a, b.neg());
+    }
+
+    pub fn mul(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        const a_zero = a.may_pos_zero or a.may_neg_zero or (a.hasFinite() and a.lo <= 0.0 and a.hi >= 0.0);
+        const b_zero = b.may_pos_zero or b.may_neg_zero or (b.hasFinite() and b.lo <= 0.0 and b.hi >= 0.0);
+        const a_inf = a.may_pos_inf or a.may_neg_inf;
+        const b_inf = b.may_pos_inf or b.may_neg_inf;
+
+        var out: FpAbsVal = .{ .fmt = a.fmt };
+        out.may_nan = a.may_nan or b.may_nan or (a_inf and b_zero) or (b_inf and a_zero);
+        if (a_inf or b_inf) {
+            out.may_pos_inf = true;
+            out.may_neg_inf = true;
+        }
+        if (a.hasFinite() and b.hasFinite()) {
+            const p1 = a.lo * b.lo;
+            const p2 = a.lo * b.hi;
+            const p3 = a.hi * b.lo;
+            const p4 = a.hi * b.hi;
+            const plo = @min(@min(p1, p2), @min(p3, p4));
+            const phi = @max(@max(p1, p2), @max(p3, p4));
+            const fin = widenRneBounds(a.fmt, plo, phi);
+            out.lo = fin.lo;
+            out.hi = fin.hi;
+            out.may_pos_zero = fin.may_pos_zero;
+            out.may_neg_zero = fin.may_neg_zero;
+            out.may_pos_inf = out.may_pos_inf or fin.may_pos_inf;
+            out.may_neg_inf = out.may_neg_inf or fin.may_neg_inf;
+            out.may_nan = out.may_nan or fin.may_nan;
+        }
+        return out;
+    }
+
+    pub fn fma(a: FpAbsVal, b: FpAbsVal, c: FpAbsVal) FpAbsVal {
+        return add(mul(a, b), c);
+    }
+
+    pub fn min(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        return .{
+            .fmt = a.fmt,
+            .lo = if (a.hasFinite() and b.hasFinite()) @min(a.lo, b.lo) else if (a.hasFinite()) a.lo else b.lo,
+            .hi = if (a.hasFinite() and b.hasFinite()) @min(a.hi, b.hi) else if (a.hasFinite()) a.hi else b.hi,
+            .may_neg_zero = a.may_neg_zero or b.may_neg_zero,
+            .may_pos_zero = a.may_pos_zero and b.may_pos_zero,
+            .may_neg_inf = a.may_neg_inf or b.may_neg_inf,
+            .may_pos_inf = a.may_pos_inf and b.may_pos_inf,
+            .may_nan = a.may_nan or b.may_nan,
+        };
+    }
+
+    pub fn max(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        return .{
+            .fmt = a.fmt,
+            .lo = if (a.hasFinite() and b.hasFinite()) @max(a.lo, b.lo) else if (a.hasFinite()) a.lo else b.lo,
+            .hi = if (a.hasFinite() and b.hasFinite()) @max(a.hi, b.hi) else if (a.hasFinite()) a.hi else b.hi,
+            .may_neg_zero = a.may_neg_zero and b.may_neg_zero,
+            .may_pos_zero = a.may_pos_zero or b.may_pos_zero,
+            .may_neg_inf = a.may_neg_inf and b.may_neg_inf,
+            .may_pos_inf = a.may_pos_inf or b.may_pos_inf,
+            .may_nan = a.may_nan or b.may_nan,
+        };
     }
 };

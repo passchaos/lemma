@@ -632,13 +632,281 @@ pub const NiaSolver = struct {
     }
 };
 
-/// Continuous Nonlinear Real Arithmetic (`QF_NRA`) Interval + McCormick Spatial Branch-and-Bound Solver!
-/// Supports bounded continuous `f64` domains, linear inequalities, and bilinear/quadratic equations
-/// `w == x * y` up to configurable tolerance `eps`.
+/// Phase 7: Exact Univariate Sturm Sequence + 1D Cylindrical Algebraic Decomposition (`SturmCad`)!
+/// Isolates real roots and constructs exact sample points (roots + open-interval midpoints) for
+/// arbitrary-degree univariate polynomials `sum_{k=0}^d coeffs[k] * x^k`.
+pub const SturmCad = struct {
+    pub fn trimDegree(coeffs: []const f64) usize {
+        var d = coeffs.len;
+        while (d > 1 and @abs(coeffs[d - 1]) < 1e-13) d -= 1;
+        return d;
+    }
+
+    pub fn eval(coeffs: []const f64, x: f64) f64 {
+        if (coeffs.len == 0) return 0.0;
+        var acc: f64 = 0.0;
+        var i = coeffs.len;
+        while (i > 0) {
+            i -= 1;
+            acc = @mulAdd(f64, acc, x, coeffs[i]);
+        }
+        return acc;
+    }
+
+    pub fn evalDeriv(coeffs: []const f64, x: f64) f64 {
+        if (coeffs.len <= 1) return 0.0;
+        var acc: f64 = 0.0;
+        var i = coeffs.len;
+        while (i > 1) {
+            i -= 1;
+            acc = @mulAdd(f64, acc, x, coeffs[i] * @as(f64, @floatFromInt(i)));
+        }
+        return acc;
+    }
+
+    /// Computes negative Euclidean polynomial remainder `-rem(a, b)` for Sturm sequence construction.
+    fn negPolyRem(allocator: Allocator, a_in: []const f64, b_in: []const f64) Allocator.Error![]f64 {
+        const da = trimDegree(a_in);
+        const db = trimDegree(b_in);
+        if (db == 0 or @abs(b_in[db - 1]) < 1e-13 or da < db) {
+            const out = try allocator.dupe(f64, a_in[0..da]);
+            for (out) |*v| v.* = -v.*;
+            return out;
+        }
+        var rem = try allocator.dupe(f64, a_in[0..da]);
+        errdefer allocator.free(rem);
+        const lead_b = b_in[db - 1];
+        var k: usize = da;
+        while (k >= db) {
+            k -= 1;
+            const c = rem[k] / lead_b;
+            if (@abs(c) > 0.0) {
+                const shift = k - (db - 1);
+                for (0..db) |j| {
+                    rem[shift + j] -= c * b_in[j];
+                }
+            }
+            rem[k] = 0.0;
+            if (k == 0) break;
+        }
+        for (rem) |*v| v.* = -v.*;
+        const d_out = trimDegree(rem);
+        if (d_out < rem.len) {
+            const shrunk = try allocator.dupe(f64, rem[0..d_out]);
+            allocator.free(rem);
+            return shrunk;
+        }
+        return rem;
+    }
+
+    fn signChangesAt(chain: []const []f64, x: f64) u32 {
+        var changes: u32 = 0;
+        var prev_sign: i8 = 0;
+        for (chain) |p| {
+            const v = eval(p, x);
+            const s: i8 = if (v > 1e-12) 1 else if (v < -1e-12) -1 else 0;
+            if (s != 0) {
+                if (prev_sign != 0 and s != prev_sign) changes += 1;
+                prev_sign = s;
+            }
+        }
+        return changes;
+    }
+
+    fn buildSturmChain(allocator: Allocator, coeffs: []const f64) Allocator.Error!std.ArrayList([]f64) {
+        var chain: std.ArrayList([]f64) = .empty;
+        errdefer {
+            for (chain.items) |p| allocator.free(p);
+            chain.deinit(allocator);
+        }
+        const d = trimDegree(coeffs);
+        if (d == 0) return chain;
+        try chain.append(allocator, try allocator.dupe(f64, coeffs[0..d]));
+        if (d == 1) return chain;
+
+        const p1 = try allocator.alloc(f64, d - 1);
+        errdefer allocator.free(p1);
+        for (1..d) |i| p1[i - 1] = coeffs[i] * @as(f64, @floatFromInt(i));
+        try chain.append(allocator, p1);
+
+        while (true) {
+            const prev2 = chain.items[chain.items.len - 2];
+            const prev1 = chain.items[chain.items.len - 1];
+            const dp1 = trimDegree(prev1);
+            if (dp1 <= 1 and @abs(prev1[0]) < 1e-12) break;
+            if (dp1 <= 1) break;
+            const nrem = try negPolyRem(allocator, prev2, prev1);
+            const dn = trimDegree(nrem);
+            if (dn == 1 and @abs(nrem[0]) < 1e-12) {
+                allocator.free(nrem);
+                break;
+            }
+            try chain.append(allocator, nrem);
+        }
+        return chain;
+    }
+
+    /// Isolates all distinct real roots of `coeffs` in `[lo, hi]` sorted ascending, refined to `< 1e-13`!
+    pub fn isolateRoots(allocator: Allocator, coeffs: []const f64, lo: f64, hi: f64) Allocator.Error![]f64 {
+        var roots: std.ArrayList(f64) = .empty;
+        errdefer roots.deinit(allocator);
+        const d = trimDegree(coeffs);
+        if (d <= 1 or lo > hi) return roots.toOwnedSlice(allocator);
+
+        if (d == 2) {
+            // Exact linear root `c0 + c1 * x = 0`
+            if (@abs(coeffs[1]) > 1e-13) {
+                const r = -coeffs[0] / coeffs[1];
+                if (r >= lo - 1e-11 and r <= hi + 1e-11) {
+                    try roots.append(allocator, std.math.clamp(r, lo, hi));
+                }
+            }
+            return roots.toOwnedSlice(allocator);
+        }
+        if (d == 3) {
+            // Numerically stable Citardauq / quadratic roots `c0 + c1 * x + c2 * x^2 = 0`
+            const c0 = coeffs[0];
+            const c1 = coeffs[1];
+            const c2 = coeffs[2];
+            const disc = c1 * c1 - 4.0 * c2 * c0;
+            if (disc >= -1e-12) {
+                const s = @sqrt(@max(0.0, disc));
+                var r1 = (-c1 - s) / (2.0 * c2);
+                var r2 = (-c1 + s) / (2.0 * c2);
+                if (r1 > r2) std.mem.swap(f64, &r1, &r2);
+                if (r1 >= lo - 1e-11 and r1 <= hi + 1e-11) try roots.append(allocator, std.math.clamp(r1, lo, hi));
+                if (@abs(r2 - r1) > 1e-10 and r2 >= lo - 1e-11 and r2 <= hi + 1e-11) {
+                    try roots.append(allocator, std.math.clamp(r2, lo, hi));
+                }
+            }
+            return roots.toOwnedSlice(allocator);
+        }
+
+        // General degree >= 3: Sturm sequence root isolation + Newton/bisection hybrid!
+        var chain = try buildSturmChain(allocator, coeffs);
+        defer {
+            for (chain.items) |p| allocator.free(p);
+            chain.deinit(allocator);
+        }
+
+        const WorkItem = struct { a: f64, b: f64, va: u32, vb: u32, depth: u32 };
+        var stack: std.ArrayList(WorkItem) = .empty;
+        defer stack.deinit(allocator);
+
+        // Nudge endpoints slightly if exact root sits on boundary
+        const eps_nudge = 1e-11;
+        if (@abs(eval(coeffs, lo)) <= 1e-10) try roots.append(allocator, lo);
+        const a0 = if (@abs(eval(coeffs, lo)) <= 1e-10) lo + eps_nudge else lo;
+        const b0 = if (@abs(eval(coeffs, hi)) <= 1e-10) hi - eps_nudge else hi;
+        if (a0 < b0) {
+            const va = signChangesAt(chain.items, a0);
+            const vb = signChangesAt(chain.items, b0);
+            if (va > vb) try stack.append(allocator, .{ .a = a0, .b = b0, .va = va, .vb = vb, .depth = 0 });
+        }
+
+        while (stack.items.len > 0) {
+            const it = stack.pop().?;
+            const count = if (it.va > it.vb) it.va - it.vb else 0;
+            if (count == 0) continue;
+            if ((count == 1 and (it.b - it.a) < 1e-4) or it.depth >= 48) {
+                var x = 0.5 * (it.a + it.b);
+                var left = it.a;
+                var right = it.b;
+                const fl = eval(coeffs, left);
+                for (0..20) |_| {
+                    const fx = eval(coeffs, x);
+                    if (@abs(fx) < 1e-13) break;
+                    const dfx = evalDeriv(coeffs, x);
+                    const nx = if (@abs(dfx) > 1e-12) x - fx / dfx else 0.5 * (left + right);
+                    x = if (nx > left and nx < right) nx else 0.5 * (left + right);
+                    if (fl * eval(coeffs, x) <= 0.0) right = x else left = x;
+                }
+                try roots.append(allocator, x);
+                continue;
+            }
+            const mid = 0.5 * (it.a + it.b);
+            if (@abs(eval(coeffs, mid)) < 1e-12) {
+                try roots.append(allocator, mid);
+                const ml = mid - eps_nudge;
+                const mr = mid + eps_nudge;
+                if (mr < it.b) {
+                    const vmr = signChangesAt(chain.items, mr);
+                    if (vmr > it.vb) try stack.append(allocator, .{ .a = mr, .b = it.b, .va = vmr, .vb = it.vb, .depth = it.depth + 1 });
+                }
+                if (it.a < ml) {
+                    const vml = signChangesAt(chain.items, ml);
+                    if (it.va > vml) try stack.append(allocator, .{ .a = it.a, .b = ml, .va = it.va, .vb = vml, .depth = it.depth + 1 });
+                }
+            } else {
+                const vm = signChangesAt(chain.items, mid);
+                if (vm > it.vb) try stack.append(allocator, .{ .a = mid, .b = it.b, .va = vm, .vb = it.vb, .depth = it.depth + 1 });
+                if (it.va > vm) try stack.append(allocator, .{ .a = it.a, .b = mid, .va = it.va, .vb = vm, .depth = it.depth + 1 });
+            }
+        }
+        if (@abs(eval(coeffs, hi)) <= 1e-10 and hi > lo) try roots.append(allocator, hi);
+        std.mem.sort(f64, roots.items, {}, std.sort.asc(f64));
+        // Deduplicate close roots (including even-multiplicity roots isolated via derivative!):
+        if (d >= 3) {
+            const deriv = try allocator.alloc(f64, d - 1);
+            defer allocator.free(deriv);
+            for (1..d) |i| deriv[i - 1] = coeffs[i] * @as(f64, @floatFromInt(i));
+            const droots = try isolateRoots(allocator, deriv, lo, hi);
+            defer allocator.free(droots);
+            for (droots) |dr| {
+                if (@abs(eval(coeffs, dr)) <= 1e-9) try roots.append(allocator, dr);
+            }
+            std.mem.sort(f64, roots.items, {}, std.sort.asc(f64));
+        }
+        var write_i: usize = 0;
+        for (roots.items) |r| {
+            if (write_i == 0 or @abs(r - roots.items[write_i - 1]) > 1e-7) {
+                roots.items[write_i] = r;
+                write_i += 1;
+            }
+        }
+        roots.items.len = write_i;
+        return roots.toOwnedSlice(allocator);
+    }
+
+    /// Builds complete 1D Cylindrical Algebraic Decomposition sample points across a family of polynomials!
+    pub fn cadSamplePoints(allocator: Allocator, polys: []const []const f64, lo: f64, hi: f64) Allocator.Error![]f64 {
+        var all_pts: std.ArrayList(f64) = .empty;
+        errdefer all_pts.deinit(allocator);
+        try all_pts.append(allocator, lo);
+        try all_pts.append(allocator, hi);
+        for (polys) |p| {
+            const rs = try isolateRoots(allocator, p, lo, hi);
+            defer allocator.free(rs);
+            try all_pts.appendSlice(allocator, rs);
+        }
+        std.mem.sort(f64, all_pts.items, {}, std.sort.asc(f64));
+        var uniq: std.ArrayList(f64) = .empty;
+        defer uniq.deinit(allocator);
+        for (all_pts.items) |pt| {
+            if (uniq.items.len == 0 or @abs(pt - uniq.items[uniq.items.len - 1]) > 1e-8) {
+                try uniq.append(allocator, pt);
+            }
+        }
+        all_pts.clearRetainingCapacity();
+        for (uniq.items, 0..) |pt, idx| {
+            try all_pts.append(allocator, pt);
+            if (idx + 1 < uniq.items.len) {
+                try all_pts.append(allocator, 0.5 * (pt + uniq.items[idx + 1]));
+            }
+        }
+        return all_pts.toOwnedSlice(allocator);
+    }
+};
+
+/// Continuous Nonlinear Real Arithmetic (`QF_NRA`) CAD/Sturm + Quadratic Projection + Interval-Newton Solver!
+/// Supports bounded/semi-bounded continuous `f64` domains, linear inequalities, bilinear/quadratic equations
+/// `w == x * y`, and arbitrary-degree univariate polynomial sign conditions.
 pub const NraSolver = struct {
     pub const Term = struct { var_id: VarId, coeff: f64 };
     pub const Ineq = struct { terms: []Term, rhs: f64 };
     pub const Box = struct { lo: f64, hi: f64 };
+    pub const PolySign = enum { le_zero, lt_zero, eq_zero };
+    pub const PolyAtom = struct { var_id: VarId, coeffs: []f64, sign: PolySign };
     pub const Result = union(enum) {
         sat: []f64,
         unsat,
@@ -653,6 +921,7 @@ pub const NraSolver = struct {
     vars: std.ArrayList(Box) = .empty,
     ineqs: std.ArrayList(Ineq) = .empty,
     prods: std.ArrayList(BilinearEq) = .empty,
+    polys: std.ArrayList(PolyAtom) = .empty,
     eps: f64 = 1e-5,
     max_nodes: u32 = 4096,
 
@@ -663,8 +932,28 @@ pub const NraSolver = struct {
     pub fn deinit(self: *NraSolver) void {
         for (self.ineqs.items) |iq| self.allocator.free(iq.terms);
         self.ineqs.deinit(self.allocator);
+        for (self.polys.items) |pa| self.allocator.free(pa.coeffs);
+        self.polys.deinit(self.allocator);
         self.prods.deinit(self.allocator);
         self.vars.deinit(self.allocator);
+    }
+
+    pub fn addGe(self: *NraSolver, terms: []const Term, rhs: f64) Allocator.Error!void {
+        const neg_t = try self.allocator.alloc(Term, terms.len);
+        errdefer self.allocator.free(neg_t);
+        for (terms, 0..) |t, i| neg_t[i] = .{ .var_id = t.var_id, .coeff = -t.coeff };
+        try self.ineqs.append(self.allocator, .{ .terms = neg_t, .rhs = -rhs });
+    }
+
+    pub fn addEq(self: *NraSolver, terms: []const Term, rhs: f64) Allocator.Error!void {
+        try self.addLe(terms, rhs);
+        try self.addGe(terms, rhs);
+    }
+
+    pub fn addPolyConstraint(self: *NraSolver, var_id: VarId, coeffs: []const f64, sign: PolySign) Allocator.Error!void {
+        const copy = try self.allocator.dupe(f64, coeffs);
+        errdefer self.allocator.free(copy);
+        try self.polys.append(self.allocator, .{ .var_id = var_id, .coeffs = copy, .sign = sign });
     }
 
     pub fn addVar(self: *NraSolver, lo: f64, hi: f64) Allocator.Error!VarId {
@@ -694,9 +983,55 @@ pub const NraSolver = struct {
         return w;
     }
 
+    fn isProdVar(self: *const NraSolver, v: VarId) bool {
+        for (self.prods.items) |pr| {
+            if (pr.prod == v) return true;
+        }
+        return false;
+    }
+
+    fn findSquareVar(self: *const NraSolver, x: VarId) ?VarId {
+        for (self.prods.items) |pr| {
+            if (pr.lhs == x and pr.rhs == x) return pr.prod;
+        }
+        return null;
+    }
+
+    fn evalPolyInterval(coeffs: []const f64, xl: f64, xu: f64) Box {
+        if (coeffs.len == 0) return .{ .lo = 0.0, .hi = 0.0 };
+        var lo_acc = coeffs[0];
+        var hi_acc = coeffs[0];
+        var pow_lo: f64 = 1.0;
+        var pow_hi: f64 = 1.0;
+        for (1..coeffs.len) |k| {
+            if (k % 2 == 0) {
+                const a2 = xl * xl;
+                const b2 = xu * xu;
+                pow_lo = if (xl <= 0.0 and xu >= 0.0) 0.0 else @min(a2, b2);
+                pow_hi = @max(a2, b2);
+            } else {
+                const p1 = pow_lo * xl;
+                const p2 = pow_lo * xu;
+                const p3 = pow_hi * xl;
+                const p4 = pow_hi * xu;
+                pow_lo = @min(@min(p1, p2), @min(p3, p4));
+                pow_hi = @max(@max(p1, p2), @max(p3, p4));
+            }
+            const c = coeffs[k];
+            if (c >= 0.0) {
+                lo_acc += c * pow_lo;
+                hi_acc += c * pow_hi;
+            } else {
+                lo_acc += c * pow_hi;
+                hi_acc += c * pow_lo;
+            }
+        }
+        return .{ .lo = lo_acc, .hi = hi_acc };
+    }
+
     fn tighten(self: *const NraSolver, lo: []f64, hi: []f64) bool {
         var iter: u32 = 0;
-        while (iter < 24) : (iter += 1) {
+        while (iter < 28) : (iter += 1) {
             var changed = false;
             for (self.ineqs.items) |iq| {
                 var min_sum: f64 = 0.0;
@@ -720,6 +1055,47 @@ pub const NraSolver = struct {
                         }
                     }
                     if (lo[t.var_id] > hi[t.var_id] + 1e-9) return false;
+                }
+
+                // Quadratic parabola projection (`a * x^2 + b * x + rest_min <= rhs`)!
+                for (iq.terms) |t_lin| {
+                    const sq_v = self.findSquareVar(t_lin.var_id) orelse continue;
+                    var a_coeff: f64 = 0.0;
+                    for (iq.terms) |t2| {
+                        if (t2.var_id == sq_v) a_coeff += t2.coeff;
+                    }
+                    if (a_coeff <= 1e-12) continue;
+                    const x_v = t_lin.var_id;
+                    const b_coeff = t_lin.coeff;
+                    var rest_min: f64 = 0.0;
+                    for (iq.terms) |t2| {
+                        if (t2.var_id == x_v or t2.var_id == sq_v) continue;
+                        rest_min += if (t2.coeff >= 0) t2.coeff * lo[t2.var_id] else t2.coeff * hi[t2.var_id];
+                    }
+                    // `a * x^2 + b * x + (rest_min - rhs) <= 0` with `a > 0`:
+                    const c_val = rest_min - iq.rhs;
+                    const disc = b_coeff * b_coeff - 4.0 * a_coeff * c_val;
+                    if (disc < -1e-9) return false;
+                    const s = @sqrt(@max(0.0, disc));
+                    const r_lo = (-b_coeff - s) / (2.0 * a_coeff);
+                    const r_hi = (-b_coeff + s) / (2.0 * a_coeff);
+                    if (r_lo > lo[x_v] + 1e-12) {
+                        lo[x_v] = r_lo;
+                        changed = true;
+                    }
+                    if (r_hi + 1e-12 < hi[x_v]) {
+                        hi[x_v] = r_hi;
+                        changed = true;
+                    }
+                    if (lo[x_v] > hi[x_v] + 1e-9) return false;
+                }
+            }
+            for (self.polys.items) |pa| {
+                const pbox = evalPolyInterval(pa.coeffs, lo[pa.var_id], hi[pa.var_id]);
+                switch (pa.sign) {
+                    .le_zero => if (pbox.lo > 1e-9) return false,
+                    .lt_zero => if (pbox.lo >= -1e-11) return false,
+                    .eq_zero => if (pbox.lo > 1e-9 or pbox.hi < -1e-9) return false,
                 }
             }
             for (self.prods.items) |pr| {
@@ -746,20 +1122,44 @@ pub const NraSolver = struct {
 
                 if (pr.lhs == pr.rhs) {
                     if (hi[pr.prod] < -1e-9) return false;
-                    const r = @sqrt(@max(0.0, hi[pr.prod]));
-                    if (-r > lo[pr.lhs] + 1e-12) {
-                        lo[pr.lhs] = -r;
+                    const r_hi = @sqrt(@max(0.0, hi[pr.prod]));
+                    if (-r_hi > lo[pr.lhs] + 1e-12) {
+                        lo[pr.lhs] = -r_hi;
                         changed = true;
                     }
-                    if (r + 1e-12 < hi[pr.lhs]) {
-                        hi[pr.lhs] = r;
+                    if (r_hi + 1e-12 < hi[pr.lhs]) {
+                        hi[pr.lhs] = r_hi;
                         changed = true;
+                    }
+                    if (lo[pr.prod] > 0.0) {
+                        const r_lo = @sqrt(lo[pr.prod]);
+                        if (lo[pr.lhs] > -r_lo + 1e-12 and r_lo > lo[pr.lhs] + 1e-12) {
+                            lo[pr.lhs] = r_lo;
+                            changed = true;
+                        }
+                        if (hi[pr.lhs] < r_lo - 1e-12 and -r_lo + 1e-12 < hi[pr.lhs]) {
+                            hi[pr.lhs] = -r_lo;
+                            changed = true;
+                        }
                     }
                     if (lo[pr.lhs] > hi[pr.lhs] + 1e-9) return false;
                 } else {
                     if (yl > 1e-12) {
                         const nlo = if (lo[pr.prod] >= 0) lo[pr.prod] / yu else lo[pr.prod] / yl;
                         const nhi = if (hi[pr.prod] >= 0) hi[pr.prod] / yl else hi[pr.prod] / yu;
+                        if (nlo > lo[pr.lhs] + 1e-12) {
+                            lo[pr.lhs] = nlo;
+                            changed = true;
+                        }
+                        if (nhi + 1e-12 < hi[pr.lhs]) {
+                            hi[pr.lhs] = nhi;
+                            changed = true;
+                        }
+                        if (lo[pr.lhs] > hi[pr.lhs] + 1e-9) return false;
+                    } else if (yu < -1e-12) {
+                        // `y < 0` (`yl <= y <= yu < 0`): `prod / y` reverses sign & order!
+                        const nlo = if (hi[pr.prod] >= 0) hi[pr.prod] / yu else hi[pr.prod] / yl;
+                        const nhi = if (lo[pr.prod] >= 0) lo[pr.prod] / yl else lo[pr.prod] / yu;
                         if (nlo > lo[pr.lhs] + 1e-12) {
                             lo[pr.lhs] = nlo;
                             changed = true;
@@ -782,6 +1182,18 @@ pub const NraSolver = struct {
                             changed = true;
                         }
                         if (lo[pr.rhs] > hi[pr.rhs] + 1e-9) return false;
+                    } else if (xu < -1e-12) {
+                        const nlo = if (hi[pr.prod] >= 0) hi[pr.prod] / xu else hi[pr.prod] / xl;
+                        const nhi = if (lo[pr.prod] >= 0) hi[pr.prod] / xl else lo[pr.prod] / xu;
+                        if (nlo > lo[pr.rhs] + 1e-12) {
+                            lo[pr.rhs] = nlo;
+                            changed = true;
+                        }
+                        if (nhi + 1e-12 < hi[pr.rhs]) {
+                            hi[pr.rhs] = nhi;
+                            changed = true;
+                        }
+                        if (lo[pr.rhs] > hi[pr.rhs] + 1e-9) return false;
                     }
                 }
             }
@@ -790,11 +1202,28 @@ pub const NraSolver = struct {
         return true;
     }
 
+    fn syncProducts(self: *const NraSolver, pt: []f64) void {
+        for (self.prods.items) |pr| {
+            pt[pr.prod] = pt[pr.lhs] * pt[pr.rhs];
+        }
+    }
+
     fn isPointFeasible(self: *const NraSolver, pt: []const f64) bool {
+        for (self.vars.items, 0..) |b, i| {
+            if (pt[i] < b.lo - self.eps or pt[i] > b.hi + self.eps) return false;
+        }
         for (self.ineqs.items) |iq| {
             var s: f64 = 0.0;
             for (iq.terms) |t| s += t.coeff * pt[t.var_id];
             if (s > iq.rhs + self.eps) return false;
+        }
+        for (self.polys.items) |pa| {
+            const pv = SturmCad.eval(pa.coeffs, pt[pa.var_id]);
+            switch (pa.sign) {
+                .le_zero => if (pv > self.eps) return false,
+                .lt_zero => if (pv >= -self.eps * 0.01) return false,
+                .eq_zero => if (@abs(pv) > self.eps) return false,
+            }
         }
         for (self.prods.items) |pr| {
             if (@abs(pt[pr.prod] - pt[pr.lhs] * pt[pr.rhs]) > self.eps) return false;
@@ -802,8 +1231,69 @@ pub const NraSolver = struct {
         return true;
     }
 
+    /// Damped coordinate/Gauss-Seidel Newton polisher for smooth equality/active-boundary manifolds!
+    fn polishCandidate(self: *const NraSolver, pt: []f64, lo: []const f64, hi: []const f64) void {
+        self.syncProducts(pt);
+        if (self.isPointFeasible(pt)) return;
+        const h = 1e-7;
+        for (0..6) |_| {
+            for (0..pt.len) |v| {
+                if (self.isProdVar(@intCast(v)) or hi[v] - lo[v] < 1e-13) continue;
+                const base_viol = self.maxViolation(pt);
+                if (base_viol <= self.eps * 0.5) return;
+                const orig = pt[v];
+                const step = @min(h, 0.25 * (hi[v] - lo[v]));
+                if (step <= 0.0) continue;
+                pt[v] = @min(hi[v], orig + step);
+                self.syncProducts(pt);
+                const vp = self.maxViolation(pt);
+                pt[v] = @max(lo[v], orig - step);
+                self.syncProducts(pt);
+                const vm = self.maxViolation(pt);
+                const grad = (vp - vm) / (@min(hi[v], orig + step) - @max(lo[v], orig - step));
+                pt[v] = orig;
+                if (@abs(grad) > 1e-10) {
+                    const cand = std.math.clamp(orig - 0.7 * (base_viol / grad), lo[v], hi[v]);
+                    pt[v] = cand;
+                    self.syncProducts(pt);
+                    if (self.maxViolation(pt) >= base_viol) {
+                        pt[v] = orig;
+                        self.syncProducts(pt);
+                    }
+                } else {
+                    self.syncProducts(pt);
+                }
+            }
+        }
+    }
+
+    fn maxViolation(self: *const NraSolver, pt: []const f64) f64 {
+        var mv: f64 = 0.0;
+        for (self.ineqs.items) |iq| {
+            var s: f64 = 0.0;
+            for (iq.terms) |t| s += t.coeff * pt[t.var_id];
+            if (s - iq.rhs > mv) mv = s - iq.rhs;
+        }
+        for (self.polys.items) |pa| {
+            const pv = SturmCad.eval(pa.coeffs, pt[pa.var_id]);
+            switch (pa.sign) {
+                .le_zero => if (pv > mv) {
+                    mv = pv;
+                },
+                .lt_zero => if (pv + self.eps > mv) {
+                    mv = pv + self.eps;
+                },
+                .eq_zero => if (@abs(pv) > mv) {
+                    mv = @abs(pv);
+                },
+            }
+        }
+        return mv;
+    }
+
     pub fn solve(self: *const NraSolver) Allocator.Error!Result {
         const n = self.vars.items.len;
+        if (n == 0) return .{ .sat = try self.allocator.alloc(f64, 0) };
         const lo = try self.allocator.alloc(f64, n);
         defer self.allocator.free(lo);
         const hi = try self.allocator.alloc(f64, n);
@@ -812,6 +1302,33 @@ pub const NraSolver = struct {
             lo[i] = b.lo;
             hi[i] = b.hi;
         }
+        if (!self.tighten(lo, hi)) return .unsat;
+
+        // Exact 1D Sturm-CAD decision fast path when there is <= 1 primary variable with `polys`!
+        var primary_count: usize = 0;
+        var primary_v: usize = 0;
+        for (0..n) |i| {
+            if (!self.isProdVar(@intCast(i))) {
+                primary_count += 1;
+                primary_v = i;
+            }
+        }
+        if (primary_count == 1 and self.polys.items.len > 0) {
+            var p_slices = try self.allocator.alloc([]const f64, self.polys.items.len);
+            defer self.allocator.free(p_slices);
+            for (self.polys.items, 0..) |pa, k| p_slices[k] = pa.coeffs;
+            const samples = try SturmCad.cadSamplePoints(self.allocator, p_slices, lo[primary_v], hi[primary_v]);
+            defer self.allocator.free(samples);
+            for (samples) |sx| {
+                const cand = try self.allocator.alloc(f64, n);
+                cand[primary_v] = sx;
+                self.syncProducts(cand);
+                if (self.isPointFeasible(cand)) return .{ .sat = cand };
+                self.allocator.free(cand);
+            }
+            if (self.ineqs.items.len == 0) return .unsat;
+        }
+
         var nodes: u32 = 0;
         var out_pt: ?[]f64 = null;
         errdefer if (out_pt) |p| self.allocator.free(p);
@@ -838,16 +1355,12 @@ pub const NraSolver = struct {
 
         if (!self.tighten(lo, hi)) return .pruned;
 
-        // Test midpoint feasibility!
+        // Test midpoint + Newton-polished candidate!
         var mid_owned: ?[]f64 = try self.allocator.alloc(f64, n);
         errdefer if (mid_owned) |m| self.allocator.free(m);
         const mid = mid_owned.?;
         for (0..n) |i| mid[i] = 0.5 * (lo[i] + hi[i]);
-        // Evaluate product midpoints directly from factors to check exact satisfiability.
-        for (self.prods.items) |pr| {
-            const p = mid[pr.lhs] * mid[pr.rhs];
-            if (p >= lo[pr.prod] - self.eps and p <= hi[pr.prod] + self.eps) mid[pr.prod] = p;
-        }
+        self.polishCandidate(mid, lo, hi);
         if (self.isPointFeasible(mid)) {
             mid_owned = null;
             out_pt.* = mid;
@@ -856,17 +1369,27 @@ pub const NraSolver = struct {
         mid_owned = null;
         self.allocator.free(mid);
 
-        // Pick widest non-product (or widest overall) variable to bisect.
+        // Pick widest primary (non-product) variable first!
         var best_v: usize = 0;
         var best_span: f64 = -1.0;
         for (0..n) |i| {
+            if (self.isProdVar(@intCast(i))) continue;
             const sp = hi[i] - lo[i];
             if (sp > best_span) {
                 best_span = sp;
                 best_v = i;
             }
         }
-        if (best_span <= self.eps * 0.25) return .pruned;
+        if (best_span <= 0.0) {
+            for (0..n) |i| {
+                const sp = hi[i] - lo[i];
+                if (sp > best_span) {
+                    best_span = sp;
+                    best_v = i;
+                }
+            }
+        }
+        if (best_span <= self.eps * 0.1) return .pruned;
 
         const split = 0.5 * (lo[best_v] + hi[best_v]);
         const saved_lo = lo[best_v];

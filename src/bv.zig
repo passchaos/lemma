@@ -75,6 +75,28 @@ pub const Aig = struct {
         if (a_in == b_in) return a_in;
         if (a_in == aigNot(b_in)) return aig_false;
 
+        // 1-level AIG Boolean absorption / contradiction (`(x & y) & x -> x & y`, `(x & y) & ~x -> 0`, `~(x & y) & x -> ~y & x`)!
+        if (self.nodes.items[aigNode(a_in)] == .and_gate) {
+            const g = self.nodes.items[aigNode(a_in)].and_gate;
+            if (!aigIsInv(a_in)) {
+                if (b_in == g.lhs or b_in == g.rhs) return a_in;
+                if (b_in == aigNot(g.lhs) or b_in == aigNot(g.rhs)) return aig_false;
+            } else {
+                if (b_in == g.lhs) return self.mkAnd(aigNot(g.rhs), b_in);
+                if (b_in == g.rhs) return self.mkAnd(aigNot(g.lhs), b_in);
+            }
+        }
+        if (self.nodes.items[aigNode(b_in)] == .and_gate) {
+            const g = self.nodes.items[aigNode(b_in)].and_gate;
+            if (!aigIsInv(b_in)) {
+                if (a_in == g.lhs or a_in == g.rhs) return b_in;
+                if (a_in == aigNot(g.lhs) or a_in == aigNot(g.rhs)) return aig_false;
+            } else {
+                if (a_in == g.lhs) return self.mkAnd(a_in, aigNot(g.rhs));
+                if (a_in == g.rhs) return self.mkAnd(a_in, aigNot(g.lhs));
+            }
+        }
+
         const lhs = if (a_in < b_in) a_in else b_in;
         const rhs = if (a_in < b_in) b_in else a_in;
         const key: u64 = (@as(u64, lhs) << 32) | @as(u64, rhs);

@@ -8,10 +8,12 @@ const proof = @import("proof.zig");
 const expr = @import("expr.zig");
 const proof_io = @import("proof_io.zig");
 const quant_mod = @import("quant.zig");
+const mbqi_mod = @import("mbqi.zig");
 const arrays_mod = @import("arrays.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
+pub const MbqiEngine = mbqi_mod.MbqiEngine;
 pub const ArraySolver = arrays_mod.ArraySolver;
 pub const ArraySortId = arrays_mod.ArraySortId;
 pub const ArraySortSpec = arrays_mod.ArraySortSpec;
@@ -75,6 +77,7 @@ pub const SmtSolver = struct {
     euf: EufSolver,
     bv: BvBuilder,
     quant: QuantEngine,
+    mbqi: MbqiEngine,
     arrays: ArraySolver,
     datatypes: DatatypeSolver,
     strings: StringSolver,
@@ -115,6 +118,8 @@ pub const SmtSolver = struct {
     theory_conflict_buf: std.ArrayList(sat.Lit) = .empty,
     next_func_id: u32 = 1,
     quant_rounds: u32 = 0,
+    mbqi_incomplete: bool = false,
+    int_const_euf: std.AutoHashMapUnmanaged(i128, TermId) = .empty,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtSolver {
         var bv_inst = try BvBuilder.init(allocator);
@@ -126,6 +131,7 @@ pub const SmtSolver = struct {
             .euf = EufSolver.init(allocator),
             .bv = bv_inst,
             .quant = QuantEngine.init(allocator),
+            .mbqi = MbqiEngine.init(allocator),
             .arrays = ArraySolver.init(allocator),
             .datatypes = DatatypeSolver.init(allocator),
             .strings = str_inst,
@@ -134,9 +140,13 @@ pub const SmtSolver = struct {
 
     pub fn initWithProofLog(allocator: Allocator) Allocator.Error!SmtSolver {
         var s = try SmtSolver.init(allocator);
-        s.enable_proof_log = true;
-        s.sat.enable_proof_log = true;
+        s.enableProofLog();
         return s;
+    }
+
+    pub fn enableProofLog(self: *SmtSolver) void {
+        self.enable_proof_log = true;
+        self.sat.enable_proof_log = true;
     }
 
     pub fn deinit(self: *SmtSolver) void {
@@ -160,6 +170,8 @@ pub const SmtSolver = struct {
         self.strings.deinit();
         self.datatypes.deinit();
         self.arrays.deinit();
+        self.int_const_euf.deinit(self.allocator);
+        self.mbqi.deinit();
         self.quant.deinit();
         self.bv.deinit();
         self.euf.deinit();
@@ -174,7 +186,7 @@ pub const SmtSolver = struct {
         try self.sat.pop();
     }
 
-    fn syncVarTables(self: *SmtSolver) Allocator.Error!void {
+    pub fn syncVarTables(self: *SmtSolver) Allocator.Error!void {
         const needed = self.sat.varCount();
         if (self.var_to_euf_atom.items.len < needed) {
             const old = self.var_to_euf_atom.items.len;
@@ -296,6 +308,42 @@ pub const SmtSolver = struct {
     }
 
     /// Registers an EUF term as a shared integer term (for `QF_UFLIA` Nelson-Oppen equality sharing).
+    pub fn ensureIntConstEufTerm(self: *SmtSolver, val: i128) Error!TermId {
+        if (self.int_const_euf.get(val)) |existing| return existing;
+        self.sat.backtrack(0);
+        self.backtrack(0);
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        const lv = try self.newIntVar();
+        const eq_lit = try self.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, val);
+        try self.assertLit(eq_lit);
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        try self.registerSharedIntTerm(et, lv);
+        try self.int_const_euf.put(self.allocator, val, et);
+        try self.syncVarTables();
+        return et;
+    }
+
+    pub fn getRepIntValue(self: *const SmtSolver, rep: TermId) i128 {
+        for (self.shared_int_terms.items) |si| {
+            if (self.euf.find(si.euf_term) == rep) {
+                return self.getIntValue(si.lia_var);
+            }
+        }
+        return 0;
+    }
+
+    pub fn getRepBvValue(self: *const SmtSolver, sat_solver: *const SatSolver, rep: TermId) u64 {
+        for (self.shared_bv_terms.items) |sb| {
+            if (self.euf.find(sb.euf_term) == rep) {
+                return self.bv.evalModel(sat_solver, sb.bv_val);
+            }
+        }
+        return 0;
+    }
+
     pub fn registerSharedIntTerm(self: *SmtSolver, euf_term: TermId, lia_var: u32) Allocator.Error!void {
         if (self.euf_to_lia_var.contains(euf_term)) return;
         try self.euf_to_lia_var.put(self.allocator, euf_term, lia_var);
@@ -569,6 +617,7 @@ pub const SmtSolver = struct {
     pub fn checkSatWithAssumptions(self: *SmtSolver, assumptions: []const sat.Lit) Error!SolveResult {
         try self.syncVarTables();
         self.quant_rounds = 0;
+        self.mbqi_incomplete = false;
         if (self.last_lia_model) |*m| {
             m.deinit();
             self.last_lia_model = null;
@@ -596,6 +645,7 @@ pub const SmtSolver = struct {
             error.UnsupportedExpr => return error.UnsupportedExpr,
             else => return error.ResourceLimit,
         };
+        if (res == .sat and self.mbqi_incomplete) return .unknown;
         return res;
     }
 
@@ -1442,7 +1492,7 @@ pub const SmtSolver = struct {
         }
 
         if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0 and !self.strings.hasStrings()) {
-            return .ok;
+            return self.runMbqiFinalCheck(sat_solver);
         }
 
         // Build LIA system: active LIA assertions + all EUF-entailed equalities between shared Int terms.
@@ -1601,7 +1651,19 @@ pub const SmtSolver = struct {
             }
         }
 
-        return .ok;
+        return self.runMbqiFinalCheck(sat_solver);
+    }
+
+    fn runMbqiFinalCheck(self: *SmtSolver, sat_solver: *SatSolver) Error!sat.TheoryAction {
+        if (!self.mbqi.hasAxioms()) return .ok;
+        return switch (try self.mbqi.checkModelAndInstantiate(self, sat_solver)) {
+            .verified_sat => .ok,
+            .instantiated => .recheck,
+            .budget_exhausted => blk: {
+                self.mbqi_incomplete = true;
+                break :blk .ok;
+            },
+        };
     }
 
     fn emitInterfaceSplit(self: *SmtSolver, sat_solver: *SatSolver, ti: SharedIntTerm, tj: SharedIntTerm) Error!sat.TheoryAction {

@@ -38,6 +38,10 @@ pub const interpolant = @import("interpolant.zig");
 pub const chc = @import("chc.zig");
 pub const bv_sls = @import("bv_sls.zig");
 
+// Phase 7 Z3-Grade MBQI & Standalone SMT-LIB2 CLI modules
+pub const mbqi = @import("mbqi.zig");
+pub const cli = @import("cli_runner.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;

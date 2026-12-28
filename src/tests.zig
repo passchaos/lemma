@@ -28,6 +28,8 @@ const strings = @import("strings.zig");
 const interpolant = @import("interpolant.zig");
 const chc = @import("chc.zig");
 const bv_sls = @import("bv_sls.zig");
+const mbqi = @import("mbqi.zig");
+const cli = @import("cli_runner.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -3135,6 +3137,376 @@ test "oom: bv_sls exhaustive allocation failure safety" {
             var res = try sls.solveSls(64, 42);
             defer res.deinit(allocator);
             try testing.expect(res == .sat);
+        }
+    }.run, .{});
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7: Z3-Grade MBQI, Word-Level QF_FP SoftFloat/FpAbsVal, Sturm-CAD QF_NRA, & Standalone CLI
+// ---------------------------------------------------------------------------
+
+test "mbqi: finite & piecewise-definable SAT models, triggerless forall, negated forall, and recursive define-fun-rec" {
+    const gpa = testing.allocator;
+
+    // 1. Triggerless `UFLIA` piecewise-definable function synthesis (`SAT` + `get-value` + `get-model`)!
+    {
+        const script =
+            \\(set-logic UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(assert (= (f 0) 1))
+            \\(assert (forall ((x Int)) (=> (> x 0) (>= (f x) 10))))
+            \\(check-sat)
+            \\(get-value ((f 0) (f 99)))
+            \\(get-model)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\n(((f 0) 1)\n ((f 99) "));
+        try testing.expect(std.mem.indexOf(u8, out, "(define-fun f ((x!0 Int)) Int") != null);
+    }
+
+    // 2. Dynamic finite-universe model growth (`|U| = 1 -> 2`): `forall x:U. next(x) != a` is SAT!
+    {
+        const script =
+            \\(set-logic UF)
+            \\(declare-sort U 0)
+            \\(declare-const a U)
+            \\(declare-fun next (U) U)
+            \\(assert (forall ((x U)) (distinct (next x) a)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n", out);
+    }
+
+    // 3. Triggerless counterexample instantiation (`Int` and `BitVec`) + bi-directional negated `forall`!
+    {
+        const script =
+            \\(set-logic UFLIA)
+            \\(declare-fun h (Int) Int)
+            \\(assert (forall ((x Int)) (>= (h x) (* 2 x))))
+            \\(push 1)
+            \\(assert (< (h 7) 14))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= (h 7) 20))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+    {
+        const bv_quant_script =
+            \\(declare-const dummy Bool)
+            \\(push 1)
+            \\(assert (forall ((x (_ BitVec 8))) (= (bvadd x #x00) x)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(push 1)
+            \\(assert (forall ((x (_ BitVec 8))) (bvult x #xff)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(push 1)
+            \\(assert (not (forall ((k Int)) (>= (* 2 k) k))))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (not (forall ((k Int)) (= (+ k 0) k))))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, bv_quant_script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\nunsat\nsat\nunsat\n", out);
+    }
+
+    // 4. Recursive `(define-fun-rec fact ...)` verified via MBQI!
+    {
+        const rec_script =
+            \\(define-fun-rec fact ((n Int)) Int
+            \\  (ite (<= n 0) 1 (* n (fact (- n 1)))))
+            \\(assert (not (= (fact 4) 24)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, rec_script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "fp_abs: SoftFloat 0-ULP F64/F32/F16/BF16/FP8, FpAbsVal interval/NaN/Inf proofs, and 64-lane F64 Alive2 acceleration" {
+    const gpa = testing.allocator;
+
+    // 1. Differential check of SoftFloat across F64 & F32 boundary values!
+    const b64 = fp.SoftFloat.boundarySamples(.f64);
+    for (b64) |a_bits| {
+        for (b64) |b_bits| {
+            const fa: f64 = @bitCast(a_bits);
+            const fb: f64 = @bitCast(b_bits);
+            const s_add = fp.SoftFloat.add(.f64, a_bits, b_bits);
+            const n_add = fa + fb;
+            if (std.math.isNan(n_add)) {
+                try testing.expect(fp.SoftFloat.isNaN(.f64, s_add));
+            } else {
+                try testing.expectEqual(@as(u64, @bitCast(n_add)), s_add);
+            }
+            const s_mul = fp.SoftFloat.mul(.f64, a_bits, b_bits);
+            const n_mul = fa * fb;
+            if (std.math.isNan(n_mul)) {
+                try testing.expect(fp.SoftFloat.isNaN(.f64, s_mul));
+            } else {
+                try testing.expectEqual(@as(u64, @bitCast(n_mul)), s_mul);
+            }
+        }
+    }
+
+    // 2. `FpAbsVal` sound interval + NaN/Inf/signed-zero abstract interpretation (`Elen` `f64` physics step):
+    const pos = fp.FpAbsVal.finiteRange(.f64, -10.0, 10.0);
+    const vel = fp.FpAbsVal.finiteRange(.f64, -50.0, 50.0);
+    const dt = fp.FpAbsVal.finiteRange(.f64, 0.0, 0.02);
+    const next_pos = fp.FpAbsVal.fma(vel, dt, pos);
+    try testing.expect(next_pos.canProveNotNaN());
+    try testing.expect(next_pos.canProveFinite());
+    try testing.expect(next_pos.canProveBounds(-11.0001, 11.0001));
+
+    // `0.0 * (+Inf)` MUST set `may_nan = true`:
+    const zero_abs = fp.FpAbsVal.fromConst(.f64, fp.FpFormat.f64.info().pos_zero);
+    const inf_abs = fp.FpAbsVal.fromConst(.f64, fp.FpFormat.f64.info().pos_inf);
+    const bad_prod = fp.FpAbsVal.mul(zero_abs, inf_abs);
+    try testing.expect(!bad_prod.canProveNotNaN());
+
+    // 3. Word-level 64-bit `F64` Alive2 0-ULP proofs & sub-microsecond 64-lane counterexamples!
+    try testing.expect((try alive.verifyAddNegZero(gpa, .f64, .canonical_nan)) == .proved);
+    const add_pos_zero_f64 = try alive.verifyAddPosZero(gpa, .f64, .canonical_nan);
+    try testing.expect(add_pos_zero_f64 == .counterexample);
+    try testing.expectEqual(fp.FpFormat.f64.info().neg_zero, add_pos_zero_f64.counterexample.inputs[0]);
+
+    try testing.expect((try alive.verifyMulOne(gpa, .f64, .canonical_nan)) == .proved);
+    const mul_one_raw_f64 = try alive.verifyMulOne(gpa, .f64, .bitwise_exact);
+    try testing.expect(mul_one_raw_f64 == .counterexample);
+
+    // Commutativity of `fpAdd` and `fpMul` on `F32` proved in 0 SAT conflicts via word-level canonicalization!
+    const add_comm = try alive.verifyBinary(gpa, .f32, .bitwise_exact, struct {
+        fn build(fpb: *fp.FpBuilder, x: fp.FpVal, y: fp.FpVal) fp.FpError!alive.RulePair {
+            return .{ .lhs = try fpb.fpAdd(x, y), .rhs = try fpb.fpAdd(y, x) };
+        }
+    }.build);
+    try testing.expect(add_comm == .proved);
+
+    const mul_comm = try alive.verifyBinary(gpa, .f32, .bitwise_exact, struct {
+        fn build(fpb: *fp.FpBuilder, x: fp.FpVal, y: fp.FpVal) fp.FpError!alive.RulePair {
+            return .{ .lhs = try fpb.fpMul(x, y), .rhs = try fpb.fpMul(y, x) };
+        }
+    }.build);
+    try testing.expect(mul_comm == .proved);
+}
+
+test "nra_cad: SturmCad high-degree root isolation & SMT-LIB2 QF_NRA Real polynomials" {
+    const gpa = testing.allocator;
+
+    // 1. Exact Sturm root isolation on `(x - 1)(x - 2)(x - 3) = -6 + 11x - 6x^2 + x^3`:
+    const cubic = [_]f64{ -6.0, 11.0, -6.0, 1.0 };
+    const roots = try nia.SturmCad.isolateRoots(gpa, &cubic, -10.0, 10.0);
+    defer gpa.free(roots);
+    try testing.expectEqual(@as(usize, 3), roots.len);
+    try testing.expect(@abs(roots[0] - 1.0) < 1e-6);
+    try testing.expect(@abs(roots[1] - 2.0) < 1e-6);
+    try testing.expect(@abs(roots[2] - 3.0) < 1e-6);
+
+    // 2. Double-root tangency `(x - 1.5)^2 = 2.25 - 3x + x^2`: `< 0` is UNSAT, `== 0` is SAT at `1.5`!
+    {
+        var s_unsat = nia.NraSolver.init(gpa);
+        defer s_unsat.deinit();
+        const x = try s_unsat.addVar(-10.0, 10.0);
+        try s_unsat.addPolyConstraint(x, &.{ 2.25, -3.0, 1.0 }, .lt_zero);
+        var r1 = try s_unsat.solve();
+        defer r1.deinit(gpa);
+        try testing.expect(r1 == .unsat);
+
+        var s_sat = nia.NraSolver.init(gpa);
+        defer s_sat.deinit();
+        const x2 = try s_sat.addVar(-10.0, 10.0);
+        try s_sat.addPolyConstraint(x2, &.{ 2.25, -3.0, 1.0 }, .eq_zero);
+        var r2 = try s_sat.solve();
+        defer r2.deinit(gpa);
+        try testing.expect(r2 == .sat);
+        try testing.expect(@abs(r2.sat[x2] - 1.5) < 1e-5);
+    }
+
+    // 3. End-to-end SMT-LIB2 `QF_NRA` scripts (circle separation UNSAT + sqrt(2) SAT + disjunctive branches)!
+    {
+        const nra_script =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (+ (* x x) (* y y)) 1.0))
+            \\(assert (>= (+ x y) 2.0))
+            \\(check-sat)
+            \\(reset)
+            \\(set-logic QF_NRA)
+            \\(declare-const r Real)
+            \\(assert (or (and (= (* r r) 4) (< r 0)) (and (= (* r r) 9) (> r 10))))
+            \\(check-sat)
+            \\(get-value (r))
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, nra_script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "unsat\nsat\n((r (- 2.00000000)))\n"));
+    }
+}
+
+test "cli: standalone zig-out/bin/lemma binary, incremental SMT-LIB2 commands, unsat-core, get-value, get-proof & --check-proof" {
+    const gpa = testing.allocator;
+
+    // 1. Extended SMT-LIB2 commands: `:produce-unsat-cores`, `:produce-proofs`, `define-fun`, `check-sat-assuming`, `get-unsat-core`, `get-proof`, `echo`, `reset`!
+    {
+        const script =
+            \\(set-option :produce-unsat-cores true)
+            \\(set-option :produce-proofs true)
+            \\(define-fun sq_bound ((v Int)) Bool (> v 10))
+            \\(declare-const x Int)
+            \\(declare-const z Int)
+            \\(assert (! (sq_bound x) :named c_hi))
+            \\(assert (! (= z 42) :named c_unused))
+            \\(assert (! (<= x 3) :named c_lo))
+            \\(echo "running-core-test")
+            \\(check-sat)
+            \\(get-unsat-core)
+            \\(reset)
+            \\(set-option :produce-proofs true)
+            \\(declare-const a Int)
+            \\(declare-const b Int)
+            \\(assert (> a b))
+            \\(assert (> b a))
+            \\(check-sat)
+            \\(get-proof)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"running-core-test\"\nunsat\n(c_hi c_lo)\n") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "(proof :verified true\n") != null);
+    }
+
+    // 2. Portfolio mode via `cli.executeInMemory` (`--portfolio=2` + `--proof` + `checkProofBytes`)!
+    {
+        const p_opts = try cli.parseArgs(&.{ "lemma", "--portfolio=2" });
+        try testing.expectEqual(@as(u32, 2), p_opts.threads);
+        var sat_run = try cli.executeInMemory(gpa, p_opts, "(declare-const x (_ BitVec 16))\n(assert (= (bvadd x #x0005) #x0010))\n(check-sat)\n", false);
+        defer sat_run.deinit(gpa);
+        try testing.expectEqualStrings("sat\n", sat_run.stdout);
+
+        const prf_opts = try cli.parseArgs(&.{ "lemma", "--proof", "--stats" });
+        var prf_run = try cli.executeInMemory(gpa, prf_opts, "(declare-const a Int)\n(assert (and (> a 5) (< a 2)))\n(check-sat)\n", true);
+        defer prf_run.deinit(gpa);
+        try testing.expect(prf_run.proof_bytes != null);
+        try testing.expect(try cli.checkProofBytes(gpa, prf_run.proof_bytes.?));
+        try testing.expect(std.mem.indexOf(u8, prf_run.stdout, "; proof-verified: true\n") != null);
+        try testing.expect(std.mem.indexOf(u8, prf_run.stdout, "(:statistics\n") != null);
+    }
+
+    // 3. End-to-end subprocess test of `zig-out/bin/lemma` (`file.smt2` + `--emit-proof` + `--check-proof`)!
+    {
+        const smt_path = ".zig-cache/phase7_cli_test.smt2";
+        const prf_path = ".zig-cache/phase7_cli_test.lmprf";
+        const smt_content =
+            \\(set-logic QF_UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (= x (+ y 0)))
+            \\(assert (distinct (f x) (f y)))
+            \\(check-sat)
+        ;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+        defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+        defer std.Io.Dir.cwd().deleteFile(testing.io, prf_path) catch {};
+
+        const emit_arg = "--emit-proof=" ++ prf_path;
+        const r1 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", emit_arg, smt_path },
+        });
+        defer gpa.free(r1.stdout);
+        defer gpa.free(r1.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r1.term);
+        try testing.expectEqualStrings("unsat\n", r1.stdout);
+
+        const check_arg = "--check-proof=" ++ prf_path;
+        const r2 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", check_arg },
+        });
+        defer gpa.free(r2.stdout);
+        defer gpa.free(r2.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r2.term);
+        try testing.expectEqualStrings("valid\n", r2.stdout);
+    }
+}
+
+test "oom: mbqi exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const sat_script =
+                \\(declare-fun f (Int) Int)
+                \\(assert (= (f 5) 5))
+                \\(assert (forall ((x Int)) (>= (f x) 5)))
+                \\(check-sat)
+                \\(get-model)
+            ;
+            const out1 = try smtlib.SmtLibRunner.runToString(allocator, sat_script);
+            defer allocator.free(out1);
+            try testing.expect(std.mem.startsWith(u8, out1, "sat\n"));
+        }
+    }.run, .{});
+
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const unsat_script =
+                \\(declare-fun g (Int) Int)
+                \\(assert (forall ((x Int)) (>= (g x) x)))
+                \\(assert (< (g 3) 3))
+                \\(check-sat)
+            ;
+            const out2 = try smtlib.SmtLibRunner.runToString(allocator, unsat_script);
+            defer allocator.free(out2);
+            try testing.expectEqualStrings("unsat\n", out2);
+        }
+    }.run, .{});
+}
+
+test "oom: nra sturm cad & cli_runner exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. SturmCad root isolation + CAD cells:
+            const poly = [_]f64{ -2.0, 0.0, 1.0 };
+            const rts = try nia.SturmCad.isolateRoots(allocator, &poly, 0.0, 4.0);
+            defer allocator.free(rts);
+            try testing.expectEqual(@as(usize, 1), rts.len);
+
+            // 2. CLI in-memory proof generation + `<700L` ProofChecker binary roundtrip + named UNSAT core:
+            const opts = cli.CliOptions{ .produce_proof = true, .print_stats = true };
+            var res = try cli.executeInMemory(
+                allocator,
+                opts,
+                "(declare-const x Int)\n(assert (> x 10))\n(assert (< x 4))\n(check-sat)\n",
+                true,
+            );
+            defer res.deinit(allocator);
+            try testing.expect(res.proof_bytes != null);
+            try testing.expect(try cli.checkProofBytes(allocator, res.proof_bytes.?));
+
+            // 3. `QF_NRA` + `define-fun` + `:named` UNSAT core under exhaustive OOM:
+            const nra_core =
+                \\(set-option :produce-unsat-cores true)
+                \\(define-fun unit_circle ((a Real) (b Real)) Bool (= (+ (* a a) (* b b)) 1.0))
+                \\(declare-const x Real)
+                \\(declare-const y Real)
+                \\(assert (! (unit_circle x y) :named c1))
+                \\(assert (! (>= (+ x y) 2.0) :named c2))
+                \\(check-sat)
+                \\(get-unsat-core)
+            ;
+            const out3 = try smtlib.SmtLibRunner.runToString(allocator, nra_core);
+            defer allocator.free(out3);
+            try testing.expect(std.mem.startsWith(u8, out3, "unsat\n"));
         }
     }.run, .{});
 }

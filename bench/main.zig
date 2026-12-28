@@ -1249,8 +1249,8 @@ pub fn main(init: std.process.Init) !void {
             var fpb = lemma.FpBuilder.init(&bvb);
             const a = try fpb.fpVar(.fp8_e4m3fn, "a");
             const b = try fpb.fpVar(.fp8_e4m3fn, "b");
-            const ab = try fpb.fpMul(a, b);
-            const ba = try fpb.fpMul(b, a);
+            const ab = try fpb.fpMulBitBlastRaw(a, b);
+            const ba = try fpb.fpMulBitBlastRaw(b, a);
             try bvb.aig.assertTrue(&s_tmp, try bvb.bvNe(ab.bits, ba.bits));
             for (s_tmp.orig_clauses_log.items) |cl| try fp_cnf.addClause(cl);
         }
@@ -1630,6 +1630,215 @@ pub fn main(init: std.process.Init) !void {
             ns_cdcl_tma / ns_sls_tma,
         });
         std.mem.doNotOptimizeAway(&sink);
+    }
+
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 7: Word-Level QF_FP Acceleration, Z3-Grade MBQI, Sturm-CAD QF_NRA & CLI Pipeline\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 37. Word-Level `QF_FP` Acceleration (`FpAbsVal` + 64-Lane Boundary Sim + Algebraic Pruning vs Bit-Blast CDCL)
+    {
+        var sink: u64 = 0;
+
+        // A. Elen `f64` Velocity-Verlet Physics Kernel Step (`FpAbsVal` NaN/Inf/Range Abstract Interpretation):
+        const abs_iters: usize = 200_000;
+        const t0_abs = Io.Clock.now(.awake, io);
+        for (0..abs_iters) |k| {
+            const pos = lemma.fp.FpAbsVal.finiteRange(.f64, -10.0, 10.0 + @as(f64, @floatFromInt(k & 3)) * 0.01);
+            const vel = lemma.fp.FpAbsVal.finiteRange(.f64, -50.0, 50.0);
+            const dt = lemma.fp.FpAbsVal.finiteRange(.f64, 0.0, 0.02);
+            const next_pos = lemma.fp.FpAbsVal.fma(vel, dt, pos);
+            sink +%= @intFromBool(next_pos.canProveBounds(-12.0, 12.0));
+        }
+        const t1_abs = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_FP FpAbsVal Elen f64 FMA bounds+noNaN", abs_iters, nsPerOp(t0_abs, t1_abs, abs_iters));
+
+        // B. 64-bit `F64` Axiom G32 Signed-Zero `min(a,b)` vs `a<b?a:b` Counterexample:
+        //    Baseline Bit-Blast CDCL vs Phase 7 64-Lane Corner Simulation!
+        const f64_cdcl_iters: usize = 20;
+        const t0_f64_cdcl = Io.Clock.now(.awake, io);
+        for (0..f64_cdcl_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var fpb = lemma.FpBuilder.init(&bvb);
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const a = try fpb.fpVar(.f64, "a");
+            const b = try fpb.fpVar(.f64, "b");
+            const lhs = try fpb.fpNaiveMin(a, b);
+            const rhs = try fpb.fpMin(a, b);
+            const both_nan = try bvb.aig.mkAnd(try fpb.fpIsNaN(lhs), try fpb.fpIsNaN(rhs));
+            const eq = try bvb.aig.mkOr(both_nan, try fpb.fpBitEq(lhs, rhs));
+            try bvb.aig.assertTrue(&s, lemma.bv.aigNot(eq));
+            _ = try s.solve();
+            sink +%= @intFromBool(s.modelValue(0));
+        }
+        const t1_f64_cdcl = Io.Clock.now(.awake, io);
+        const ns_f64_cdcl = nsPerOp(t0_f64_cdcl, t1_f64_cdcl, f64_cdcl_iters);
+        try printRow(out, "QF_FP F64 G32 min bug (Phase 3 Bit-Blast)", f64_cdcl_iters, ns_f64_cdcl);
+
+        const f64_p7_iters: usize = 2_000;
+        const t0_f64_p7 = Io.Clock.now(.awake, io);
+        for (0..f64_p7_iters) |_| {
+            const v = try lemma.alive.verifyNaiveMinEqualsIeeeMin(gpa, .f64, .canonical_nan);
+            sink +%= v.counterexample.inputs[0];
+        }
+        const t1_f64_p7 = Io.Clock.now(.awake, io);
+        const ns_f64_p7 = nsPerOp(t0_f64_p7, t1_f64_p7, f64_p7_iters);
+        try printRow(out, "QF_FP F64 G32 min bug (Phase 7 SoftFloat+Sim)", f64_p7_iters, ns_f64_p7);
+
+        // C. `F32` `fma(a, b, +0.0) === a * b` Counterexample (32-bit FMA circuit!):
+        const fma_cdcl_iters: usize = 5;
+        const t0_fma_cdcl = Io.Clock.now(.awake, io);
+        for (0..fma_cdcl_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var fpb = lemma.FpBuilder.init(&bvb);
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const a = try fpb.fpVar(.f32, "a");
+            const b = try fpb.fpVar(.f32, "b");
+            const lhs = try fpb.fpFma(a, b, try lemma.FpBuilder.fpPosZero(.f32));
+            const rhs = try fpb.fpMul(a, b);
+            const both_nan = try bvb.aig.mkAnd(try fpb.fpIsNaN(lhs), try fpb.fpIsNaN(rhs));
+            const eq = try bvb.aig.mkOr(both_nan, try fpb.fpBitEq(lhs, rhs));
+            try bvb.aig.assertTrue(&s, lemma.bv.aigNot(eq));
+            _ = try s.solve();
+            sink +%= @intFromBool(s.modelValue(0));
+        }
+        const t1_fma_cdcl = Io.Clock.now(.awake, io);
+        const ns_fma_cdcl = nsPerOp(t0_fma_cdcl, t1_fma_cdcl, fma_cdcl_iters);
+        try printRow(out, "QF_FP F32 fma(a,b,+0)===a*b (Bit-Blast CDCL)", fma_cdcl_iters, ns_fma_cdcl);
+
+        const fma_p7_iters: usize = 500;
+        const t0_fma_p7 = Io.Clock.now(.awake, io);
+        for (0..fma_p7_iters) |_| {
+            const v = try lemma.alive.verifyFmaPosZeroEqualsMul(gpa, .f32, .canonical_nan);
+            sink +%= v.counterexample.inputs[0];
+        }
+        const t1_fma_p7 = Io.Clock.now(.awake, io);
+        const ns_fma_p7 = nsPerOp(t0_fma_p7, t1_fma_p7, fma_p7_iters);
+        try printRow(out, "QF_FP F32 fma(a,b,+0)===a*b (Phase 7 Soft+Sim)", fma_p7_iters, ns_fma_p7);
+
+        // D. `F64` `x + (-0.0) === x` 0-ULP Proof Across All 2^64 F64 Inputs (Word-Level Identity Pruning!):
+        const f64_id_iters: usize = 5_000;
+        const t0_f64_id = Io.Clock.now(.awake, io);
+        for (0..f64_id_iters) |_| {
+            const v = try lemma.alive.verifyAddNegZero(gpa, .f64, .canonical_nan);
+            sink +%= @intFromBool(v == .proved);
+        }
+        const t1_f64_id = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_FP F64 x+(-0.0)===x 2^64 Proof (Word-Lvl)", f64_id_iters, nsPerOp(t0_f64_id, t1_f64_id, f64_id_iters));
+
+        try out.print("  -> F64 G32 min speedup: {d:.1}x | F32 FMA signed-zero speedup: {d:.1}x\n", .{
+            ns_f64_cdcl / ns_f64_p7,
+            ns_fma_cdcl / ns_fma_p7,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 38. Z3-Grade Model-Based Quantifier Instantiation (`MBQI` — Piecewise/Affine `UFLIA` `SAT` + Recursive `define-fun-rec`)
+    {
+        const mbqi_sat_script =
+            \\(set-logic UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(assert (= (f 0) 1))
+            \\(assert (forall ((x Int)) (=> (> x 0) (>= (f x) 10))))
+            \\(check-sat)
+            \\(get-model)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, mbqi_sat_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "MBQI UFLIA piecewise SAT + get-model", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const mbqi_rec_script =
+            \\(define-fun-rec fact ((n Int)) Int
+            \\  (ite (<= n 0) 1 (* n (fact (- n 1)))))
+            \\(assert (not (= (fact 4) 24)))
+            \\(check-sat)
+        ;
+        const iters: usize = 200;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, mbqi_rec_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "MBQI define-fun-rec fact(4)==24 UNSAT", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 39. Non-Linear Real `QF_NRA` (`SturmCad` Cubic Root Isolation & Quadratic Circle-Separation / Sqrt(2))
+    {
+        const iters: usize = 20_000;
+        var sink: f64 = 0.0;
+        const cubic = [_]f64{ -6.0, 11.0, -6.0, 1.0 };
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const rts = try lemma.nia.SturmCad.isolateRoots(gpa, &cubic, -10.0, 10.0);
+            sink += rts[0] + rts[2];
+            gpa.free(rts);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_NRA SturmCad cubic root isolation (3 rts)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const nra_smt_script =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (+ (* x x) (* y y)) 1.0))
+            \\(assert (>= (+ x y) 2.0))
+            \\(check-sat)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, nra_smt_script);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_NRA SMT-LIB2 x^2+y^2==1 & x+y>=2 (UNSAT)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 40. Incremental CLI Runner (`:named` Minimal Theory UNSAT Core + `LMPRF001` Proof Check)
+    {
+        const core_script =
+            \\(set-option :produce-unsat-cores true)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (! (> x 10) :named a_hi))
+            \\(assert (! (= y 99) :named a_unused))
+            \\(assert (! (< x 4) :named a_lo))
+            \\(check-sat)
+            \\(get-unsat-core)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var res = try lemma.cli.executeInMemory(gpa, .{ .produce_proof = false }, core_script, false);
+            sink +%= res.stdout.len;
+            res.deinit(gpa);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "CLI :named Minimal Theory UNSAT Core (LIA)", iters, nsPerOp(t0, t1, iters));
     }
 
     try out.print("=======================================================================================\n", .{});

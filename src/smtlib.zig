@@ -11,6 +11,11 @@ const arrays_mod = @import("arrays.zig");
 const omt_mod = @import("omt.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
+const mbqi_mod = @import("mbqi.zig");
+const nia_mod = @import("nia.zig");
+const proof_mod = @import("proof.zig");
+const proof_io = @import("proof_io.zig");
+const portfolio_mod = @import("portfolio.zig");
 
 pub const SmtLibError = smt_mod.Error || error{
     ParseError,
@@ -31,11 +36,12 @@ pub const Sort = union(enum) {
     datatype: dt_mod.DatatypeId,
     string,
     reglan,
+    real,
 
     pub fn eql(a: Sort, b: Sort) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
-            .bool_, .int, .string, .reglan => true,
+            .bool_, .int, .string, .reglan, .real => true,
             .bv => |w| w == b.bv,
             .uninterpreted => |id| id == b.uninterpreted,
             .array => |id| id == b.array,
@@ -96,15 +102,18 @@ const EvalVal = union(enum) {
     datatype: struct { sort_id: dt_mod.DatatypeId, term: euf_mod.TermId },
     string: euf_mod.TermId,
     reglan: str_mod.RegexId,
+    real: LinearReal,
 
     fn deinit(self: *EvalVal, allocator: Allocator) void {
         if (self.* == .int) self.int.deinit(allocator);
+        if (self.* == .real) self.real.deinit(allocator);
     }
 
     fn clone(self: *const EvalVal, allocator: Allocator) Allocator.Error!EvalVal {
         return switch (self.*) {
             .bool_ => |l| .{ .bool_ = l },
             .int => |*li| .{ .int = try li.clone(allocator) },
+            .real => |*lr| .{ .real = try lr.clone(allocator) },
             .bv => |b| .{ .bv = b },
             .uf => |u| .{ .uf = u },
             .array => |a| .{ .array = a },
@@ -118,6 +127,7 @@ const EvalVal = union(enum) {
         return switch (self.*) {
             .bool_ => .bool_,
             .int => .int,
+            .real => .real,
             .bv => |b| .{ .bv = b.width },
             .uf => |u| .{ .uninterpreted = u.sort_id },
             .array => |a| .{ .array = a.sort_id },
@@ -125,6 +135,44 @@ const EvalVal = union(enum) {
             .string => .string,
             .reglan => .reglan,
         };
+    }
+};
+
+const LinearReal = struct {
+    terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty,
+    constant: f64 = 0.0,
+
+    fn deinit(self: *LinearReal, allocator: Allocator) void {
+        self.terms.deinit(allocator);
+    }
+
+    fn clone(self: *const LinearReal, allocator: Allocator) Allocator.Error!LinearReal {
+        var copy: LinearReal = .{ .constant = self.constant };
+        errdefer copy.deinit(allocator);
+        try copy.terms.appendSlice(allocator, self.terms.items);
+        return copy;
+    }
+
+    fn addScaled(self: *LinearReal, allocator: Allocator, other: *const LinearReal, scale: f64) Allocator.Error!void {
+        self.constant += other.constant * scale;
+        for (other.terms.items) |t| {
+            const sc = t.coeff * scale;
+            if (@abs(sc) < 1e-15) continue;
+            var found = false;
+            for (self.terms.items) |*dst| {
+                if (dst.var_id == t.var_id) {
+                    dst.coeff += sc;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) try self.terms.append(allocator, .{ .var_id = t.var_id, .coeff = sc });
+        }
+    }
+
+    fn isConst(self: *const LinearReal) ?f64 {
+        for (self.terms.items) |t| if (@abs(t.coeff) >= 1e-15) return null;
+        return self.constant;
     }
 };
 
@@ -146,6 +194,95 @@ const FunDecl = struct {
     const_int_var: ?u32 = null,
     const_euf_term: ?euf_mod.TermId = null,
     const_bv: ?bv_mod.BvVal = null,
+    const_real_var: ?u32 = null,
+};
+
+const OwnedSExpr = union(enum) {
+    atom: []u8,
+    str_lit: []u8,
+    list: []OwnedSExpr,
+
+    fn fromBorrowed(allocator: Allocator, s: SExpr) Allocator.Error!OwnedSExpr {
+        return switch (s) {
+            .atom => |a| .{ .atom = try allocator.dupe(u8, a) },
+            .str_lit => |st| .{ .str_lit = try allocator.dupe(u8, st) },
+            .list => |items| blk: {
+                const out = try allocator.alloc(OwnedSExpr, items.len);
+                var n: usize = 0;
+                errdefer {
+                    for (out[0..n]) |*e| e.deinit(allocator);
+                    allocator.free(out);
+                }
+                for (items, 0..) |it, i| {
+                    out[i] = try fromBorrowed(allocator, it);
+                    n = i + 1;
+                }
+                break :blk .{ .list = out };
+            },
+        };
+    }
+
+    fn toBorrowed(self: OwnedSExpr, allocator: Allocator) Allocator.Error!SExpr {
+        return switch (self) {
+            .atom => |a| .{ .atom = a },
+            .str_lit => |st| .{ .str_lit = try allocator.dupe(u8, st) },
+            .list => |items| blk: {
+                const out = try allocator.alloc(SExpr, items.len);
+                var n: usize = 0;
+                errdefer {
+                    for (out[0..n]) |*e| e.deinit(allocator);
+                    allocator.free(out);
+                }
+                for (items, 0..) |it, i| {
+                    out[i] = try it.toBorrowed(allocator);
+                    n = i + 1;
+                }
+                break :blk .{ .list = out };
+            },
+        };
+    }
+
+    fn deinit(self: *OwnedSExpr, allocator: Allocator) void {
+        switch (self.*) {
+            .atom => |a| allocator.free(a),
+            .str_lit => |s| allocator.free(s),
+            .list => |items| {
+                for (items) |*it| it.deinit(allocator);
+                allocator.free(items);
+            },
+        }
+    }
+};
+
+const DefinedFun = struct {
+    name: []u8,
+    params: [][]u8,
+    param_sorts: []Sort,
+    ret_sort: Sort,
+    body: OwnedSExpr,
+
+    fn deinit(self: *DefinedFun, allocator: Allocator) void {
+        allocator.free(self.name);
+        for (self.params) |p| allocator.free(p);
+        allocator.free(self.params);
+        allocator.free(self.param_sorts);
+        self.body.deinit(allocator);
+    }
+};
+
+const NamedAssertion = struct {
+    name: []u8,
+    lit: sat.Lit,
+    scope_depth: usize,
+    tracked_in_core: bool,
+};
+
+const NraAtom = struct {
+    pos_lit: sat.Lit,
+    terms: []nia_mod.NraSolver.Term,
+    rhs: f64,
+    strict_pos: bool,
+    strict_neg: bool,
 };
 
 const SExpr = union(enum) {
@@ -290,6 +427,23 @@ pub const SmtLibRunner = struct {
     last_obj_outcomes: std.ArrayList(omt_mod.ObjectiveOutcome) = .empty,
     last_maxsmt_cost: ?u64 = null,
 
+    // Phase 7: Options, `define-fun`, `:named` UNSAT cores, `check-sat-assuming`, `Real`/`QF_NRA`, and Portfolio
+    opt_produce_models: bool = true,
+    opt_produce_proofs: bool = false,
+    opt_produce_unsat_cores: bool = false,
+    opt_print_success: bool = false,
+    portfolio_threads: u32 = 1,
+
+    defined_funs: std.StringHashMapUnmanaged(usize) = .empty,
+    defined_fun_list: std.ArrayList(DefinedFun) = .empty,
+    named_assertions: std.ArrayList(NamedAssertion) = .empty,
+    last_unsat_core_names: std.ArrayList([]u8) = .empty,
+
+    nra_solver: nia_mod.NraSolver,
+    nra_atoms: std.ArrayList(NraAtom) = .empty,
+    nra_prod_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    last_nra_model: ?[]f64 = null,
+
     pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
         return initInternal(allocator, false);
     }
@@ -302,6 +456,8 @@ pub const SmtLibRunner = struct {
         var r: SmtLibRunner = .{
             .allocator = allocator,
             .smt = if (log_proof) try smt_mod.SmtSolver.initWithProofLog(allocator) else try smt_mod.SmtSolver.init(allocator),
+            .opt_produce_proofs = log_proof,
+            .nra_solver = nia_mod.NraSolver.init(allocator),
         };
         errdefer r.deinit();
         r.true_lit = try r.smt.newBoolVar();
@@ -312,6 +468,18 @@ pub const SmtLibRunner = struct {
     }
 
     pub fn deinit(self: *SmtLibRunner) void {
+        if (self.last_nra_model) |m| self.allocator.free(m);
+        for (self.nra_atoms.items) |na| self.allocator.free(na.terms);
+        self.nra_atoms.deinit(self.allocator);
+        self.nra_prod_cache.deinit(self.allocator);
+        self.nra_solver.deinit();
+        for (self.last_unsat_core_names.items) |nm| self.allocator.free(nm);
+        self.last_unsat_core_names.deinit(self.allocator);
+        for (self.named_assertions.items) |na| self.allocator.free(na.name);
+        self.named_assertions.deinit(self.allocator);
+        self.defined_funs.deinit(self.allocator);
+        for (self.defined_fun_list.items) |*df| df.deinit(self.allocator);
+        self.defined_fun_list.deinit(self.allocator);
         for (self.let_env.items) |*e| e.val.deinit(self.allocator);
         self.let_env.deinit(self.allocator);
         self.funs.deinit(self.allocator);
@@ -332,6 +500,26 @@ pub const SmtLibRunner = struct {
         self.last_obj_outcomes.deinit(self.allocator);
         self.int_const_euf.deinit(self.allocator);
         self.smt.deinit();
+    }
+
+    fn resetState(self: *SmtLibRunner) Allocator.Error!void {
+        const alloc = self.allocator;
+        const keep_models = self.opt_produce_models;
+        const keep_proofs = self.opt_produce_proofs;
+        const keep_cores = self.opt_produce_unsat_cores;
+        const keep_succ = self.opt_print_success;
+        const keep_pf = self.portfolio_threads;
+        const keep_cf = self.smt.sat.cancel_flag;
+
+        var fresh = try initInternal(alloc, keep_proofs);
+        fresh.opt_produce_models = keep_models;
+        fresh.opt_produce_unsat_cores = keep_cores;
+        fresh.opt_print_success = keep_succ;
+        fresh.portfolio_threads = keep_pf;
+        fresh.smt.sat.cancel_flag = keep_cf;
+
+        self.deinit();
+        self.* = fresh;
     }
 
     pub fn lastResult(self: *const SmtLibRunner) ?smt_mod.SolveResult {
@@ -380,24 +568,73 @@ pub const SmtLibRunner = struct {
             if (cmd != .list or cmd.list.len == 0 or cmd.list[0] != .atom) return error.ParseError;
             const op = cmd.list[0].atom;
 
-            if (std.mem.eql(u8, op, "set-logic") or
-                std.mem.eql(u8, op, "set-option") or
-                std.mem.eql(u8, op, "set-info"))
-            {
+            if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
+                if (self.opt_print_success) try writer.writeAll("success\n");
                 continue;
+            } else if (std.mem.eql(u8, op, "set-option")) {
+                if (cmd.list.len >= 3 and cmd.list[1] == .atom and cmd.list[2] == .atom) {
+                    const opt_name = cmd.list[1].atom;
+                    const opt_val = std.mem.eql(u8, cmd.list[2].atom, "true");
+                    if (std.mem.eql(u8, opt_name, ":produce-models")) {
+                        self.opt_produce_models = opt_val;
+                    } else if (std.mem.eql(u8, opt_name, ":produce-proofs")) {
+                        self.opt_produce_proofs = opt_val;
+                        if (opt_val) self.smt.enableProofLog();
+                    } else if (std.mem.eql(u8, opt_name, ":produce-unsat-cores")) {
+                        self.opt_produce_unsat_cores = opt_val;
+                    } else if (std.mem.eql(u8, opt_name, ":print-success")) {
+                        self.opt_print_success = opt_val;
+                    }
+                }
+                if (self.opt_print_success) try writer.writeAll("success\n");
+                continue;
+            } else if (std.mem.eql(u8, op, "get-info")) {
+                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                    const key = cmd.list[1].atom;
+                    if (std.mem.eql(u8, key, ":name")) {
+                        try writer.writeAll("(:name \"lemma\")\n");
+                    } else if (std.mem.eql(u8, key, ":version")) {
+                        try writer.writeAll("(:version \"0.7.0\")\n");
+                    } else if (std.mem.eql(u8, key, ":all-statistics")) {
+                        try self.writeStats(writer);
+                    } else {
+                        try writer.print("({s} \"supported\")\n", .{key});
+                    }
+                }
+            } else if (std.mem.eql(u8, op, "echo")) {
+                if (cmd.list.len != 2) return error.ParseError;
+                switch (cmd.list[1]) {
+                    .str_lit => |st| {
+                        try writer.writeAll("\"");
+                        for (st) |ch| {
+                            if (ch == '"') try writer.writeAll("\"\"") else try writer.print("{c}", .{ch});
+                        }
+                        try writer.writeAll("\"\n");
+                    },
+                    .atom => |at| try writer.print("{s}\n", .{at}),
+                    .list => return error.ParseError,
+                }
+            } else if (std.mem.eql(u8, op, "reset") or std.mem.eql(u8, op, "reset-assertions")) {
+                try self.resetState();
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "exit")) {
+                if (self.opt_print_success) try writer.writeAll("success\n");
                 break;
             } else if (std.mem.eql(u8, op, "declare-sort")) {
                 if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
                 _ = try self.declareSort(cmd.list[1].atom);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "declare-datatype")) {
                 try self.handleDeclareDatatype(cmd.list[1..]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "declare-datatypes")) {
                 try self.handleDeclareDatatypes(cmd.list[1..]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "declare-const")) {
                 if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
                 const s = try self.parseSort(cmd.list[2]);
                 try self.declareFun(cmd.list[1].atom, &.{}, s);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "declare-fun")) {
                 if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
                 const args_sexpr = cmd.list[2].list;
@@ -406,24 +643,39 @@ pub const SmtLibRunner = struct {
                 for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
                 const ret_sort = try self.parseSort(cmd.list[3]);
                 try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
+                if (self.opt_print_success) try writer.writeAll("success\n");
+            } else if (std.mem.eql(u8, op, "define-fun")) {
+                try self.handleDefineFun(cmd.list[1..]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
+            } else if (std.mem.eql(u8, op, "define-fun-rec")) {
+                try self.handleDefineFunRec(cmd.list[1..]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
+            } else if (std.mem.eql(u8, op, "define-funs-rec")) {
+                try self.handleDefineFunsRec(cmd.list[1..]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "assert")) {
                 if (cmd.list.len != 2) return error.ParseError;
-                var v = try self.evalTerm(cmd.list[1]);
-                defer v.deinit(self.allocator);
-                if (v != .bool_) return error.TypeMismatch;
-                try self.smt.assertLit(v.bool_);
+                try self.handleAssert(cmd.list[1]);
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "push")) {
                 var n: usize = 1;
                 if (cmd.list.len == 2 and cmd.list[1] == .atom) {
                     n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
                 }
                 for (0..n) |_| try self.smt.push();
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "pop")) {
                 var n: usize = 1;
                 if (cmd.list.len == 2 and cmd.list[1] == .atom) {
                     n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
                 }
                 for (0..n) |_| try self.smt.pop();
+                const cur_depth = self.smt.sat.scope_lits.items.len;
+                while (self.named_assertions.items.len > 0 and self.named_assertions.items[self.named_assertions.items.len - 1].scope_depth > cur_depth) {
+                    const popped = self.named_assertions.pop().?;
+                    self.allocator.free(popped.name);
+                }
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "assert-soft")) {
                 if (cmd.list.len < 2) return error.ParseError;
                 const lit = try self.evalBool(cmd.list[1]);
@@ -435,6 +687,7 @@ pub const SmtLibRunner = struct {
                     }
                 }
                 if (weight > 0) try self.soft_clauses.append(self.allocator, .{ .lit = lit, .weight = weight });
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "minimize") or std.mem.eql(u8, op, "maximize")) {
                 if (cmd.list.len != 2) return error.ParseError;
                 var li = try self.evalInt(cmd.list[1]);
@@ -443,14 +696,31 @@ pub const SmtLibRunner = struct {
                 const copy = try self.allocator.dupe(lia_mod.Term, li.terms.items);
                 errdefer self.allocator.free(copy);
                 try self.objectives.append(self.allocator, .{ .direction = dir, .terms = copy, .constant = li.constant });
+                if (self.opt_print_success) try writer.writeAll("success\n");
             } else if (std.mem.eql(u8, op, "check-sat")) {
-                const res = try self.runCheckSatOrOptimize();
+                const res = try self.runCheckSatOrOptimize(&.{});
                 self.last_result = res;
                 switch (res) {
                     .sat => try writer.writeAll("sat\n"),
                     .unsat => try writer.writeAll("unsat\n"),
                     .unknown => try writer.writeAll("unknown\n"),
                 }
+            } else if (std.mem.eql(u8, op, "check-sat-assuming")) {
+                if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
+                const res = try self.handleCheckSatAssuming(cmd.list[1].list);
+                self.last_result = res;
+                switch (res) {
+                    .sat => try writer.writeAll("sat\n"),
+                    .unsat => try writer.writeAll("unsat\n"),
+                    .unknown => try writer.writeAll("unknown\n"),
+                }
+            } else if (std.mem.eql(u8, op, "get-unsat-core")) {
+                try self.writeUnsatCore(writer);
+            } else if (std.mem.eql(u8, op, "get-value")) {
+                if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
+                try self.writeGetValue(cmd.list[1].list, writer);
+            } else if (std.mem.eql(u8, op, "get-proof")) {
+                try self.writeProof(writer);
             } else if (std.mem.eql(u8, op, "get-objectives")) {
                 try self.writeObjectives(writer);
             } else if (std.mem.eql(u8, op, "get-model")) {
@@ -652,7 +922,7 @@ pub const SmtLibRunner = struct {
             .bool_ => .{ .selector_func_id = sel_fid, .kind = .bool_, .param = 0 },
             .array => |asid| .{ .selector_func_id = sel_fid, .kind = .array, .param = asid },
             .datatype => |dtid| .{ .selector_func_id = sel_fid, .kind = .datatype, .param = dtid },
-            .string, .reglan => .{ .selector_func_id = sel_fid, .kind = .uf, .param = std.math.maxInt(u32) },
+            .string, .reglan, .real => .{ .selector_func_id = sel_fid, .kind = .uf, .param = std.math.maxInt(u32) },
         };
     }
 
@@ -662,7 +932,7 @@ pub const SmtLibRunner = struct {
             .array => |a| a.term,
             .datatype => |d| d.term,
             .string => |st| st,
-            .reglan => return error.UnsupportedTerm,
+            .reglan, .real => return error.UnsupportedTerm,
             .int => |*li| try self.intToEufTerm(li),
             .bv => |bv_val| blk: {
                 const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
@@ -683,7 +953,10 @@ pub const SmtLibRunner = struct {
 
     fn dtFieldTermToVal(self: *SmtLibRunner, term: euf_mod.TermId, ret_sort: Sort) SmtLibError!EvalVal {
         return switch (ret_sort) {
-            .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = term } },
+            .uninterpreted => |sid| blk: {
+                try self.smt.mbqi.registerUfSortTerm(sid, term);
+                break :blk .{ .uf = .{ .sort_id = sid, .term = term } };
+            },
             .datatype => |dt_id| blk: {
                 try self.smt.registerDatatypeTerm(term, dt_id);
                 break :blk .{ .datatype = .{ .sort_id = dt_id, .term = term } };
@@ -719,7 +992,7 @@ pub const SmtLibRunner = struct {
                 _ = try self.smt.registerStringTerm(term);
                 break :blk .{ .string = term };
             },
-            .reglan => error.UnsupportedTerm,
+            .reglan, .real => error.UnsupportedTerm,
         };
     }
 
@@ -740,6 +1013,7 @@ pub const SmtLibRunner = struct {
             .atom => |a| {
                 if (std.mem.eql(u8, a, "Bool")) return .bool_;
                 if (std.mem.eql(u8, a, "Int")) return .int;
+                if (std.mem.eql(u8, a, "Real")) return .real;
                 if (std.mem.eql(u8, a, "String")) return .string;
                 if (std.mem.eql(u8, a, "RegLan")) return .reglan;
                 if (self.dt_sorts.get(a)) |dt_id| return .{ .datatype = dt_id };
@@ -792,7 +1066,14 @@ pub const SmtLibRunner = struct {
                     decl.const_euf_term = et;
                 },
                 .bv => |w| decl.const_bv = try self.smt.bv.bvVar(name_copy, w),
-                .uninterpreted => decl.const_euf_term = try self.smt.mkEufConst(fid),
+                .uninterpreted => |sid| {
+                    const et = try self.smt.mkEufConst(fid);
+                    try self.smt.mbqi.registerUfSortTerm(sid, et);
+                    decl.const_euf_term = et;
+                },
+                .real => {
+                    decl.const_real_var = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+                },
                 .array => |asid| {
                     const et = try self.smt.mkEufConst(fid);
                     try self.smt.registerArrayTerm(et, asid);
@@ -810,6 +1091,17 @@ pub const SmtLibRunner = struct {
                 },
                 .reglan => return error.UnsupportedCommand,
             }
+        } else {
+            var mbqi_ok = sortToMbqiSort(ret_sort) != null;
+            for (arg_sorts) |as| if (sortToMbqiSort(as) == null) {
+                mbqi_ok = false;
+            };
+            if (mbqi_ok) {
+                const ma = try self.allocator.alloc(mbqi_mod.MbqiSort, arg_sorts.len);
+                defer self.allocator.free(ma);
+                for (arg_sorts, 0..) |as, i| ma[i] = sortToMbqiSort(as).?;
+                try self.smt.mbqi.registerFuncSig(fid, ma, sortToMbqiSort(ret_sort).?, self.bool_true_euf);
+            }
         }
 
         const idx = self.fun_list.items.len;
@@ -821,16 +1113,7 @@ pub const SmtLibRunner = struct {
     fn intToEufTerm(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!euf_mod.TermId {
         if (li.euf_term) |et| return et;
         if (li.isConst()) |c| {
-            if (self.int_const_euf.get(c)) |et| return et;
-            const sym = self.smt.newFuncSymbol();
-            const et = try self.smt.mkEufConst(sym);
-            const lv = try self.smt.newIntVar();
-            try self.smt.registerSharedIntTerm(et, lv);
-            // Fix proxy `lv == c` permanently.
-            const eq_lit = try self.smt.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, c);
-            try self.smt.assertLit(eq_lit);
-            try self.int_const_euf.put(self.allocator, c, et);
-            return et;
+            return self.smt.ensureIntConstEufTerm(c);
         }
         // Purify general affine expression `E` into a fresh shared Int proxy variable `p == E`.
         const sym = self.smt.newFuncSymbol();
@@ -879,10 +1162,24 @@ pub const SmtLibRunner = struct {
                     return .{ .bv = try bv_mod.BvBuilder.bvConst(@intCast(width_u16), val) };
                 }
 
-                // Integer numeral.
+                // Decimal real numeral (`3.14`, `0.5`) or integer numeral.
                 if (a.len > 0 and a[0] >= '0' and a[0] <= '9') {
+                    if (std.mem.indexOfScalar(u8, a, '.') != null) {
+                        const fval = std.fmt.parseFloat(f64, a) catch return error.ParseError;
+                        return .{ .real = .{ .constant = fval } };
+                    }
                     const num = std.fmt.parseInt(i128, a, 10) catch return error.ParseError;
                     return .{ .int = .{ .constant = num } };
+                }
+
+                // 0-arity `define-fun` macro!
+                if (self.defined_funs.get(a)) |df_idx| {
+                    return self.evalDefinedFun(df_idx, &.{});
+                }
+
+                // Named assertion label (`(! phi :named sym)`) referenced in `(check-sat-assuming ...)`!
+                if (self.findNamedAssertionLit(a)) |nlit| {
+                    return .{ .bool_ = nlit };
                 }
 
                 // Declared 0-arity constant.
@@ -896,6 +1193,12 @@ pub const SmtLibRunner = struct {
                         errdefer li.deinit(self.allocator);
                         try li.terms.append(self.allocator, .{ .var_id = decl.const_int_var.?, .coeff = 1 });
                         break :blk .{ .int = li };
+                    },
+                    .real => blk: {
+                        var lr: LinearReal = .{};
+                        errdefer lr.deinit(self.allocator);
+                        try lr.terms.append(self.allocator, .{ .var_id = decl.const_real_var.?, .coeff = 1.0 });
+                        break :blk .{ .real = lr };
                     },
                     .bv => .{ .bv = decl.const_bv.? },
                     .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
@@ -934,10 +1237,29 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, op, "exists")) {
                     return self.evalExists(args);
                 }
-                // Annotated term `(! term :named ... :pattern ...)` at ground level
+                // Annotated term `(! term :named sym ...)` at ground level
                 if (std.mem.eql(u8, op, "!")) {
                     if (args.len < 1) return error.ParseError;
-                    return self.evalTerm(args[0]);
+                    var inner = try self.evalTerm(args[0]);
+                    errdefer inner.deinit(self.allocator);
+                    var k: usize = 1;
+                    while (k + 1 < args.len) : (k += 2) {
+                        if (args[k] == .atom and std.mem.eql(u8, args[k].atom, ":named") and args[k + 1] == .atom and inner == .bool_) {
+                            const sel = try self.smt.newBoolVar();
+                            try self.smt.assertClause(&.{ sat.neg(sel), inner.bool_ });
+                            try self.smt.assertClause(&.{ sel, sat.neg(inner.bool_) });
+                            const ncopy = try self.allocator.dupe(u8, args[k + 1].atom);
+                            errdefer self.allocator.free(ncopy);
+                            try self.named_assertions.append(self.allocator, .{
+                                .name = ncopy,
+                                .lit = sel,
+                                .scope_depth = self.smt.sat.scope_lits.items.len,
+                                .tracked_in_core = false,
+                            });
+                            inner.bool_ = sel;
+                        }
+                    }
+                    return inner;
                 }
 
                 // Built-in Theory of Arrays (`select` and `store`) when not shadowed by user `declare-fun`.
@@ -971,7 +1293,8 @@ pub const SmtLibRunner = struct {
                         try evaled.append(self.allocator, .{ .name = binding.list[0].atom, .val = bv });
                     }
                     while (evaled.items.len > 0) {
-                        const b = evaled.orderedRemove(0);
+                        var b = evaled.orderedRemove(0);
+                        errdefer b.val.deinit(self.allocator);
                         try self.let_env.append(self.allocator, .{ .name = b.name, .val = b.val });
                     }
                     return self.evalTerm(args[1]);
@@ -1020,6 +1343,15 @@ pub const SmtLibRunner = struct {
                     defer t.deinit(self.allocator);
                     var e = try self.evalTerm(args[2]);
                     defer e.deinit(self.allocator);
+                    if (t == .real and e == .int) {
+                        const er = try self.intToReal(&e.int);
+                        e.deinit(self.allocator);
+                        e = .{ .real = er };
+                    } else if (t == .int and e == .real) {
+                        const tr = try self.intToReal(&t.int);
+                        t.deinit(self.allocator);
+                        t = .{ .real = tr };
+                    }
                     if (!t.sortOf().eql(e.sortOf())) return error.TypeMismatch;
                     return switch (t) {
                         .bool_ => .{ .bool_ = try self.smt.mkBoolIte(cond, t.bool_, e.bool_) },
@@ -1086,6 +1418,17 @@ pub const SmtLibRunner = struct {
                             try self.smt.assertClause(&.{ cond, eq_e });
                             break :blk .{ .string = res_t };
                         },
+                        .real => blk: {
+                            const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+                            const eq_t = try self.mkNraEqLit(&t.real, rv);
+                            const eq_e = try self.mkNraEqLit(&e.real, rv);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            var lr: LinearReal = .{};
+                            errdefer lr.deinit(self.allocator);
+                            try lr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+                            break :blk .{ .real = lr };
+                        },
                         .reglan => return error.UnsupportedTerm,
                     };
                 }
@@ -1131,71 +1474,64 @@ pub const SmtLibRunner = struct {
                     return .{ .bool_ = acc.? };
                 }
 
-                // LIA arithmetic & comparisons
-                if (std.mem.eql(u8, op, "+")) {
-                    if (args.len == 0) return error.ArityMismatch;
-                    var acc = try self.evalInt(args[0]);
-                    errdefer acc.deinit(self.allocator);
-                    for (args[1..]) |arg| {
-                        var next = try self.evalInt(arg);
-                        defer next.deinit(self.allocator);
-                        try acc.addScaled(self.allocator, &next, 1);
-                    }
-                    return .{ .int = acc };
+                if (std.mem.eql(u8, op, "to_real")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    var iv = try self.evalInt(args[0]);
+                    defer iv.deinit(self.allocator);
+                    return .{ .real = try self.intToReal(&iv) };
                 }
-                if (std.mem.eql(u8, op, "-")) {
-                    if (args.len == 0) return error.ArityMismatch;
-                    if (args.len == 1) {
-                        var a = try self.evalInt(args[0]);
-                        defer a.deinit(self.allocator);
-                        var zero: LinearInt = .{};
-                        errdefer zero.deinit(self.allocator);
-                        try zero.addScaled(self.allocator, &a, -1);
-                        return .{ .int = zero };
+                if (std.mem.eql(u8, op, "/")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    var num = try self.evalAsReal(args[0]);
+                    errdefer num.deinit(self.allocator);
+                    var den = try self.evalAsReal(args[1]);
+                    defer den.deinit(self.allocator);
+                    if (den.isConst()) |dc| {
+                        if (@abs(dc) < 1e-15) return error.UnsupportedTerm;
+                        var out: LinearReal = .{};
+                        errdefer out.deinit(self.allocator);
+                        try out.addScaled(self.allocator, &num, 1.0 / dc);
+                        num.deinit(self.allocator);
+                        return .{ .real = out };
                     }
-                    var acc = try self.evalInt(args[0]);
-                    errdefer acc.deinit(self.allocator);
-                    for (args[1..]) |arg| {
-                        var next = try self.evalInt(arg);
-                        defer next.deinit(self.allocator);
-                        try acc.addScaled(self.allocator, &next, -1);
-                    }
-                    return .{ .int = acc };
+                    // General symbolic division `q = num / den` <=> `q * den == num`!
+                    const qv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+                    const dv = try self.realToVar(&den);
+                    const pv = try self.internNraProd(qv, dv);
+                    var diff = try num.clone(self.allocator);
+                    defer diff.deinit(self.allocator);
+                    try diff.terms.append(self.allocator, .{ .var_id = pv, .coeff = -1.0 });
+                    try self.nra_solver.addEq(diff.terms.items, -diff.constant);
+                    num.deinit(self.allocator);
+                    var out_q: LinearReal = .{};
+                    errdefer out_q.deinit(self.allocator);
+                    try out_q.terms.append(self.allocator, .{ .var_id = qv, .coeff = 1.0 });
+                    return .{ .real = out_q };
                 }
-                if (std.mem.eql(u8, op, "*")) {
-                    if (args.len < 2) return error.ArityMismatch;
-                    var acc = try self.evalInt(args[0]);
-                    errdefer acc.deinit(self.allocator);
-                    for (args[1..]) |arg| {
-                        var next = try self.evalInt(arg);
-                        defer next.deinit(self.allocator);
-                        if (acc.isConst()) |c| {
-                            var res: LinearInt = .{};
-                            errdefer res.deinit(self.allocator);
-                            try res.addScaled(self.allocator, &next, c);
-                            acc.deinit(self.allocator);
-                            acc = res;
-                        } else if (next.isConst()) |c| {
-                            var res: LinearInt = .{};
-                            errdefer res.deinit(self.allocator);
-                            try res.addScaled(self.allocator, &acc, c);
-                            acc.deinit(self.allocator);
-                            acc = res;
-                        } else {
-                            return error.NonLinearInt;
-                        }
-                    }
-                    return .{ .int = acc };
+
+                // LIA & QF_NRA arithmetic & comparisons
+                if (std.mem.eql(u8, op, "+") or std.mem.eql(u8, op, "-") or std.mem.eql(u8, op, "*")) {
+                    return self.evalArithOp(op, args);
                 }
                 if (std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, "<") or
                     std.mem.eql(u8, op, ">=") or std.mem.eql(u8, op, ">"))
                 {
                     if (args.len != 2) return error.ArityMismatch;
-                    var a = try self.evalInt(args[0]);
+                    var va = try self.evalTerm(args[0]);
+                    defer va.deinit(self.allocator);
+                    var vb = try self.evalTerm(args[1]);
+                    defer vb.deinit(self.allocator);
+                    if (va == .real or vb == .real) {
+                        var ra = if (va == .real) try va.real.clone(self.allocator) else if (va == .int) try self.intToReal(&va.int) else return error.TypeMismatch;
+                        defer ra.deinit(self.allocator);
+                        var rb = if (vb == .real) try vb.real.clone(self.allocator) else if (vb == .int) try self.intToReal(&vb.int) else return error.TypeMismatch;
+                        defer rb.deinit(self.allocator);
+                        return .{ .bool_ = try self.evalRealCmp(op, &ra, &rb) };
+                    }
+                    if (va != .int or vb != .int) return error.TypeMismatch;
+                    var a = try va.int.clone(self.allocator);
                     defer a.deinit(self.allocator);
-                    var b = try self.evalInt(args[1]);
-                    defer b.deinit(self.allocator);
-                    try a.addScaled(self.allocator, &b, -1); // diff = a - b
+                    try a.addScaled(self.allocator, &vb.int, -1); // diff = a - b
                     const rhs = expr.checkedSub(0, a.constant) orelse return error.Overflow;
                     const lit = if (std.mem.eql(u8, op, "<="))
                         try self.smt.mkLiaLe(a.terms.items, rhs)
@@ -1213,6 +1549,11 @@ pub const SmtLibRunner = struct {
 
                 // QF_BV operators
                 if (try self.tryEvalBvOp(op, args)) |bv_eval| return bv_eval;
+
+                // User-defined macro (`define-fun`)
+                if (self.defined_funs.get(op)) |df_idx| {
+                    return self.evalDefinedFun(df_idx, args);
+                }
 
                 // Uninterpreted function application
                 if (self.funs.get(op)) |fidx| {
@@ -1250,7 +1591,18 @@ pub const SmtLibRunner = struct {
                     break :blk .{ .int = li };
                 },
                 .bv => |w| .{ .bv = try self.smt.bv.bvFresh(w) },
-                .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = try self.smt.mkEufConst(self.smt.newFuncSymbol()) } },
+                .uninterpreted => |sid| blk: {
+                    const t = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                    try self.smt.mbqi.registerUfSortTerm(sid, t);
+                    break :blk .{ .uf = .{ .sort_id = sid, .term = t } };
+                },
+                .real => blk: {
+                    const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+                    var lr: LinearReal = .{};
+                    errdefer lr.deinit(self.allocator);
+                    try lr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+                    break :blk .{ .real = lr };
+                },
                 .array => |asid| blk: {
                     const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
                     try self.smt.registerArrayTerm(et, asid);
@@ -1270,15 +1622,31 @@ pub const SmtLibRunner = struct {
         return self.evalTerm(args[1]);
     }
 
+    fn sortToMbqiSort(s: Sort) ?mbqi_mod.MbqiSort {
+        return switch (s) {
+            .bool_ => .bool_,
+            .int => .int,
+            .bv => |w| .{ .bv = w },
+            .uninterpreted => |sid| .{ .uninterpreted = sid },
+            else => null,
+        };
+    }
+
     fn evalForall(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
         if (args.len != 2 or args[0] != .list) return error.ParseError;
         const binders = args[0].list;
         var bvar_names: std.ArrayList([]const u8) = .empty;
         defer bvar_names.deinit(self.allocator);
+        var bvar_sorts: std.ArrayList(Sort) = .empty;
+        defer bvar_sorts.deinit(self.allocator);
+
+        var all_mbqi = true;
         for (binders) |b| {
             if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
-            _ = try self.parseSort(b.list[1]);
+            const bs = try self.parseSort(b.list[1]);
+            if (sortToMbqiSort(bs) == null) all_mbqi = false;
             try bvar_names.append(self.allocator, b.list[0].atom);
+            try bvar_sorts.append(self.allocator, bs);
         }
 
         // Extract optional `(! body :pattern ((trig1 ...)))` annotations.
@@ -1302,9 +1670,35 @@ pub const SmtLibRunner = struct {
             }
         }
 
-        const pat_body = try self.buildPatFormula(body_sexpr, bvar_names.items);
         const guard_lit = try self.smt.newBoolVar();
-        try self.smt.quant.addAxiom(guard_lit, @intCast(bvar_names.items.len), explicit_trigs.items, pat_body);
+
+        var registered_any = false;
+        // 1. Register fast E-matching trigger axiom if body is EUF-pattern-compatible!
+        const pat_opt: ?quant_mod.PatFormulaId = self.buildPatFormula(body_sexpr, bvar_names.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (pat_opt) |pat_body| {
+            try self.smt.quant.addAxiom(guard_lit, @intCast(bvar_names.items.len), explicit_trigs.items, pat_body);
+            registered_any = true;
+        }
+
+        // 2. Register Z3-grade MBQI axiom for model evaluation, counterexample instantiation, and SAT proofs!
+        if (all_mbqi) {
+            const mbqi_sorts = try self.allocator.alloc(mbqi_mod.MbqiSort, bvar_sorts.items.len);
+            defer self.allocator.free(mbqi_sorts);
+            for (bvar_sorts.items, 0..) |bs, i| mbqi_sorts[i] = sortToMbqiSort(bs).?;
+            const mbqi_opt: ?mbqi_mod.MbqiTermId = self.buildMbqiTerm(body_sexpr, bvar_names.items, mbqi_sorts, .bool_) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => if (registered_any) null else return err,
+            };
+            if (mbqi_opt) |mbqi_body| {
+                try self.smt.mbqi.addAxiom(guard_lit, mbqi_sorts, mbqi_body);
+                registered_any = true;
+            }
+        }
+
+        if (!registered_any) return error.UnsupportedTerm;
         return .{ .bool_ = guard_lit };
     }
 
@@ -1819,6 +2213,16 @@ pub const SmtLibRunner = struct {
     }
 
     fn evalEqPair(self: *SmtLibRunner, a: *const EvalVal, b: *const EvalVal) SmtLibError!sat.Lit {
+        if (a.* == .real and b.* == .int) {
+            var br = try self.intToReal(&b.int);
+            defer br.deinit(self.allocator);
+            return self.evalRealEq(&a.real, &br);
+        }
+        if (a.* == .int and b.* == .real) {
+            var ar = try self.intToReal(&a.int);
+            defer ar.deinit(self.allocator);
+            return self.evalRealEq(&ar, &b.real);
+        }
         if (!a.sortOf().eql(b.sortOf())) return error.TypeMismatch;
         return switch (a.*) {
             .bool_ => |la| try self.smt.mkIff(la, b.bool_),
@@ -1827,6 +2231,7 @@ pub const SmtLibRunner = struct {
             .datatype => |da| try self.smt.mkEufEq(da.term, b.datatype.term),
             .string => |sa| try self.smt.mkEufEq(sa, b.string),
             .reglan => error.UnsupportedTerm,
+            .real => |*ra| try self.evalRealEq(ra, &b.real),
             .bv => |ba| try self.smt.blastBvPred(try self.smt.bv.bvEq(ba, b.bv)),
             .int => |*ia| blk: {
                 var diff = try ia.clone(self.allocator);
@@ -1868,12 +2273,762 @@ pub const SmtLibRunner = struct {
         return v.bv;
     }
 
-    fn runCheckSatOrOptimize(self: *SmtLibRunner) SmtLibError!smt_mod.SolveResult {
+    fn findNamedAssertionLit(self: *const SmtLibRunner, name: []const u8) ?sat.Lit {
+        var i = self.named_assertions.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.named_assertions.items[i].name, name)) {
+                return self.named_assertions.items[i].lit;
+            }
+        }
+        return null;
+    }
+
+    fn handleAssert(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
+        const before_named = self.named_assertions.items.len;
+        var v = try self.evalTerm(body);
+        defer v.deinit(self.allocator);
+        if (v != .bool_) return error.TypeMismatch;
+
+        // If `:produce-unsat-cores true` AND top-level `(! phi :named sym)` created a named selector,
+        // track it as a core assumption instead of permanently fixing the unit literal!
+        if (self.opt_produce_unsat_cores and self.named_assertions.items.len > before_named and
+            body == .list and body.list.len >= 4 and body.list[0] == .atom and std.mem.eql(u8, body.list[0].atom, "!"))
+        {
+            const last_idx = self.named_assertions.items.len - 1;
+            if (self.named_assertions.items[last_idx].lit == v.bool_) {
+                self.named_assertions.items[last_idx].tracked_in_core = true;
+                return;
+            }
+        }
+        try self.smt.assertLit(v.bool_);
+    }
+
+    fn handleDefineFun(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        if (args.len != 4 or args[0] != .atom or args[1] != .list) return error.ParseError;
+        const fname = args[0].atom;
+        const binders = args[1].list;
+        const ret_s = try self.parseSort(args[2]);
+
+        const name_copy = try self.allocator.dupe(u8, fname);
+        errdefer self.allocator.free(name_copy);
+        const pnames = try self.allocator.alloc([]u8, binders.len);
+        var pbuilt: usize = 0;
+        errdefer {
+            for (pnames[0..pbuilt]) |pn| self.allocator.free(pn);
+            self.allocator.free(pnames);
+        }
+        const psorts = try self.allocator.alloc(Sort, binders.len);
+        errdefer self.allocator.free(psorts);
+
+        for (binders, 0..) |b, i| {
+            if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
+            pnames[i] = try self.allocator.dupe(u8, b.list[0].atom);
+            pbuilt = i + 1;
+            psorts[i] = try self.parseSort(b.list[1]);
+        }
+        var body_owned = try OwnedSExpr.fromBorrowed(self.allocator, args[3]);
+        errdefer body_owned.deinit(self.allocator);
+
+        const idx = self.defined_fun_list.items.len;
+        try self.defined_fun_list.append(self.allocator, .{
+            .name = name_copy,
+            .params = pnames,
+            .param_sorts = psorts,
+            .ret_sort = ret_s,
+            .body = body_owned,
+        });
+        errdefer _ = self.defined_fun_list.pop();
+        try self.defined_funs.put(self.allocator, name_copy, idx);
+    }
+
+    fn evalDefinedFun(self: *SmtLibRunner, df_idx: usize, args: []const SExpr) SmtLibError!EvalVal {
+        const df = self.defined_fun_list.items[df_idx];
+        if (args.len != df.params.len) return error.ArityMismatch;
+        const mark = self.let_env.items.len;
+        defer {
+            while (self.let_env.items.len > mark) {
+                var popped = self.let_env.pop().?;
+                popped.val.deinit(self.allocator);
+            }
+        }
+        var evaled: std.ArrayList(struct { name: []const u8, val: EvalVal }) = .empty;
+        defer {
+            for (evaled.items) |*e| e.val.deinit(self.allocator);
+            evaled.deinit(self.allocator);
+        }
+        for (args, 0..) |arg_s, i| {
+            var v = try self.evalTerm(arg_s);
+            errdefer v.deinit(self.allocator);
+            if (df.param_sorts[i] == .real and v == .int) {
+                const rv = try self.intToReal(&v.int);
+                v.deinit(self.allocator);
+                v = .{ .real = rv };
+            }
+            if (!v.sortOf().eql(df.param_sorts[i])) return error.TypeMismatch;
+            try evaled.append(self.allocator, .{ .name = df.params[i], .val = v });
+        }
+        while (evaled.items.len > 0) {
+            var b = evaled.orderedRemove(0);
+            errdefer b.val.deinit(self.allocator);
+            try self.let_env.append(self.allocator, .{ .name = b.name, .val = b.val });
+        }
+        var borrowed = try df.body.toBorrowed(self.allocator);
+        defer borrowed.deinit(self.allocator);
+        var out = try self.evalTerm(borrowed);
+        errdefer out.deinit(self.allocator);
+        if (df.ret_sort == .real and out == .int) {
+            const rv = try self.intToReal(&out.int);
+            out.deinit(self.allocator);
+            out = .{ .real = rv };
+        }
+        return out;
+    }
+
+    /// `(define-fun-rec fname ((x1 S1) ...) Ret body)` -> declares UF `fname` + universal MBQI/E-matching axiom!
+    fn handleDefineFunRec(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        if (args.len != 4 or args[0] != .atom or args[1] != .list) return error.ParseError;
+        const fname = args[0].atom;
+        const binders = args[1].list;
+        const arg_sorts = try self.allocator.alloc(Sort, binders.len);
+        defer self.allocator.free(arg_sorts);
+        for (binders, 0..) |b, i| {
+            if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
+            arg_sorts[i] = try self.parseSort(b.list[1]);
+        }
+        const ret_s = try self.parseSort(args[2]);
+        try self.declareFun(fname, arg_sorts, ret_s);
+        try self.assertRecFunBody(fname, binders, args[3]);
+    }
+
+    /// `(define-funs-rec ((f1 ((x S)) R) ...) (body1 ...))`
+    fn handleDefineFunsRec(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        if (args.len != 2 or args[0] != .list or args[1] != .list) return error.ParseError;
+        const decls = args[0].list;
+        const bodies = args[1].list;
+        if (decls.len != bodies.len) return error.ParseError;
+        for (decls) |d| {
+            if (d != .list or d.list.len != 3 or d.list[0] != .atom or d.list[1] != .list) return error.ParseError;
+            const binders = d.list[1].list;
+            const arg_sorts = try self.allocator.alloc(Sort, binders.len);
+            defer self.allocator.free(arg_sorts);
+            for (binders, 0..) |b, i| {
+                if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
+                arg_sorts[i] = try self.parseSort(b.list[1]);
+            }
+            const ret_s = try self.parseSort(d.list[2]);
+            try self.declareFun(d.list[0].atom, arg_sorts, ret_s);
+        }
+        for (decls, bodies) |d, body| {
+            try self.assertRecFunBody(d.list[0].atom, d.list[1].list, body);
+        }
+    }
+
+    fn assertRecFunBody(self: *SmtLibRunner, fname: []const u8, binders: []const SExpr, body: SExpr) SmtLibError!void {
+        if (binders.len == 0) {
+            const eq_items = try self.allocator.alloc(SExpr, 3);
+            defer self.allocator.free(eq_items);
+            eq_items[0] = .{ .atom = "=" };
+            eq_items[1] = .{ .atom = fname };
+            eq_items[2] = body;
+            const lit = try self.evalBool(.{ .list = eq_items });
+            try self.smt.assertLit(lit);
+            return;
+        }
+        const call_items = try self.allocator.alloc(SExpr, binders.len + 1);
+        defer self.allocator.free(call_items);
+        call_items[0] = .{ .atom = fname };
+        for (binders, 0..) |b, i| call_items[i + 1] = .{ .atom = b.list[0].atom };
+
+        var eq_items = [_]SExpr{ .{ .atom = "=" }, .{ .list = call_items }, body };
+        var trig_inner = [_]SExpr{.{ .list = call_items }};
+        var ann_items = [_]SExpr{ .{ .atom = "!" }, .{ .list = &eq_items }, .{ .atom = ":pattern" }, .{ .list = &trig_inner } };
+        var forall_args = [_]SExpr{ .{ .list = @constCast(binders) }, .{ .list = &ann_items } };
+        var qv = try self.evalForall(&forall_args);
+        defer qv.deinit(self.allocator);
+        try self.smt.assertLit(qv.bool_);
+    }
+
+    // --- MBQI Quantified Body Lowering ---
+
+    fn inferMbqiSort(self: *SmtLibRunner, s: SExpr, bvars: []const []const u8, bsorts: []const mbqi_mod.MbqiSort) SmtLibError!mbqi_mod.MbqiSort {
+        switch (s) {
+            .str_lit => return error.UnsupportedTerm,
+            .atom => |a| {
+                if (std.mem.eql(u8, a, "true") or std.mem.eql(u8, a, "false")) return .bool_;
+                for (bvars, 0..) |bn, i| if (std.mem.eql(u8, bn, a)) return bsorts[i];
+                if (a.len >= 3 and a[0] == '#' and (a[1] == 'x' or a[1] == 'b')) {
+                    const is_hex = a[1] == 'x';
+                    const w: u8 = @intCast(if (is_hex) (a.len - 2) * 4 else (a.len - 2));
+                    return .{ .bv = w };
+                }
+                if (a.len > 0 and a[0] >= '0' and a[0] <= '9') return .int;
+                var idx = self.let_env.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    if (std.mem.eql(u8, self.let_env.items[idx].name, a)) {
+                        return sortToMbqiSort(self.let_env.items[idx].val.sortOf()) orelse error.UnsupportedTerm;
+                    }
+                }
+                if (self.funs.get(a)) |fidx| {
+                    return sortToMbqiSort(self.fun_list.items[fidx].ret_sort) orelse error.UnsupportedTerm;
+                }
+                return error.UnknownSymbol;
+            },
+            .list => |items| {
+                if (items.len == 0) return error.ParseError;
+                if (items[0] == .atom and std.mem.eql(u8, items[0].atom, "_")) {
+                    if (items.len == 3 and items[2] == .atom) {
+                        const w = std.fmt.parseInt(u8, items[2].atom, 10) catch return error.ParseError;
+                        return .{ .bv = w };
+                    }
+                    return error.UnsupportedTerm;
+                }
+                if (items[0] != .atom) return error.UnsupportedTerm;
+                const op = items[0].atom;
+                if (std.mem.eql(u8, op, "!") and items.len >= 2) return self.inferMbqiSort(items[1], bvars, bsorts);
+                if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct") or
+                    std.mem.eql(u8, op, "not") or std.mem.eql(u8, op, "and") or
+                    std.mem.eql(u8, op, "or") or std.mem.eql(u8, op, "=>") or
+                    std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, "<") or
+                    std.mem.eql(u8, op, ">=") or std.mem.eql(u8, op, ">") or
+                    std.mem.eql(u8, op, "bvult")) return .bool_;
+                if (std.mem.eql(u8, op, "+") or std.mem.eql(u8, op, "-") or std.mem.eql(u8, op, "*")) return .int;
+                if (std.mem.eql(u8, op, "bvadd") and items.len == 3) return self.inferMbqiSort(items[1], bvars, bsorts);
+                if (std.mem.eql(u8, op, "ite") and items.len == 4) return self.inferMbqiSort(items[2], bvars, bsorts);
+                if (self.funs.get(op)) |fidx| {
+                    return sortToMbqiSort(self.fun_list.items[fidx].ret_sort) orelse error.UnsupportedTerm;
+                }
+                return error.UnsupportedTerm;
+            },
+        }
+    }
+
+    fn buildMbqiTerm(
+        self: *SmtLibRunner,
+        s: SExpr,
+        bvars: []const []const u8,
+        bsorts: []const mbqi_mod.MbqiSort,
+        expected_opt: ?mbqi_mod.MbqiSort,
+    ) SmtLibError!mbqi_mod.MbqiTermId {
+        _ = expected_opt;
+        switch (s) {
+            .str_lit => return error.UnsupportedTerm,
+            .atom => |a| {
+                if (std.mem.eql(u8, a, "true")) return self.smt.mbqi.addTerm(.{ .bool_const = true });
+                if (std.mem.eql(u8, a, "false")) return self.smt.mbqi.addTerm(.{ .bool_const = false });
+                for (bvars, 0..) |bn, idx| {
+                    if (std.mem.eql(u8, bn, a)) return self.smt.mbqi.addTerm(.{ .bvar = @intCast(idx) });
+                }
+                if (a.len >= 3 and a[0] == '#' and (a[1] == 'x' or a[1] == 'b')) {
+                    const is_hex = a[1] == 'x';
+                    const digits = a[2..];
+                    const w: u8 = @intCast(if (is_hex) digits.len * 4 else digits.len);
+                    const val = std.fmt.parseInt(u64, digits, if (is_hex) 16 else 2) catch return error.ParseError;
+                    return self.smt.mbqi.addTerm(.{ .bv_const = .{ .width = w, .val = val } });
+                }
+                if (a.len > 0 and a[0] >= '0' and a[0] <= '9') {
+                    const num = std.fmt.parseInt(i128, a, 10) catch return error.ParseError;
+                    return self.smt.mbqi.addTerm(.{ .int_const = num });
+                }
+                var v = try self.evalTerm(s);
+                defer v.deinit(self.allocator);
+                return switch (v) {
+                    .bool_ => |l| self.smt.mbqi.addTerm(.{ .ground_bool = l }),
+                    .bv => |b| self.smt.mbqi.addTerm(.{ .ground_bv = b }),
+                    .uf => |u| self.smt.mbqi.addTerm(.{ .ground_uf = .{ .sort_id = u.sort_id, .term = u.term } }),
+                    .int => |*li| blk: {
+                        if (li.isConst()) |c| break :blk try self.smt.mbqi.addTerm(.{ .int_const = c });
+                        if (li.terms.items.len == 1 and li.terms.items[0].coeff == 1 and li.constant == 0) {
+                            break :blk try self.smt.mbqi.addTerm(.{ .ground_int = li.terms.items[0].var_id });
+                        }
+                        const pv = try self.intToLiaVar(s);
+                        break :blk try self.smt.mbqi.addTerm(.{ .ground_int = pv });
+                    },
+                    else => error.UnsupportedTerm,
+                };
+            },
+            .list => |items| {
+                if (items.len == 0) return error.ParseError;
+                if (items[0] == .atom and std.mem.eql(u8, items[0].atom, "_")) {
+                    if (items.len == 3 and items[1] == .atom and items[2] == .atom and std.mem.startsWith(u8, items[1].atom, "bv")) {
+                        const val = std.fmt.parseInt(u64, items[1].atom[2..], 10) catch return error.ParseError;
+                        const w = std.fmt.parseInt(u8, items[2].atom, 10) catch return error.ParseError;
+                        return self.smt.mbqi.addTerm(.{ .bv_const = .{ .width = w, .val = val } });
+                    }
+                    return error.UnsupportedTerm;
+                }
+                if (items[0] != .atom) return error.UnsupportedTerm;
+                const op = items[0].atom;
+                const args = items[1..];
+
+                if (std.mem.eql(u8, op, "!")) {
+                    if (args.len < 1) return error.ParseError;
+                    return self.buildMbqiTerm(args[0], bvars, bsorts, null);
+                }
+                if (std.mem.eql(u8, op, "not")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .not_ = try self.buildMbqiTerm(args[0], bvars, bsorts, .bool_) });
+                }
+                if (std.mem.eql(u8, op, "and")) {
+                    if (args.len == 0) return self.smt.mbqi.addTerm(.{ .bool_const = true });
+                    var acc = try self.buildMbqiTerm(args[0], bvars, bsorts, .bool_);
+                    for (args[1..]) |a| acc = try self.smt.mbqi.addTerm(.{ .and_ = .{ .lhs = acc, .rhs = try self.buildMbqiTerm(a, bvars, bsorts, .bool_) } });
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "or")) {
+                    if (args.len == 0) return self.smt.mbqi.addTerm(.{ .bool_const = false });
+                    var acc = try self.buildMbqiTerm(args[0], bvars, bsorts, .bool_);
+                    for (args[1..]) |a| acc = try self.smt.mbqi.addTerm(.{ .or_ = .{ .lhs = acc, .rhs = try self.buildMbqiTerm(a, bvars, bsorts, .bool_) } });
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "=>")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.buildMbqiTerm(args[args.len - 1], bvars, bsorts, .bool_);
+                    var i = args.len - 1;
+                    while (i > 0) {
+                        i -= 1;
+                        acc = try self.smt.mbqi.addTerm(.{ .implies = .{ .lhs = try self.buildMbqiTerm(args[i], bvars, bsorts, .bool_), .rhs = acc } });
+                    }
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "=")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    const srt = try self.inferMbqiSort(args[0], bvars, bsorts);
+                    const la = try self.buildMbqiTerm(args[0], bvars, bsorts, srt);
+                    const rb = try self.buildMbqiTerm(args[1], bvars, bsorts, srt);
+                    return self.smt.mbqi.addTerm(.{ .eq = .{ .lhs = la, .rhs = rb, .sort = srt } });
+                }
+                if (std.mem.eql(u8, op, "distinct")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    const srt = try self.inferMbqiSort(args[0], bvars, bsorts);
+                    var tids = try self.allocator.alloc(mbqi_mod.MbqiTermId, args.len);
+                    defer self.allocator.free(tids);
+                    for (args, 0..) |a, i| tids[i] = try self.buildMbqiTerm(a, bvars, bsorts, srt);
+                    var acc: ?mbqi_mod.MbqiTermId = null;
+                    for (0..tids.len) |i| {
+                        for (i + 1..tids.len) |j| {
+                            const neq = try self.smt.mbqi.addTerm(.{ .neq = .{ .lhs = tids[i], .rhs = tids[j], .sort = srt } });
+                            acc = if (acc) |prev| try self.smt.mbqi.addTerm(.{ .and_ = .{ .lhs = prev, .rhs = neq } }) else neq;
+                        }
+                    }
+                    return acc.?;
+                }
+                if (std.mem.eql(u8, op, "ite")) {
+                    if (args.len != 3) return error.ArityMismatch;
+                    const srt = try self.inferMbqiSort(args[1], bvars, bsorts);
+                    const c = try self.buildMbqiTerm(args[0], bvars, bsorts, .bool_);
+                    const tv = try self.buildMbqiTerm(args[1], bvars, bsorts, srt);
+                    const ev = try self.buildMbqiTerm(args[2], bvars, bsorts, srt);
+                    return self.smt.mbqi.addTerm(.{ .ite = .{ .cond = c, .t = tv, .e = ev, .sort = srt } });
+                }
+                if (std.mem.eql(u8, op, "+")) {
+                    if (args.len == 0) return error.ArityMismatch;
+                    var acc = try self.buildMbqiTerm(args[0], bvars, bsorts, .int);
+                    for (args[1..]) |a| acc = try self.smt.mbqi.addTerm(.{ .int_add = .{ .lhs = acc, .rhs = try self.buildMbqiTerm(a, bvars, bsorts, .int) } });
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "-")) {
+                    if (args.len == 0) return error.ArityMismatch;
+                    if (args.len == 1) {
+                        const a = try self.buildMbqiTerm(args[0], bvars, bsorts, .int);
+                        return self.smt.mbqi.addTerm(.{ .int_scale = .{ .coeff = -1, .inner = a } });
+                    }
+                    var acc = try self.buildMbqiTerm(args[0], bvars, bsorts, .int);
+                    for (args[1..]) |a| acc = try self.smt.mbqi.addTerm(.{ .int_sub = .{ .lhs = acc, .rhs = try self.buildMbqiTerm(a, bvars, bsorts, .int) } });
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "*")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.buildMbqiTerm(args[0], bvars, bsorts, .int);
+                    for (args[1..]) |a| acc = try self.smt.mbqi.addTerm(.{ .int_mul = .{ .lhs = acc, .rhs = try self.buildMbqiTerm(a, bvars, bsorts, .int) } });
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "<=")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .int_le = .{ .lhs = try self.buildMbqiTerm(args[0], bvars, bsorts, .int), .rhs = try self.buildMbqiTerm(args[1], bvars, bsorts, .int) } });
+                }
+                if (std.mem.eql(u8, op, "<")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .int_lt = .{ .lhs = try self.buildMbqiTerm(args[0], bvars, bsorts, .int), .rhs = try self.buildMbqiTerm(args[1], bvars, bsorts, .int) } });
+                }
+                if (std.mem.eql(u8, op, ">=")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .int_le = .{ .lhs = try self.buildMbqiTerm(args[1], bvars, bsorts, .int), .rhs = try self.buildMbqiTerm(args[0], bvars, bsorts, .int) } });
+                }
+                if (std.mem.eql(u8, op, ">")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .int_lt = .{ .lhs = try self.buildMbqiTerm(args[1], bvars, bsorts, .int), .rhs = try self.buildMbqiTerm(args[0], bvars, bsorts, .int) } });
+                }
+                if (std.mem.eql(u8, op, "bvadd")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    const srt = try self.inferMbqiSort(args[0], bvars, bsorts);
+                    if (srt != .bv) return error.TypeMismatch;
+                    return self.smt.mbqi.addTerm(.{ .bv_add = .{
+                        .lhs = try self.buildMbqiTerm(args[0], bvars, bsorts, srt),
+                        .rhs = try self.buildMbqiTerm(args[1], bvars, bsorts, srt),
+                        .width = srt.bv,
+                    } });
+                }
+                if (std.mem.eql(u8, op, "bvult")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.mbqi.addTerm(.{ .bv_ult = .{
+                        .lhs = try self.buildMbqiTerm(args[0], bvars, bsorts, null),
+                        .rhs = try self.buildMbqiTerm(args[1], bvars, bsorts, null),
+                    } });
+                }
+                if (self.funs.get(op)) |fidx| {
+                    const decl = self.fun_list.items[fidx];
+                    if (args.len != decl.arg_sorts.len) return error.ArityMismatch;
+                    const ret_ms = sortToMbqiSort(decl.ret_sort) orelse return error.UnsupportedTerm;
+                    var margs = try self.allocator.alloc(mbqi_mod.MbqiTermId, args.len);
+                    defer self.allocator.free(margs);
+                    for (args, 0..) |a, i| {
+                        const ams = sortToMbqiSort(decl.arg_sorts[i]) orelse return error.UnsupportedTerm;
+                        margs[i] = try self.buildMbqiTerm(a, bvars, bsorts, ams);
+                    }
+                    return self.smt.mbqi.mkUfApp(decl.func_id, ret_ms, margs);
+                }
+                return error.UnsupportedTerm;
+            },
+        }
+    }
+
+    // --- Real / QF_NRA Helpers ---
+
+    fn intToReal(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!LinearReal {
+        _ = self;
+        if (li.isConst()) |c| {
+            return .{ .constant = @floatFromInt(c) };
+        }
+        return error.TypeMismatch;
+    }
+
+    fn evalAsReal(self: *SmtLibRunner, s: SExpr) SmtLibError!LinearReal {
+        var v = try self.evalTerm(s);
+        if (v == .real) return v.real;
+        defer v.deinit(self.allocator);
+        if (v == .int) return self.intToReal(&v.int);
+        return error.TypeMismatch;
+    }
+
+    fn realToVar(self: *SmtLibRunner, lr: *const LinearReal) SmtLibError!u32 {
+        if (lr.terms.items.len == 1 and @abs(lr.terms.items[0].coeff - 1.0) < 1e-15 and @abs(lr.constant) < 1e-15) {
+            return lr.terms.items[0].var_id;
+        }
+        const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+        var eq_t: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
+        defer eq_t.deinit(self.allocator);
+        try eq_t.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+        for (lr.terms.items) |t| try eq_t.append(self.allocator, .{ .var_id = t.var_id, .coeff = -t.coeff });
+        try self.nra_solver.addEq(eq_t.items, lr.constant);
+        return rv;
+    }
+
+    fn internNraProd(self: *SmtLibRunner, a: u32, b: u32) Allocator.Error!u32 {
+        const lo_v = @min(a, b);
+        const hi_v = @max(a, b);
+        const key = (@as(u64, lo_v) << 32) | @as(u64, hi_v);
+        if (self.nra_prod_cache.get(key)) |existing| return existing;
+        const pv = try self.nra_solver.addProduct(lo_v, hi_v);
+        try self.nra_prod_cache.put(self.allocator, key, pv);
+        return pv;
+    }
+
+    fn evalArithOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!EvalVal {
+        if (args.len == 0) return error.ArityMismatch;
+        var vals = try self.allocator.alloc(EvalVal, args.len);
+        var built: usize = 0;
+        defer {
+            for (vals[0..built]) |*v| v.deinit(self.allocator);
+            self.allocator.free(vals);
+        }
+        var any_real = false;
+        for (args, 0..) |a, i| {
+            vals[i] = try self.evalTerm(a);
+            built = i + 1;
+            if (vals[i] == .real) any_real = true;
+        }
+
+        if (any_real) {
+            if (std.mem.eql(u8, op, "+")) {
+                var acc: LinearReal = .{};
+                errdefer acc.deinit(self.allocator);
+                for (vals) |*v| {
+                    var rv = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
+                    defer rv.deinit(self.allocator);
+                    try acc.addScaled(self.allocator, &rv, 1.0);
+                }
+                return .{ .real = acc };
+            }
+            if (std.mem.eql(u8, op, "-")) {
+                if (vals.len == 1) {
+                    var a = if (vals[0] == .real) try vals[0].real.clone(self.allocator) else if (vals[0] == .int) try self.intToReal(&vals[0].int) else return error.TypeMismatch;
+                    defer a.deinit(self.allocator);
+                    var out: LinearReal = .{};
+                    errdefer out.deinit(self.allocator);
+                    try out.addScaled(self.allocator, &a, -1.0);
+                    return .{ .real = out };
+                }
+                var acc = if (vals[0] == .real) try vals[0].real.clone(self.allocator) else if (vals[0] == .int) try self.intToReal(&vals[0].int) else return error.TypeMismatch;
+                errdefer acc.deinit(self.allocator);
+                for (vals[1..]) |*v| {
+                    var rv = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
+                    defer rv.deinit(self.allocator);
+                    try acc.addScaled(self.allocator, &rv, -1.0);
+                }
+                return .{ .real = acc };
+            }
+            // `*` over Real (arbitrary degree via bilinear/square variables!)
+            if (vals.len < 2) return error.ArityMismatch;
+            var acc = if (vals[0] == .real) try vals[0].real.clone(self.allocator) else if (vals[0] == .int) try self.intToReal(&vals[0].int) else return error.TypeMismatch;
+            errdefer acc.deinit(self.allocator);
+            for (vals[1..]) |*v| {
+                var nxt = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
+                defer nxt.deinit(self.allocator);
+                if (acc.isConst()) |ca| {
+                    var res: LinearReal = .{};
+                    errdefer res.deinit(self.allocator);
+                    try res.addScaled(self.allocator, &nxt, ca);
+                    acc.deinit(self.allocator);
+                    acc = res;
+                } else if (nxt.isConst()) |cb| {
+                    var res: LinearReal = .{};
+                    errdefer res.deinit(self.allocator);
+                    try res.addScaled(self.allocator, &acc, cb);
+                    acc.deinit(self.allocator);
+                    acc = res;
+                } else {
+                    const va = try self.realToVar(&acc);
+                    const vb = try self.realToVar(&nxt);
+                    const pv = try self.internNraProd(va, vb);
+                    acc.deinit(self.allocator);
+                    acc = .{};
+                    try acc.terms.append(self.allocator, .{ .var_id = pv, .coeff = 1.0 });
+                }
+            }
+            return .{ .real = acc };
+        }
+
+        // Pure Integer LIA path:
+        for (vals) |v| if (v != .int) return error.TypeMismatch;
+        if (std.mem.eql(u8, op, "+")) {
+            var acc = try vals[0].int.clone(self.allocator);
+            errdefer acc.deinit(self.allocator);
+            for (vals[1..]) |*v| try acc.addScaled(self.allocator, &v.int, 1);
+            return .{ .int = acc };
+        }
+        if (std.mem.eql(u8, op, "-")) {
+            if (vals.len == 1) {
+                var zero: LinearInt = .{};
+                errdefer zero.deinit(self.allocator);
+                try zero.addScaled(self.allocator, &vals[0].int, -1);
+                return .{ .int = zero };
+            }
+            var acc = try vals[0].int.clone(self.allocator);
+            errdefer acc.deinit(self.allocator);
+            for (vals[1..]) |*v| try acc.addScaled(self.allocator, &v.int, -1);
+            return .{ .int = acc };
+        }
+        if (vals.len < 2) return error.ArityMismatch;
+        var acc = try vals[0].int.clone(self.allocator);
+        errdefer acc.deinit(self.allocator);
+        for (vals[1..]) |*v| {
+            if (acc.isConst()) |c| {
+                var res: LinearInt = .{};
+                errdefer res.deinit(self.allocator);
+                try res.addScaled(self.allocator, &v.int, c);
+                acc.deinit(self.allocator);
+                acc = res;
+            } else if (v.int.isConst()) |c| {
+                var res: LinearInt = .{};
+                errdefer res.deinit(self.allocator);
+                try res.addScaled(self.allocator, &acc, c);
+                acc.deinit(self.allocator);
+                acc = res;
+            } else {
+                return error.NonLinearInt;
+            }
+        }
+        return .{ .int = acc };
+    }
+
+    fn mkNraAtom(self: *SmtLibRunner, terms: []const nia_mod.NraSolver.Term, rhs: f64, strict_pos: bool, strict_neg: bool) SmtLibError!sat.Lit {
+        const lit = try self.smt.newBoolVar();
+        const copy = try self.allocator.dupe(nia_mod.NraSolver.Term, terms);
+        errdefer self.allocator.free(copy);
+        try self.nra_atoms.append(self.allocator, .{
+            .pos_lit = lit,
+            .terms = copy,
+            .rhs = rhs,
+            .strict_pos = strict_pos,
+            .strict_neg = strict_neg,
+        });
+        return lit;
+    }
+
+    fn mkNraEqLit(self: *SmtLibRunner, lr: *const LinearReal, rv: u32) SmtLibError!sat.Lit {
+        var vr: LinearReal = .{};
+        defer vr.deinit(self.allocator);
+        try vr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+        return self.evalRealEq(lr, &vr);
+    }
+
+    fn evalRealEq(self: *SmtLibRunner, a: *const LinearReal, b: *const LinearReal) SmtLibError!sat.Lit {
+        const le = try self.evalRealCmp("<=", a, b);
+        const ge = try self.evalRealCmp(">=", a, b);
+        return self.smt.mkAnd(le, ge);
+    }
+
+    fn evalRealCmp(self: *SmtLibRunner, op: []const u8, a: *const LinearReal, b: *const LinearReal) SmtLibError!sat.Lit {
+        var diff = try a.clone(self.allocator);
+        defer diff.deinit(self.allocator);
+        try diff.addScaled(self.allocator, b, -1.0); // a - b
+        if (std.mem.eql(u8, op, "<=")) {
+            return self.mkNraAtom(diff.terms.items, -diff.constant, false, true);
+        }
+        if (std.mem.eql(u8, op, "<")) {
+            return self.mkNraAtom(diff.terms.items, -diff.constant, true, false);
+        }
+        if (std.mem.eql(u8, op, ">=")) {
+            var neg_d: LinearReal = .{};
+            defer neg_d.deinit(self.allocator);
+            try neg_d.addScaled(self.allocator, &diff, -1.0);
+            return self.mkNraAtom(neg_d.terms.items, -neg_d.constant, false, true);
+        }
+        var neg_d: LinearReal = .{};
+        defer neg_d.deinit(self.allocator);
+        try neg_d.addScaled(self.allocator, &diff, -1.0);
+        return self.mkNraAtom(neg_d.terms.items, -neg_d.constant, true, false);
+    }
+
+    // --- `check-sat`, `check-sat-assuming`, Portfolio, QF_NRA, & UNSAT Core ---
+
+    fn handleCheckSatAssuming(self: *SmtLibRunner, items: []const SExpr) SmtLibError!smt_mod.SolveResult {
+        const LabelPair = struct { name: []u8, lit: sat.Lit };
+        var pairs: std.ArrayList(LabelPair) = .empty;
+        defer {
+            for (pairs.items) |p| self.allocator.free(p.name);
+            pairs.deinit(self.allocator);
+        }
+        var assumps: std.ArrayList(sat.Lit) = .empty;
+        defer assumps.deinit(self.allocator);
+
+        for (items) |it| {
+            var label_buf: std.ArrayList(u8) = .empty;
+            errdefer label_buf.deinit(self.allocator);
+            var lw = ListWriter{ .allocator = self.allocator, .list = &label_buf };
+            try writeSExpr(&lw, it);
+            const label = try label_buf.toOwnedSlice(self.allocator);
+            errdefer self.allocator.free(label);
+
+            const lit = try self.evalBool(it);
+            // Fresh assumption selector if `lit` could alias an existing literal, or direct if pure variable!
+            try assumps.append(self.allocator, lit);
+            try pairs.append(self.allocator, .{ .name = label, .lit = lit });
+        }
+
+        const res = try self.runCheckSatOrOptimize(assumps.items);
+        if (res == .unsat) {
+            // Augment `last_unsat_core_names` with any `check-sat-assuming` assumptions in `sat.unsatCore()`!
+            const raw_core = self.smt.sat.unsatCore();
+            for (pairs.items) |p| {
+                var in_core = false;
+                for (raw_core) |cl| if (cl == p.lit) {
+                    in_core = true;
+                    break;
+                };
+                if (in_core or raw_core.len == 0) {
+                    var already = false;
+                    for (self.last_unsat_core_names.items) |ex| if (std.mem.eql(u8, ex, p.name)) {
+                        already = true;
+                        break;
+                    };
+                    if (!already) {
+                        const c = try self.allocator.dupe(u8, p.name);
+                        try self.last_unsat_core_names.append(self.allocator, c);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    fn canUsePurePortfolio(self: *const SmtLibRunner, extra_assumps: []const sat.Lit) bool {
+        if (self.portfolio_threads <= 1 or extra_assumps.len > 0) return false;
+        if (self.opt_produce_proofs or self.opt_produce_unsat_cores) return false;
+        if (self.smt.euf.app_terms.items.len > 0) return false;
+        if (self.smt.lia_atoms.items.len > 0 or self.smt.shared_int_terms.items.len > 0) return false;
+        if (self.smt.quant.hasAxioms() or self.smt.mbqi.hasAxioms()) return false;
+        if (self.smt.strings.hasStrings() or self.smt.datatypes.hasDatatypes()) return false;
+        if (self.nra_solver.vars.items.len > 0) return false;
+        return true;
+    }
+
+    fn runPortfolioCheckSat(self: *SmtLibRunner) SmtLibError!smt_mod.SolveResult {
+        try self.smt.syncVarTables();
+        if (self.smt.sat.unsat_at_root) return .unsat;
+        self.smt.sat.backtrack(0);
+
+        var cnf = portfolio_mod.CnfFormula.init(self.allocator);
+        defer cnf.deinit();
+        cnf.num_vars = @intCast(self.smt.sat.varCount());
+        // Root unit literals on level-0 trail:
+        for (self.smt.sat.trail.items) |ulit| {
+            try cnf.addClause(&.{ulit});
+        }
+        // Active original & learned clauses:
+        for (self.smt.sat.clauses.items) |hdr| {
+            if (hdr.flags.deleted) continue;
+            const lits = self.smt.sat.clause_lits.items[hdr.offset..][0..hdr.len];
+            try cnf.addClause(lits);
+        }
+
+        var pres = portfolio_mod.PortfolioSolver.solve(self.allocator, &cnf, self.portfolio_threads) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidVar => return error.InvalidVar,
+            else => return error.ResourceLimit,
+        };
+        defer pres.deinit();
+        if (pres.result == .sat) {
+            for (pres.model, 0..) |val, v| {
+                if (v < self.smt.sat.assigns.items.len) {
+                    self.smt.sat.assigns.items[v] = if (val) 1 else 2;
+                }
+            }
+        }
+        return pres.result;
+    }
+
+    fn runCheckSatOrOptimize(self: *SmtLibRunner, extra_assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
         self.last_obj_outcomes.clearRetainingCapacity();
         self.last_maxsmt_cost = null;
+        for (self.last_unsat_core_names.items) |nm| self.allocator.free(nm);
+        self.last_unsat_core_names.clearRetainingCapacity();
+        if (self.last_nra_model) |m| {
+            self.allocator.free(m);
+            self.last_nra_model = null;
+        }
+
+        // Gather tracked `:named` core assumptions + `extra_assumptions`:
+        var all_assumps: std.ArrayList(sat.Lit) = .empty;
+        defer all_assumps.deinit(self.allocator);
+        for (self.named_assertions.items) |na| {
+            if (na.tracked_in_core) try all_assumps.append(self.allocator, na.lit);
+        }
+        try all_assumps.appendSlice(self.allocator, extra_assumptions);
+
+        if (self.nra_solver.vars.items.len > 0) {
+            return self.solveNraLoop(all_assumps.items);
+        }
 
         if (self.soft_clauses.items.len == 0 and self.objectives.items.len == 0) {
-            return self.smt.checkSat();
+            if (self.canUsePurePortfolio(all_assumps.items)) {
+                return self.runPortfolioCheckSat();
+            }
+            const res = try self.smt.checkSatWithAssumptions(all_assumps.items);
+            if (res == .unsat) try self.populateNamedUnsatCore();
+            return res;
         }
 
         if (self.soft_clauses.items.len > 0) {
@@ -1898,12 +3053,297 @@ pub const SmtLibRunner = struct {
         const outs = try omt.solveLexicographic();
         defer self.allocator.free(outs);
         try self.last_obj_outcomes.appendSlice(self.allocator, outs);
-        if (outs.len == 0) return self.smt.checkSat();
+        if (outs.len == 0) return self.smt.checkSatWithAssumptions(all_assumps.items);
         return switch (outs[0]) {
             .optimal, .unbounded => .sat,
             .unsat => .unsat,
             .unknown => .unknown,
         };
+    }
+
+    fn populateNamedUnsatCore(self: *SmtLibRunner) Allocator.Error!void {
+        const raw_core = self.smt.sat.unsatCore();
+        for (self.named_assertions.items) |na| {
+            if (!na.tracked_in_core) continue;
+            var hit = raw_core.len == 0 and self.smt.sat.unsat_at_root;
+            for (raw_core) |cl| {
+                if (cl == na.lit) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                const c = try self.allocator.dupe(u8, na.name);
+                errdefer self.allocator.free(c);
+                try self.last_unsat_core_names.append(self.allocator, c);
+            }
+        }
+    }
+
+    fn solveNraLoop(self: *SmtLibRunner, assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
+        const strict_delta: f64 = 1e-4;
+        var iter: u32 = 0;
+        while (iter < 256) : (iter += 1) {
+            const bres = try self.smt.checkSatWithAssumptions(assumptions);
+            if (bres == .unsat) {
+                try self.populateNamedUnsatCore();
+                return .unsat;
+            }
+            if (bres == .unknown) return .unknown;
+
+            var active_indices: std.ArrayList(usize) = .empty;
+            defer active_indices.deinit(self.allocator);
+            var active_signs: std.ArrayList(bool) = .empty;
+            defer active_signs.deinit(self.allocator);
+
+            for (self.nra_atoms.items, 0..) |na, idx| {
+                const lv = self.smt.sat.litVal(na.pos_lit);
+                if (lv == .true_) {
+                    try active_indices.append(self.allocator, idx);
+                    try active_signs.append(self.allocator, true);
+                } else if (lv == .false_) {
+                    try active_indices.append(self.allocator, idx);
+                    try active_signs.append(self.allocator, false);
+                }
+            }
+
+            var sub = try self.buildNraSubSolver(active_indices.items, active_signs.items, strict_delta);
+            defer sub.deinit();
+            const nres = try sub.solve();
+
+            switch (nres) {
+                .sat => |pt| {
+                    self.last_nra_model = pt;
+                    return .sat;
+                },
+                .unknown => return .unknown,
+                .unsat => {
+                    if (active_indices.items.len == 0) return .unsat;
+                    // Block this inconsistent real theory assignment at level 0!
+                    self.smt.sat.backtrack(0);
+                    self.smt.backtrack(0);
+                    const saved_scopes = self.smt.sat.scope_lits.items.len;
+                    self.smt.sat.scope_lits.items.len = 0;
+                    defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+                    var block_cl: std.ArrayList(sat.Lit) = .empty;
+                    defer block_cl.deinit(self.allocator);
+                    for (active_indices.items, active_signs.items) |aidx, is_pos| {
+                        const plit = self.nra_atoms.items[aidx].pos_lit;
+                        try block_cl.append(self.allocator, if (is_pos) sat.neg(plit) else plit);
+                    }
+                    try self.smt.assertClause(block_cl.items);
+                },
+            }
+        }
+        return .unknown;
+    }
+
+    fn buildNraSubSolver(self: *const SmtLibRunner, idxs: []const usize, signs: []const bool, strict_delta: f64) Allocator.Error!nia_mod.NraSolver {
+        var sub = nia_mod.NraSolver.init(self.allocator);
+        errdefer sub.deinit();
+        for (self.nra_solver.vars.items) |vb| _ = try sub.addVar(vb.lo, vb.hi);
+        try sub.prods.appendSlice(self.allocator, self.nra_solver.prods.items);
+        for (self.nra_solver.ineqs.items) |iq| try sub.addLe(iq.terms, iq.rhs);
+
+        for (idxs, signs) |aidx, is_pos| {
+            const na = self.nra_atoms.items[aidx];
+            if (is_pos) {
+                const rhs = if (na.strict_pos) na.rhs - strict_delta else na.rhs;
+                try sub.addLe(na.terms, rhs);
+            } else {
+                const neg_t = try self.allocator.alloc(nia_mod.NraSolver.Term, na.terms.len);
+                defer self.allocator.free(neg_t);
+                for (na.terms, 0..) |t, i| neg_t[i] = .{ .var_id = t.var_id, .coeff = -t.coeff };
+                const rhs = if (na.strict_neg) -na.rhs - strict_delta else -na.rhs;
+                try sub.addLe(neg_t, rhs);
+            }
+        }
+        return sub;
+    }
+
+    // --- Output Writers (`get-unsat-core`, `get-value`, `get-proof`, `get-info :all-statistics`, `get-model`) ---
+
+    fn writeSExpr(writer: anytype, s: SExpr) Allocator.Error!void {
+        switch (s) {
+            .atom => |a| try writer.writeAll(a),
+            .str_lit => |st| {
+                try writer.writeAll("\"");
+                for (st) |ch| {
+                    if (ch == '"') try writer.writeAll("\"\"") else try writer.print("{c}", .{ch});
+                }
+                try writer.writeAll("\"");
+            },
+            .list => |items| {
+                try writer.writeAll("(");
+                for (items, 0..) |it, i| {
+                    if (i > 0) try writer.writeAll(" ");
+                    try writeSExpr(writer, it);
+                }
+                try writer.writeAll(")");
+            },
+        }
+    }
+
+    fn writeUnsatCore(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
+        try writer.writeAll("(");
+        for (self.last_unsat_core_names.items, 0..) |nm, i| {
+            if (i > 0) try writer.writeAll(" ");
+            try writer.writeAll(nm);
+        }
+        try writer.writeAll(")\n");
+    }
+
+    fn writeGetValue(self: *SmtLibRunner, exprs: []const SExpr, writer: anytype) SmtLibError!void {
+        try writer.writeAll("(");
+        for (exprs, 0..) |ex, i| {
+            if (i > 0) try writer.writeAll("\n ");
+            try writer.writeAll("(");
+            try writeSExpr(writer, ex);
+            try writer.writeAll(" ");
+            try self.evalAndWriteModelValue(ex, writer);
+            try writer.writeAll(")");
+        }
+        try writer.writeAll(")\n");
+    }
+
+    fn evalAndWriteModelValue(self: *SmtLibRunner, ex: SExpr, writer: anytype) SmtLibError!void {
+        // Check if `ex` is a UF call `(f c1 ...)` that has a completed MBQI `FuncInterp`:
+        if (ex == .list and ex.list.len >= 2 and ex.list[0] == .atom) {
+            if (self.funs.get(ex.list[0].atom)) |fidx| {
+                const decl = self.fun_list.items[fidx];
+                if (self.smt.mbqi.getFuncInterp(decl.func_id)) |fi| {
+                    if (ex.list.len - 1 == fi.arg_sorts.len) {
+                        var query_vals = try self.allocator.alloc(mbqi_mod.MbqiVal, fi.arg_sorts.len);
+                        defer self.allocator.free(query_vals);
+                        var ok = true;
+                        for (ex.list[1..], 0..) |arg_s, k| {
+                            query_vals[k] = self.evalGroundModelAtom(arg_s, fi.arg_sorts[k]) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => blk: {
+                                    ok = false;
+                                    break :blk .{ .int = 0 };
+                                },
+                            };
+                        }
+                        if (ok) {
+                            var out_v: mbqi_mod.MbqiVal = if (fi.else_slope != 0 and query_vals.len == 1)
+                                .{ .int = fi.else_slope * query_vals[0].int + fi.else_val.int }
+                            else
+                                fi.else_val;
+                            for (fi.entries) |ent| {
+                                var m = true;
+                                for (ent.args, query_vals) |a, b| if (!mbqi_mod.MbqiVal.eql(a, b)) {
+                                    m = false;
+                                    break;
+                                };
+                                if (m) {
+                                    out_v = ent.res;
+                                    break;
+                                }
+                            }
+                            try self.writeMbqiVal(writer, out_v, decl.ret_sort);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        var v = try self.evalTerm(ex);
+        defer v.deinit(self.allocator);
+        switch (v) {
+            .bool_ => |l| try writer.writeAll(if (self.smt.getBoolValue(l)) "true" else "false"),
+            .int => |*li| {
+                var sum: i128 = li.constant;
+                for (li.terms.items) |t| sum += t.coeff * self.smt.getIntValue(t.var_id);
+                if (sum < 0) {
+                    try writer.print("(- {d})", .{expr.absU128(sum)});
+                } else {
+                    try writer.print("{d}", .{sum});
+                }
+            },
+            .real => |*lr| {
+                var sum: f64 = lr.constant;
+                if (self.last_nra_model) |nm| {
+                    for (lr.terms.items) |t| sum += t.coeff * nm[t.var_id];
+                }
+                try writeFormattedReal(writer, sum);
+            },
+            .bv => |b| {
+                const val = self.smt.getBvValue(b);
+                try writer.print("(_ bv{d} {d})", .{ val, b.width });
+            },
+            .uf => |u| {
+                const rep = self.smt.getEufRep(u.term);
+                try writer.print("{s}!val!{d}", .{ self.sort_names.items[u.sort_id], rep });
+            },
+            .datatype => |d| {
+                const rep = self.smt.getEufRep(d.term);
+                try writer.print("{s}!val!{d}", .{ self.dt_names.items[d.sort_id], rep });
+            },
+            .array => |a| {
+                const rep = self.smt.getEufRep(a.term);
+                try writer.print("arr!val!{d}", .{rep});
+            },
+            .string => |st| {
+                const s_val = self.smt.getStringValue(st);
+                try writer.writeAll("\"");
+                for (s_val) |ch| {
+                    if (ch == '"') try writer.writeAll("\"\"") else try writer.print("{c}", .{ch});
+                }
+                try writer.writeAll("\"");
+            },
+            .reglan => try writer.writeAll("re.none"),
+        }
+    }
+
+    fn evalGroundModelAtom(self: *SmtLibRunner, s: SExpr, ms: mbqi_mod.MbqiSort) SmtLibError!mbqi_mod.MbqiVal {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        return switch (ms) {
+            .bool_ => .{ .bool_ = self.smt.getBoolValue(v.bool_) },
+            .int => blk: {
+                var sum: i128 = v.int.constant;
+                for (v.int.terms.items) |t| sum += t.coeff * self.smt.getIntValue(t.var_id);
+                break :blk .{ .int = sum };
+            },
+            .bv => |w| .{ .bv = .{ .width = w, .val = self.smt.getBvValue(v.bv) } },
+            .uninterpreted => |sid| blk: {
+                const rep = self.smt.getEufRep(v.uf.term);
+                if (self.smt.mbqi.getSortUniverse(sid)) |univ| {
+                    for (univ, 0..) |urep, idx| if (urep == rep) break :blk .{ .uf_code = .{ .sort_id = sid, .code = @intCast(idx) } };
+                }
+                break :blk .{ .uf_code = .{ .sort_id = sid, .code = 0 } };
+            },
+        };
+    }
+
+    fn writeProof(self: *SmtLibRunner, writer: anytype) SmtLibError!void {
+        var bundle = try self.smt.buildProof(self.allocator);
+        defer bundle.deinit();
+        const checked = try bundle.verifyChecked();
+        const txt = try proof_io.serializeText(self.allocator, bundle.asProblem(), bundle.cert);
+        defer self.allocator.free(txt);
+        try writer.print("(proof :verified {s}\n", .{if (checked) "true" else "false"});
+        var lines = std.mem.splitScalar(u8, txt, '\n');
+        while (lines.next()) |ln| {
+            if (ln.len > 0) try writer.print("  ;; {s}\n", .{ln});
+        }
+        try writer.writeAll(")\n");
+    }
+
+    pub fn writeStats(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
+        const st = self.smt.sat.stats;
+        try writer.writeAll("(:statistics\n");
+        try writer.print("  :sat-vars {d}\n", .{self.smt.sat.varCount()});
+        try writer.print("  :decisions {d}\n", .{st.decisions});
+        try writer.print("  :propagations {d}\n", .{st.propagations});
+        try writer.print("  :conflicts {d}\n", .{st.conflicts});
+        try writer.print("  :theory-conflicts {d}\n", .{st.theory_conflicts});
+        try writer.print("  :eliminated-vars {d}\n", .{st.eliminated_vars});
+        try writer.print("  :mbqi-instantiations {d}\n", .{self.smt.mbqi.total_instantiations});
+        try writer.writeAll(")\n");
     }
 
     fn writeObjectives(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
@@ -1928,10 +3368,97 @@ pub const SmtLibRunner = struct {
         try writer.writeAll(")\n");
     }
 
+    fn writeFormattedReal(writer: anytype, val: f64) Allocator.Error!void {
+        const clean = if (@abs(val) < 1e-12) 0.0 else val;
+        if (clean < 0.0) {
+            try writer.print("(- {d:.8})", .{-clean});
+        } else {
+            try writer.print("{d:.8}", .{clean});
+        }
+    }
+
+    fn writeSortName(self: *const SmtLibRunner, writer: anytype, s: Sort) Allocator.Error!void {
+        switch (s) {
+            .bool_ => try writer.writeAll("Bool"),
+            .int => try writer.writeAll("Int"),
+            .real => try writer.writeAll("Real"),
+            .string => try writer.writeAll("String"),
+            .reglan => try writer.writeAll("RegLan"),
+            .bv => |w| try writer.print("(_ BitVec {d})", .{w}),
+            .uninterpreted => |sid| try writer.writeAll(self.sort_names.items[sid]),
+            .datatype => |dtid| try writer.writeAll(self.dt_names.items[dtid]),
+            .array => |asid| try writer.print("Array!{d}", .{asid}),
+        }
+    }
+
+    fn writeMbqiVal(self: *const SmtLibRunner, writer: anytype, mv: mbqi_mod.MbqiVal, s: Sort) Allocator.Error!void {
+        switch (mv) {
+            .bool_ => |b| try writer.writeAll(if (b) "true" else "false"),
+            .int => |iv| {
+                if (iv < 0) try writer.print("(- {d})", .{expr.absU128(iv)}) else try writer.print("{d}", .{iv});
+            },
+            .bv => |b| try writer.print("(_ bv{d} {d})", .{ b.val, b.width }),
+            .uf_code => |uc| {
+                const sname = if (s == .uninterpreted) self.sort_names.items[s.uninterpreted] else "U";
+                if (self.smt.mbqi.getSortUniverse(uc.sort_id)) |univ| {
+                    if (uc.code < univ.len) {
+                        try writer.print("{s}!val!{d}", .{ sname, univ[uc.code] });
+                        return;
+                    }
+                }
+                try writer.print("{s}!val!{d}", .{ sname, uc.code });
+            },
+        }
+    }
+
     fn writeModel(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
         try writer.writeAll("(model\n");
         for (self.fun_list.items) |decl| {
-            if (decl.arg_sorts.len != 0) continue;
+            if (decl.arg_sorts.len > 0) {
+                if (decl.dt_role != .none) continue;
+                if (self.smt.mbqi.getFuncInterp(decl.func_id)) |fi| {
+                    try writer.print("  (define-fun {s} (", .{decl.name});
+                    for (decl.arg_sorts, 0..) |as, i| {
+                        if (i > 0) try writer.writeAll(" ");
+                        try writer.print("(x!{d} ", .{i});
+                        try self.writeSortName(writer, as);
+                        try writer.writeAll(")");
+                    }
+                    try writer.writeAll(") ");
+                    try self.writeSortName(writer, decl.ret_sort);
+                    try writer.writeAll(" ");
+                    for (fi.entries) |ent| {
+                        try writer.writeAll("(ite ");
+                        if (ent.args.len == 1) {
+                            try writer.writeAll("(= x!0 ");
+                            try self.writeMbqiVal(writer, ent.args[0], decl.arg_sorts[0]);
+                            try writer.writeAll(") ");
+                        } else {
+                            try writer.writeAll("(and");
+                            for (ent.args, 0..) |av, k| {
+                                try writer.print(" (= x!{d} ", .{k});
+                                try self.writeMbqiVal(writer, av, decl.arg_sorts[k]);
+                                try writer.writeAll(")");
+                            }
+                            try writer.writeAll(") ");
+                        }
+                        try self.writeMbqiVal(writer, ent.res, decl.ret_sort);
+                        try writer.writeAll(" ");
+                    }
+                    if (fi.else_slope != 0 and decl.arg_sorts.len == 1) {
+                        try writer.writeAll("(+ (* ");
+                        try self.writeMbqiVal(writer, .{ .int = fi.else_slope }, .int);
+                        try writer.writeAll(" x!0) ");
+                        try self.writeMbqiVal(writer, fi.else_val, .int);
+                        try writer.writeAll(")");
+                    } else {
+                        try self.writeMbqiVal(writer, fi.else_val, decl.ret_sort);
+                    }
+                    for (0..fi.entries.len) |_| try writer.writeAll(")");
+                    try writer.writeAll(")\n");
+                }
+                continue;
+            }
             switch (decl.ret_sort) {
                 .bool_ => {
                     const val = self.smt.getBoolValue(decl.const_bool.?);
@@ -1944,6 +3471,13 @@ pub const SmtLibRunner = struct {
                     } else {
                         try writer.print("  (define-fun {s} () Int {d})\n", .{ decl.name, val });
                     }
+                },
+                .real => {
+                    const rv = decl.const_real_var.?;
+                    const val: f64 = if (self.last_nra_model) |nm| nm[rv] else 0.0;
+                    try writer.print("  (define-fun {s} () Real ", .{decl.name});
+                    try writeFormattedReal(writer, val);
+                    try writer.writeAll(")\n");
                 },
                 .bv => |w| {
                     const val = self.smt.getBvValue(decl.const_bv.?);

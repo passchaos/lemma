@@ -6,6 +6,7 @@ const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const smt_mod = @import("smt.zig");
 const expr = @import("expr.zig");
+const quant_mod = @import("quant.zig");
 
 pub const SmtLibError = smt_mod.Error || error{
     ParseError,
@@ -522,6 +523,19 @@ pub const SmtLibRunner = struct {
                 const op = items[0].atom;
                 const args = items[1..];
 
+                // `forall` and `exists` quantifiers (E-matching + Skolemization)
+                if (std.mem.eql(u8, op, "forall")) {
+                    return self.evalForall(args);
+                }
+                if (std.mem.eql(u8, op, "exists")) {
+                    return self.evalExists(args);
+                }
+                // Annotated term `(! term :named ... :pattern ...)` at ground level
+                if (std.mem.eql(u8, op, "!")) {
+                    if (args.len < 1) return error.ParseError;
+                    return self.evalTerm(args[0]);
+                }
+
                 // `let` bindings
                 if (std.mem.eql(u8, op, "let")) {
                     if (args.len != 2 or args[0] != .list) return error.ParseError;
@@ -761,6 +775,167 @@ pub const SmtLibRunner = struct {
                     return self.evalUfApp(fidx, args);
                 }
 
+                return error.UnsupportedTerm;
+            },
+        }
+    }
+
+    fn evalExists(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
+        if (args.len != 2 or args[0] != .list) return error.ParseError;
+        const mark = self.let_env.items.len;
+        defer {
+            while (self.let_env.items.len > mark) {
+                var popped = self.let_env.pop().?;
+                popped.val.deinit(self.allocator);
+            }
+        }
+        // Skolemize each existentially quantified variable into a fresh constant of its sort.
+        for (args[0].list) |binding| {
+            if (binding != .list or binding.list.len != 2 or binding.list[0] != .atom) return error.ParseError;
+            const bname = binding.list[0].atom;
+            const bsort = try self.parseSort(binding.list[1]);
+            var sk_val: EvalVal = switch (bsort) {
+                .bool_ => .{ .bool_ = try self.smt.newBoolVar() },
+                .int => blk: {
+                    const lv = try self.smt.newIntVar();
+                    const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                    try self.smt.registerSharedIntTerm(et, lv);
+                    var li: LinearInt = .{ .euf_term = et };
+                    errdefer li.deinit(self.allocator);
+                    try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                    break :blk .{ .int = li };
+                },
+                .bv => |w| .{ .bv = try self.smt.bv.bvFresh(w) },
+                .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = try self.smt.mkEufConst(self.smt.newFuncSymbol()) } },
+            };
+            errdefer sk_val.deinit(self.allocator);
+            try self.let_env.append(self.allocator, .{ .name = bname, .val = sk_val });
+        }
+        return self.evalTerm(args[1]);
+    }
+
+    fn evalForall(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
+        if (args.len != 2 or args[0] != .list) return error.ParseError;
+        const binders = args[0].list;
+        var bvar_names: std.ArrayList([]const u8) = .empty;
+        defer bvar_names.deinit(self.allocator);
+        for (binders) |b| {
+            if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
+            _ = try self.parseSort(b.list[1]);
+            try bvar_names.append(self.allocator, b.list[0].atom);
+        }
+
+        // Extract optional `(! body :pattern ((trig1 ...)))` annotations.
+        var body_sexpr = args[1];
+        var explicit_trigs: std.ArrayList(quant_mod.PatTermId) = .empty;
+        defer explicit_trigs.deinit(self.allocator);
+
+        if (body_sexpr == .list and body_sexpr.list.len >= 2 and
+            body_sexpr.list[0] == .atom and std.mem.eql(u8, body_sexpr.list[0].atom, "!"))
+        {
+            const ann = body_sexpr.list;
+            body_sexpr = ann[1];
+            var k: usize = 2;
+            while (k + 1 < ann.len) : (k += 2) {
+                if (ann[k] == .atom and std.mem.eql(u8, ann[k].atom, ":pattern") and ann[k + 1] == .list) {
+                    for (ann[k + 1].list) |trig_sexpr| {
+                        const pt = try self.buildPatTerm(trig_sexpr, bvar_names.items);
+                        try explicit_trigs.append(self.allocator, pt);
+                    }
+                }
+            }
+        }
+
+        const pat_body = try self.buildPatFormula(body_sexpr, bvar_names.items);
+        const guard_lit = try self.smt.newBoolVar();
+        try self.smt.quant.addAxiom(guard_lit, @intCast(bvar_names.items.len), explicit_trigs.items, pat_body);
+        return .{ .bool_ = guard_lit };
+    }
+
+    fn buildPatTerm(self: *SmtLibRunner, s: SExpr, bvars: []const []const u8) SmtLibError!quant_mod.PatTermId {
+        switch (s) {
+            .atom => |a| {
+                for (bvars, 0..) |bn, idx| {
+                    if (std.mem.eql(u8, bn, a)) return self.smt.quant.mkBVar(@intCast(idx));
+                }
+                // Ground constant / integer numeral / let-binding.
+                var v = try self.evalTerm(s);
+                defer v.deinit(self.allocator);
+                const gt: euf_mod.TermId = switch (v) {
+                    .uf => |u| u.term,
+                    .int => |*li| try self.intToEufTerm(li),
+                    else => return error.UnsupportedTerm,
+                };
+                return self.smt.quant.mkGround(gt);
+            },
+            .list => |items| {
+                if (items.len == 0 or items[0] != .atom) return error.ParseError;
+                const fidx = self.funs.get(items[0].atom) orelse return error.UnknownSymbol;
+                const decl = self.fun_list.items[fidx];
+                if (items.len - 1 != decl.arg_sorts.len) return error.ArityMismatch;
+                const pargs = try self.allocator.alloc(quant_mod.PatTermId, items.len - 1);
+                defer self.allocator.free(pargs);
+                for (items[1..], 0..) |arg, idx| {
+                    pargs[idx] = try self.buildPatTerm(arg, bvars);
+                }
+                return self.smt.quant.mkPatApp(decl.func_id, pargs);
+            },
+        }
+    }
+
+    fn buildPatFormula(self: *SmtLibRunner, s: SExpr, bvars: []const []const u8) SmtLibError!quant_mod.PatFormulaId {
+        switch (s) {
+            .atom => |a| {
+                if (std.mem.eql(u8, a, "true")) return self.smt.quant.mkFConst(true);
+                if (std.mem.eql(u8, a, "false")) return self.smt.quant.mkFConst(false);
+                return error.UnsupportedTerm;
+            },
+            .list => |items| {
+                if (items.len == 0 or items[0] != .atom) return error.ParseError;
+                const op = items[0].atom;
+                const args = items[1..];
+                if (std.mem.eql(u8, op, "=")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.quant.mkFEq(try self.buildPatTerm(args[0], bvars), try self.buildPatTerm(args[1], bvars));
+                }
+                if (std.mem.eql(u8, op, "distinct")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    return self.smt.quant.mkFNeq(try self.buildPatTerm(args[0], bvars), try self.buildPatTerm(args[1], bvars));
+                }
+                if (std.mem.eql(u8, op, "not")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    return self.smt.quant.mkFNot(try self.buildPatFormula(args[0], bvars));
+                }
+                if (std.mem.eql(u8, op, "and")) {
+                    if (args.len == 0) return self.smt.quant.mkFConst(true);
+                    var acc = try self.buildPatFormula(args[0], bvars);
+                    for (args[1..]) |a| acc = try self.smt.quant.mkFAnd(acc, try self.buildPatFormula(a, bvars));
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "or")) {
+                    if (args.len == 0) return self.smt.quant.mkFConst(false);
+                    var acc = try self.buildPatFormula(args[0], bvars);
+                    for (args[1..]) |a| acc = try self.smt.quant.mkFOr(acc, try self.buildPatFormula(a, bvars));
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "=>")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try self.buildPatFormula(args[args.len - 1], bvars);
+                    var i: usize = args.len - 1;
+                    while (i > 0) {
+                        i -= 1;
+                        acc = try self.smt.quant.mkFImplies(try self.buildPatFormula(args[i], bvars), acc);
+                    }
+                    return acc;
+                }
+                // Uninterpreted predicate `P(x)` modeled as `P(x) == bool_true_euf`.
+                if (self.funs.get(op)) |fidx| {
+                    if (self.fun_list.items[fidx].ret_sort == .bool_) {
+                        const app_pt = try self.buildPatTerm(s, bvars);
+                        const true_pt = try self.smt.quant.mkGround(self.bool_true_euf);
+                        return self.smt.quant.mkFEq(app_pt, true_pt);
+                    }
+                }
                 return error.UnsupportedTerm;
             },
         }

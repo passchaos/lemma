@@ -446,6 +446,245 @@ pub fn main(init: std.process.Init) !void {
         try printRow(out, "SMT-LIB2 QF_LIA disjunctive + push/pop", iters, nsPerOp(t0, t1, iters));
     }
 
+    try out.print("\nlemma Phase 3 QF_FP + Alive2 + Quantifier E-Matching + Parallel Portfolio (ReleaseFast)\n", .{});
+    try out.print("=======================================================================================\n", .{});
+
+    // 14. Alive2 QF_FP: `x + (-0.0) === x` universal 0-ULP proof across all 2^16 BF16 values
+    {
+        const iters: usize = 200;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyAddNegZero(gpa, .bf16, .canonical_nan);
+            sink += @intFromBool(v == .proved);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 BF16 `x + (-0.0) === x` (PROVED)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 15. Alive2 QF_FP: `x + (+0.0) === x` counterexample discovery (`x = -0.0`) on BF16
+    {
+        const iters: usize = 200;
+        var sink: u64 = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyAddPosZero(gpa, .bf16, .canonical_nan);
+            sink += v.counterexample.inputs[0];
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 BF16 `x + (+0.0) === x` (CEX x=-0.0)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 16. Alive2 QF_FP: `x * 1.0 === x` universal 0-ULP proof across all 2^16 BF16 values
+    {
+        const iters: usize = 50;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyMulOne(gpa, .bf16, .canonical_nan);
+            sink += @intFromBool(v == .proved);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 BF16 `x * 1.0 === x` (PROVED)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 17. Alive2 QF_FP: `x + (-0.0) === x` universal 0-ULP proof across all 2^16 F16 values
+    {
+        const iters: usize = 100;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyAddNegZero(gpa, .f16, .canonical_nan);
+            sink += @intFromBool(v == .proved);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 F16  `x + (-0.0) === x` (PROVED)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 18. Alive2 QF_FP: `fma(a, b, -0.0) === a * b` exact 0-ULP proof across all 2^16 FP8 E4M3FN pairs
+    {
+        const iters: usize = 50;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyFmaNegZeroEqualsMul(gpa, .fp8_e4m3fn, .bitwise_exact);
+            sink += @intFromBool(v == .proved);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 FP8  `fma(a,b,-0.0) === a*b` (PROVED)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 19. Alive2 QF_FP: Axiom G32 signed-zero min bug caught across 2^64 F32 pairs & 2^128 F64 pairs!
+    {
+        const iters: usize = 500;
+        var sink: u64 = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyNaiveMinEqualsIeeeMin(gpa, .f32, .bitwise_exact);
+            sink += v.counterexample.inputs[0];
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 F32  Axiom G32 min(-0,+0) bug (2^64)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const iters: usize = 200;
+        var sink: u64 = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyNaiveMinEqualsIeeeMin(gpa, .f64, .bitwise_exact);
+            sink += v.counterexample.inputs[0];
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 F64  Axiom G32 min(-0,+0) bug (2^128)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 20. Alive2 QF_FP: Axiom G42 canonical NaN check (F16 0x7E00)
+    {
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const v = try lemma.alive.verifyCanonicalNaN(gpa, .f16, 0x7E00);
+            sink += @intFromBool(v == .proved);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Alive2 F16  Axiom G42 canonical NaN (0x7E00)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 21. Quantifier E-Matching: McCarthy Array Read-Over-Write axioms via SMT-LIB2 `forall`
+    {
+        const script =
+            \\(set-logic UF)
+            \\(declare-sort Arr 0)
+            \\(declare-sort Idx 0)
+            \\(declare-sort Val 0)
+            \\(declare-fun select (Arr Idx) Val)
+            \\(declare-fun store (Arr Idx Val) Arr)
+            \\(declare-const a Arr)
+            \\(declare-const i Idx)
+            \\(declare-const j Idx)
+            \\(declare-const v Val)
+            \\(declare-const w Val)
+            \\(assert (forall ((m Arr) (k Idx) (x Val))
+            \\  (! (= (select (store m k x) k) x)
+            \\     :pattern ((select (store m k x) k)))))
+            \\(assert (forall ((m Arr) (k1 Idx) (k2 Idx) (x Val))
+            \\  (! (=> (distinct k1 k2) (= (select (store m k1 x) k2) (select m k2)))
+            \\     :pattern ((select (store m k1 x) k2)))))
+            \\(assert (distinct i j))
+            \\(assert (distinct (select (store (store a i v) j w) i) v))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Quant E-Matching McCarthy Array RoW (SMT2)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 22. Quantifier E-Matching: Commutativity + Associativity via SMT-LIB2 `forall`
+    {
+        const script =
+            \\(set-logic UF)
+            \\(declare-sort S 0)
+            \\(declare-fun op (S S) S)
+            \\(declare-const a S)
+            \\(declare-const b S)
+            \\(declare-const c S)
+            \\(assert (forall ((x S) (y S)) (= (op x y) (op y x))))
+            \\(assert (forall ((x S) (y S) (z S)) (= (op (op x y) z) (op x (op y z)))))
+            \\(assert (distinct (op (op a b) c) (op c (op b a))))
+            \\(check-sat)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Quant E-Matching Assoc+Comm lemma (SMT2)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 23. Parallel Portfolio & Cube-and-Conquer Speedup on hard UNSAT PHP(8,7) (1T vs 4T vs CnC-4T)
+    {
+        var php87 = lemma.CnfFormula.init(gpa);
+        defer php87.deinit();
+        const pigeons: usize = 8;
+        const holes: usize = 7;
+        for (0..pigeons) |p| {
+            var row: [holes]lemma.sat.Lit = undefined;
+            for (0..holes) |h| row[h] = lemma.sat.posLit(@intCast(p * holes + h));
+            try php87.addClause(&row);
+        }
+        for (0..holes) |h| {
+            for (0..pigeons) |p1| {
+                for (p1 + 1..pigeons) |p2| {
+                    try php87.addClause(&.{
+                        lemma.sat.negLit(@intCast(p1 * holes + h)),
+                        lemma.sat.negLit(@intCast(p2 * holes + h)),
+                    });
+                }
+            }
+        }
+
+        const iters: usize = 10;
+        var sink: usize = 0;
+
+        const t0_1 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var r = try lemma.PortfolioSolver.solve(gpa, &php87, 1);
+            sink += @intFromBool(r.result == .unsat);
+            r.deinit();
+        }
+        const t1_1 = Io.Clock.now(.awake, io);
+        const ns_1t = nsPerOp(t0_1, t1_1, iters);
+        try printRow(out, "Portfolio PHP(8,7) UNSAT (1 thread baseline)", iters, ns_1t);
+
+        const t0_4 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var r = try lemma.PortfolioSolver.solve(gpa, &php87, 4);
+            sink += @intFromBool(r.result == .unsat);
+            r.deinit();
+        }
+        const t1_4 = Io.Clock.now(.awake, io);
+        const ns_4t = nsPerOp(t0_4, t1_4, iters);
+        try printRow(out, "Portfolio PHP(8,7) UNSAT (4 threads + bus)", iters, ns_4t);
+
+        const t0_c = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var r = try lemma.CubeAndConquerSolver.solve(gpa, &php87, 4, 4);
+            sink += @intFromBool(r.result == .unsat);
+            r.deinit();
+        }
+        const t1_c = Io.Clock.now(.awake, io);
+        const ns_cnc = nsPerOp(t0_c, t1_c, iters);
+        try printRow(out, "Cube&Conquer PHP(8,7) UNSAT (4T, 16 cubes)", iters, ns_cnc);
+
+        try out.print("  -> Portfolio 4T speedup: {d:.2}x | Cube-and-Conquer 4T speedup: {d:.2}x\n", .{
+            ns_1t / ns_4t,
+            ns_1t / ns_cnc,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

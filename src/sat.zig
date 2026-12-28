@@ -77,6 +77,75 @@ const ClauseHeader = struct {
     flags: ClauseFlags,
 };
 
+pub const InitialPhase = enum(u8) {
+    negative,
+    positive,
+    alternating,
+    random,
+};
+
+pub const SatConfig = struct {
+    var_decay: f64 = 0.95,
+    ema_restart_factor: f64 = 0.80, // <= 0 disables EMA restart (uses pure Luby)
+    luby_base: u64 = 100,
+    initial_phase: InitialPhase = .negative,
+    random_seed: u64 = 0x1234_5678_9abc_def0,
+    reduce_init: u64 = 2000,
+    enable_clause_minimization: bool = true,
+};
+
+/// Thread-safe bounded shared learned-clause exchange bus (units & glue clauses LBD <= 2, len <= 4).
+pub const SharedClauseBus = struct {
+    pub const max_clause_len = 4;
+    pub const Entry = struct {
+        sender: u32,
+        len: u8,
+        lits: [max_clause_len]Lit,
+    };
+
+    allocator: Allocator,
+    lock: std.atomic.Mutex = .unlocked,
+    entries: std.ArrayList(Entry) = .empty,
+    max_entries: usize = 4096,
+
+    pub fn init(allocator: Allocator) SharedClauseBus {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *SharedClauseBus) void {
+        self.entries.deinit(self.allocator);
+    }
+
+    fn acquire(self: *SharedClauseBus) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    pub fn publish(self: *SharedClauseBus, sender: u32, lits: []const Lit) void {
+        if (lits.len == 0 or lits.len > max_clause_len) return;
+        self.acquire();
+        defer self.lock.unlock();
+        if (self.entries.items.len >= self.max_entries) return;
+        var e: Entry = .{ .sender = sender, .len = @intCast(lits.len), .lits = .{ 0, 0, 0, 0 } };
+        @memcpy(e.lits[0..lits.len], lits);
+        self.entries.append(self.allocator, e) catch {};
+    }
+
+    pub fn snapshotFrom(self: *SharedClauseBus, cursor: *usize, out: *std.ArrayList(Entry), alloc: Allocator) Allocator.Error!void {
+        self.acquire();
+        defer self.lock.unlock();
+        const cur = cursor.*;
+        if (cur >= self.entries.items.len) return;
+        try out.appendSlice(alloc, self.entries.items[cur..]);
+        cursor.* = self.entries.items.len;
+    }
+
+    pub fn count(self: *SharedClauseBus) usize {
+        self.acquire();
+        defer self.lock.unlock();
+        return self.entries.items.len;
+    }
+};
+
 pub const Stats = struct {
     decisions: u64 = 0,
     propagations: u64 = 0,
@@ -156,6 +225,13 @@ pub const SatSolver = struct {
     conflict_budget: u64 = std.math.maxInt(u64),
     stats: Stats = .{},
 
+    // Parallel portfolio configuration, cancellation & clause-exchange hooks
+    config: SatConfig = .{},
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    shared_bus: ?*SharedClauseBus = null,
+    worker_id: u32 = 0,
+    bus_cursor: usize = 0,
+
     // Optional DRAT/RUP proof logging
     enable_proof_log: bool = false,
     orig_clauses_log: std.ArrayList([]Lit) = .empty,
@@ -163,6 +239,16 @@ pub const SatSolver = struct {
 
     pub fn init(allocator: Allocator) SatSolver {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWithConfig(allocator: Allocator, config: SatConfig) SatSolver {
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .luby_limit = config.luby_base,
+            .next_reduce_conflicts = config.reduce_init,
+            .reduce_interval = config.reduce_init,
+        };
     }
 
     pub fn initWithProofLog(allocator: Allocator) SatSolver {
@@ -231,8 +317,14 @@ pub const SatSolver = struct {
             self.order_heap.shrinkRetainingCapacity(old_hlen);
         }
 
+        const init_phase: u8 = switch (self.config.initial_phase) {
+            .negative => 0,
+            .positive => 1,
+            .alternating => @intCast(v & 1),
+            .random => @intCast(((@as(u64, v) *% 0x9e3779b97f4a7c15 ^ self.config.random_seed) >> 32) & 1),
+        };
         try self.assigns.append(self.allocator, 0);
-        try self.saved_phase.append(self.allocator, 0);
+        try self.saved_phase.append(self.allocator, init_phase);
         try self.levels.append(self.allocator, 0);
         try self.reasons.append(self.allocator, invalid_clause);
         try self.activity.append(self.allocator, 0.0);
@@ -448,6 +540,14 @@ pub const SatSolver = struct {
                     self.backtrackWithTheory(0, theory);
                     return .unknown;
                 }
+                if ((local_conflicts & 63) == 0) {
+                    if (self.cancel_flag) |cf| {
+                        if (cf.load(.acquire)) {
+                            self.backtrackWithTheory(0, theory);
+                            return .unknown;
+                        }
+                    }
+                }
 
                 // For a theory conflict whose literals are all below currentLevel, backjump to max_lvl first.
                 if (theory_conflict) |clits| {
@@ -480,6 +580,13 @@ pub const SatSolver = struct {
 
                 self.backtrackWithTheory(analysis.bt_level, theory);
 
+                // Publish unit & glue clauses (LBD <= 2, len <= 4) to portfolio bus when in pure SAT mode.
+                if (is_pure_sat and self.shared_bus != null) {
+                    if (self.learnt_buf.items.len == 1 or (analysis.lbd <= 2 and self.learnt_buf.items.len <= SharedClauseBus.max_clause_len)) {
+                        self.shared_bus.?.publish(self.worker_id, self.learnt_buf.items);
+                    }
+                }
+
                 if (self.learnt_buf.items.len == 1) {
                     if (is_pure_sat) try self.logRupAdd(self.learnt_buf.items);
                     try self.enqueue(self.learnt_buf.items[0], invalid_clause);
@@ -502,18 +609,26 @@ pub const SatSolver = struct {
             }
 
             // 3. Glucose EMA / Luby restart check (never undoing active assumptions).
-            const should_ema_restart = self.conflicts_since_restart >= 50 and
+            const should_ema_restart = self.config.ema_restart_factor > 0.0 and
+                self.conflicts_since_restart >= 50 and
                 self.stats.conflicts >= 100 and
-                self.fast_ema * 0.8 > self.slow_ema;
+                self.fast_ema * self.config.ema_restart_factor > self.slow_ema;
             const should_luby_restart = self.conflicts_since_restart >= self.luby_limit;
             if (self.currentLevel() > 0 and (should_ema_restart or should_luby_restart)) {
                 self.stats.restarts += 1;
                 self.conflicts_since_restart = 0;
                 if (should_luby_restart) {
                     self.luby_index += 1;
-                    self.luby_limit = @as(u64, luby(self.luby_index)) * 100;
+                    self.luby_limit = @as(u64, luby(self.luby_index)) * self.config.luby_base;
                 }
                 self.backtrackWithTheory(0, theory);
+                // Import sibling-learned unit & glue clauses cleanly at level 0.
+                if (is_pure_sat and self.shared_bus != null) {
+                    if (!(try self.importSharedClauses())) {
+                        self.unsat_at_root = true;
+                        return .unsat;
+                    }
+                }
                 continue;
             }
 
@@ -556,7 +671,10 @@ pub const SatSolver = struct {
             // 6. All boolean variables assigned -> run CDCL(T) final theory check!
             switch (try theory.finalCheck(self)) {
                 .ok => return .sat,
-                .recheck => continue,
+                .recheck => {
+                    if (self.unsat_at_root) return .unsat;
+                    continue;
+                },
                 .conflict => |clits| {
                     self.stats.theory_conflicts += 1;
                     self.stats.conflicts += 1;
@@ -1075,8 +1193,28 @@ pub const SatSolver = struct {
         }
     }
 
+    fn importSharedClauses(self: *SatSolver) Error!bool {
+        const bus = self.shared_bus orelse return true;
+        var batch: std.ArrayList(SharedClauseBus.Entry) = .empty;
+        defer batch.deinit(self.allocator);
+        try bus.snapshotFrom(&self.bus_cursor, &batch, self.allocator);
+        for (batch.items) |entry| {
+            if (entry.sender == self.worker_id) continue;
+            const lits = entry.lits[0..entry.len];
+            var ok_lits = true;
+            for (lits) |l| if (varOf(l) >= self.assigns.items.len) {
+                ok_lits = false;
+                break;
+            };
+            if (!ok_lits) continue;
+            try self.addClause(lits);
+            if (self.unsat_at_root) return false;
+        }
+        return true;
+    }
+
     fn decayVarActivity(self: *SatSolver) void {
-        self.var_inc *= (1.0 / 0.95);
+        self.var_inc *= (1.0 / self.config.var_decay);
     }
 
     fn heapInsert(self: *SatSolver, v: Var) Allocator.Error!void {

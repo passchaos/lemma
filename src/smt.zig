@@ -6,6 +6,8 @@ const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const proof = @import("proof.zig");
 const expr = @import("expr.zig");
+const quant_mod = @import("quant.zig");
+pub const QuantEngine = quant_mod.QuantEngine;
 
 pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
@@ -55,6 +57,7 @@ pub const SmtSolver = struct {
     sat: SatSolver,
     euf: EufSolver,
     bv: BvBuilder,
+    quant: QuantEngine,
 
     // Mapping from SAT variable -> theory atom index (`maxInt(u32)` if pure boolean).
     var_to_euf_atom: std.ArrayList(u32) = .empty,
@@ -78,6 +81,7 @@ pub const SmtSolver = struct {
     // Reusable theory conflict & scratch buffers
     theory_conflict_buf: std.ArrayList(sat.Lit) = .empty,
     next_func_id: u32 = 1,
+    quant_rounds: u32 = 0,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtSolver {
         return .{
@@ -85,6 +89,7 @@ pub const SmtSolver = struct {
             .sat = SatSolver.init(allocator),
             .euf = EufSolver.init(allocator),
             .bv = try BvBuilder.init(allocator),
+            .quant = QuantEngine.init(allocator),
         };
     }
 
@@ -101,6 +106,7 @@ pub const SmtSolver = struct {
         self.interface_eq_map.deinit(self.allocator);
         self.interface_linked.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
+        self.quant.deinit();
         self.bv.deinit();
         self.euf.deinit();
         self.sat.deinit();
@@ -297,6 +303,7 @@ pub const SmtSolver = struct {
 
     pub fn checkSatWithAssumptions(self: *SmtSolver, assumptions: []const sat.Lit) Error!SolveResult {
         try self.syncVarTables();
+        self.quant_rounds = 0;
         if (self.last_lia_model) |*m| {
             m.deinit();
             self.last_lia_model = null;
@@ -398,8 +405,34 @@ pub const SmtSolver = struct {
         }
     }
 
-    /// Full theory consistency check + Nelson-Oppen equality combination (`QF_LIA` + `QF_UFLIA`).
+    /// Full theory consistency check + Quantifier E-matching + Nelson-Oppen combination.
     pub fn finalCheck(self: *SmtSolver, sat_solver: *SatSolver) Error!sat.TheoryAction {
+        // 0. Bounded E-matching quantifier instantiation round over active EUF congruence classes.
+        if (self.quant.hasAxioms() and self.quant_rounds < self.quant.max_rounds) {
+            var matches: std.ArrayList(quant_mod.MatchBinding) = .empty;
+            defer {
+                for (matches.items) |m| self.allocator.free(m.subst);
+                matches.deinit(self.allocator);
+            }
+            try self.quant.findNewMatches(sat_solver, &self.euf, &matches);
+            if (matches.items.len > 0) {
+                self.quant_rounds += 1;
+                sat_solver.backtrack(0);
+                self.backtrack(0);
+                const saved_scopes = sat_solver.scope_lits.items.len;
+                sat_solver.scope_lits.items.len = 0;
+                defer sat_solver.scope_lits.items.len = saved_scopes;
+
+                for (matches.items) |mb| {
+                    const ax = self.quant.axioms.items[mb.axiom_idx];
+                    const inst_lit = try self.instantiatePatFormula(ax.body, mb.subst);
+                    try sat_solver.addBinary(sat.neg(ax.guard_lit), inst_lit);
+                }
+                try self.syncVarTables();
+                return .recheck;
+            }
+        }
+
         if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0) {
             return .ok;
         }
@@ -548,6 +581,36 @@ pub const SmtSolver = struct {
         try sat_solver.addTernary(e_lit, sat.neg(le_lit), sat.neg(ge_lit));
         try self.syncVarTables();
         return .recheck;
+    }
+
+    fn instantiatePatTerm(self: *SmtSolver, pid: quant_mod.PatTermId, subst: []const TermId) Allocator.Error!TermId {
+        return switch (self.quant.pat_terms.items[pid]) {
+            .bvar => |idx| subst[idx],
+            .ground => |t| t,
+            .app => |pa| blk: {
+                const pat_args = self.quant.pat_args.items[pa.args_offset..][0..pa.args_len];
+                const ground_args = try self.allocator.alloc(TermId, pat_args.len);
+                defer self.allocator.free(ground_args);
+                for (pat_args, 0..) |arg_p, i| ground_args[i] = try self.instantiatePatTerm(arg_p, subst);
+                break :blk try self.euf.mkApp(pa.func_id, ground_args);
+            },
+        };
+    }
+
+    fn instantiatePatFormula(self: *SmtSolver, fid: quant_mod.PatFormulaId, subst: []const TermId) sat.Error!sat.Lit {
+        return switch (self.quant.pat_formulas.items[fid]) {
+            .bool_const => |b| blk: {
+                const t = try self.newBoolVar();
+                try self.sat.addUnit(t);
+                break :blk if (b) t else sat.neg(t);
+            },
+            .eq => |e| try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst)),
+            .neq => |e| sat.neg(try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst))),
+            .not_ => |inner| sat.neg(try self.instantiatePatFormula(inner, subst)),
+            .and_ => |b| try self.mkAnd(try self.instantiatePatFormula(b.lhs, subst), try self.instantiatePatFormula(b.rhs, subst)),
+            .or_ => |b| try self.mkOr(try self.instantiatePatFormula(b.lhs, subst), try self.instantiatePatFormula(b.rhs, subst)),
+            .implies => |b| try self.mkOr(sat.neg(try self.instantiatePatFormula(b.lhs, subst)), try self.instantiatePatFormula(b.rhs, subst)),
+        };
     }
 
     fn extractMinimalLiaConflict(

@@ -15,6 +15,12 @@ pub const bv = @import("bv.zig");
 pub const smt = @import("smt.zig");
 pub const smtlib = @import("smtlib.zig");
 
+// Phase 3 QF_FP, Alive2 Rewrite Verifier, Quantifier E-Matching & Parallel Portfolio modules
+pub const fp = @import("fp.zig");
+pub const alive = @import("alive.zig");
+pub const quant = @import("quant.zig");
+pub const portfolio = @import("portfolio.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;
@@ -42,6 +48,14 @@ pub const BvBuilder = bv.BvBuilder;
 pub const BvVal = bv.BvVal;
 pub const SmtSolver = smt.SmtSolver;
 pub const SmtLibRunner = smtlib.SmtLibRunner;
+
+pub const FpFormat = fp.FpFormat;
+pub const FpVal = fp.FpVal;
+pub const FpBuilder = fp.FpBuilder;
+pub const QuantEngine = quant.QuantEngine;
+pub const CnfFormula = portfolio.CnfFormula;
+pub const PortfolioSolver = portfolio.PortfolioSolver;
+pub const CubeAndConquerSolver = portfolio.CubeAndConquerSolver;
 
 test {
     _ = @import("tests.zig");

@@ -13,6 +13,10 @@ const euf = @import("euf.zig");
 const bv = @import("bv.zig");
 const smt = @import("smt.zig");
 const smtlib = @import("smtlib.zig");
+const fp = @import("fp.zig");
+const alive = @import("alive.zig");
+const quant = @import("quant.zig");
+const portfolio = @import("portfolio.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -1539,6 +1543,351 @@ test "oom: euf + bv + smt + smtlib exhaustive allocation failure safety" {
             const out2 = try smtlib.SmtLibRunner.runToString(allocator, uflia_script);
             defer allocator.free(out2);
             try testing.expectEqualStrings("unsat\n", out2);
+        }
+    }.run, .{});
+}
+
+// ===========================================================================
+// Phase 3 Tests: IEEE-754 QF_FP (FP8 E4M3FN, BF16, F16, F32, F64),
+// Alive2 0-ULP Rewrite Verifier, Quantifier E-Matching, Parallel Portfolio & OOM
+// ===========================================================================
+
+fn f16CanonicalBits(val: f16) u16 {
+    if (std.math.isNan(val)) return 0x7E00;
+    return @bitCast(val);
+}
+
+test "fp: bit-exact 0-ULP differential check of F16 add/mul/fma/min/lt/eq against native IEEE-754 f16" {
+    const gpa = testing.allocator;
+
+    // Edge cases: +0.0, -0.0, +1.0, -1.0, +0.5, smallest subnormal, largest subnormal,
+    // smallest normal, 1.5, 3.25, largest finite (65504), +Inf, -Inf, qNaN.
+    const edge_bits = [_]u16{
+        0x0000, 0x8000, 0x3C00, 0xBC00, 0x3800,
+        0x0001, 0x03FF, 0x0400, 0x3E00, 0x4280,
+        0x7BFF, 0x7C00, 0xFC00, 0x7E00,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x754f_16ee_abcd_0001);
+    const rng = prng.random();
+
+    for (0..28) |trial| {
+        const a_bits: u16 = if (trial < edge_bits.len) edge_bits[trial] else rng.int(u16);
+        const b_bits: u16 = if (trial < edge_bits.len) edge_bits[(trial * 5 + 3) % edge_bits.len] else rng.int(u16);
+        const c_bits: u16 = if (trial < edge_bits.len) edge_bits[(trial * 7 + 1) % edge_bits.len] else rng.int(u16);
+
+        const a_f: f16 = @bitCast(a_bits);
+        const b_f: f16 = @bitCast(b_bits);
+        const c_f: f16 = @bitCast(c_bits);
+
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var fpb = fp.FpBuilder.init(&bvb);
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const va = try fpb.fpVar(.f16, "a");
+        const vb = try fpb.fpVar(.f16, "b");
+        const vc = try fpb.fpVar(.f16, "c");
+        try bvb.aig.assertTrue(&s, try fpb.fpBitEq(va, try fp.FpBuilder.fpConst(.f16, a_bits)));
+        try bvb.aig.assertTrue(&s, try fpb.fpBitEq(vb, try fp.FpBuilder.fpConst(.f16, b_bits)));
+        try bvb.aig.assertTrue(&s, try fpb.fpBitEq(vc, try fp.FpBuilder.fpConst(.f16, c_bits)));
+
+        const r_add = try fpb.fpAdd(va, vb);
+        const r_mul = try fpb.fpMul(va, vb);
+        const r_fma = try fpb.fpFma(va, vb, vc);
+        const r_eq = try fpb.fpEq(va, vb);
+        const r_lt = try fpb.fpLt(va, vb);
+
+        for ([_]fp.FpVal{ r_add, r_mul, r_fma }) |rv| {
+            for (0..16) |bit| _ = try bvb.aig.blastToSat(&s, rv.bits.bits[bit]);
+        }
+        _ = try bvb.aig.blastToSat(&s, r_eq);
+        _ = try bvb.aig.blastToSat(&s, r_lt);
+
+        try testing.expectEqual(sat.SolveResult.sat, try s.solve());
+
+        const got_add: u16 = @intCast(bvb.evalModel(&s, r_add.bits));
+        const got_mul: u16 = @intCast(bvb.evalModel(&s, r_mul.bits));
+        const got_fma: u16 = @intCast(bvb.evalModel(&s, r_fma.bits));
+
+        try testing.expectEqual(f16CanonicalBits(a_f + b_f), got_add);
+        try testing.expectEqual(f16CanonicalBits(a_f * b_f), got_mul);
+        try testing.expectEqual(f16CanonicalBits(@mulAdd(f16, a_f, b_f, c_f)), got_fma);
+        try testing.expectEqual(a_f == b_f, bvb.aig.evalLit(&s, r_eq));
+        try testing.expectEqual(a_f < b_f, bvb.aig.evalLit(&s, r_lt));
+    }
+}
+
+test "fp: FP8 E4M3FN no-Inf/NaN semantics, casts, and F32/F64 exact sign/exp/special predicates" {
+    const gpa = testing.allocator;
+
+    // FP8 E4M3FN: 0x7E (max finite 448.0) + 0x7E overflows to NaN (0x7F), NOT Inf; cast 1.0 -> F16 0x3C00.
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var fpb = fp.FpBuilder.init(&bvb);
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const max_e4m3 = try fp.FpBuilder.fpConst(.fp8_e4m3fn, 0x7E);
+        const sum_ovf = try fpb.fpAdd(max_e4m3, max_e4m3);
+        const one_e4m3 = try fp.FpBuilder.fpOne(.fp8_e4m3fn);
+        const cast_f16 = try fpb.fpCast(one_e4m3, .f16);
+        const cast_bf16 = try fpb.fpCast(cast_f16, .bf16);
+
+        const ok1 = try fpb.fpIsNaN(sum_ovf);
+        const ok2 = try fpb.fpBitEq(cast_f16, try fp.FpBuilder.fpOne(.f16));
+        const ok3 = try fpb.fpBitEq(cast_bf16, try fp.FpBuilder.fpOne(.bf16));
+        const all_ok = try bvb.aig.mkAnd(ok1, try bvb.aig.mkAnd(ok2, ok3));
+        try bvb.aig.assertTrue(&s, bv.aigNot(all_ok));
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+    }
+
+    // F64 exact structural proof: `fpAbs(fpNeg(x)) === fpAbs(x)` and `fpNeg(fpNeg(x)) === x` for ALL 2^64 bit patterns!
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        var fpb = fp.FpBuilder.init(&bvb);
+        var s = sat.SatSolver.init(gpa);
+        defer s.deinit();
+
+        const x64 = try fpb.fpVar(.f64, "x64");
+        const ok1 = try fpb.fpBitEq(fp.FpBuilder.fpAbs(fp.FpBuilder.fpNeg(x64)), fp.FpBuilder.fpAbs(x64));
+        const ok2 = try fpb.fpBitEq(fp.FpBuilder.fpNeg(fp.FpBuilder.fpNeg(x64)), x64);
+        try bvb.aig.assertTrue(&s, bv.aigNot(try bvb.aig.mkAnd(ok1, ok2)));
+        try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+    }
+}
+
+test "alive: Alive2-style formal 0-ULP proofs & exact counterexamples (signed-zero, FMA, G32, G42)" {
+    const gpa = testing.allocator;
+
+    // 1. `x + (-0.0) === x`: PROVED across ALL FP8 E4M3FN, BF16, and F16 inputs (canonical NaN)!
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyAddNegZero(gpa, .fp8_e4m3fn, .canonical_nan));
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyAddNegZero(gpa, .bf16, .canonical_nan));
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyAddNegZero(gpa, .f16, .canonical_nan));
+
+    // 2. `x + (+0.0) === x`: DISPROVED with exact counterexample `x = -0.0`!
+    {
+        const v_bf16 = try alive.verifyAddPosZero(gpa, .bf16, .canonical_nan);
+        try testing.expect(v_bf16 == .counterexample);
+        try testing.expectEqual(@as(u64, 0x8000), v_bf16.counterexample.inputs[0]); // -0.0
+        try testing.expectEqual(@as(u64, 0x0000), v_bf16.counterexample.lhs_bits); // -0.0 + +0.0 = +0.0
+        try testing.expectEqual(@as(u64, 0x8000), v_bf16.counterexample.rhs_bits); // -0.0
+    }
+
+    // 3. `x * 1.0 === x`: PROVED across ALL FP8 E4M3FN and BF16 inputs (including -0.0 * 1.0 === -0.0)!
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyMulOne(gpa, .fp8_e4m3fn, .canonical_nan));
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyMulOne(gpa, .bf16, .canonical_nan));
+
+    // 4. `fma(a, b, -0.0) === a * b` (PROVED bitwise exact!) vs `fma(a, b, +0.0) === a * b` (DISPROVED!)
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyFmaNegZeroEqualsMul(gpa, .fp8_e4m3fn, .bitwise_exact));
+    {
+        const v_bad_fma = try alive.verifyFmaPosZeroEqualsMul(gpa, .fp8_e4m3fn, .bitwise_exact);
+        try testing.expect(v_bad_fma == .counterexample);
+        // `a * b` is `-0.0` (0x80) while `fma(a, b, +0.0)` is `+0.0` (0x00)!
+        try testing.expectEqual(@as(u64, 0x00), v_bad_fma.counterexample.lhs_bits);
+        try testing.expectEqual(@as(u64, 0x80), v_bad_fma.counterexample.rhs_bits);
+    }
+
+    // 5. Exact Axiom G32 signed-zero bug: `naive min(x, y)` vs IEEE `fpMin(x, y)` DISPROVED across F16/BF16/F32/F64!
+    for ([_]fp.FpFormat{ .f16, .bf16, .f32, .f64 }) |fmt| {
+        const g32 = try alive.verifyNaiveMinEqualsIeeeMin(gpa, fmt, .bitwise_exact);
+        try testing.expect(g32 == .counterexample);
+        const fi = fmt.info();
+        try testing.expectEqual(fi.neg_zero, g32.counterexample.inputs[0]); // x = -0.0
+        try testing.expectEqual(fi.pos_zero, g32.counterexample.inputs[1]); // y = +0.0
+        try testing.expectEqual(fi.pos_zero, g32.counterexample.lhs_bits); // naive returned +0.0!
+        try testing.expectEqual(fi.neg_zero, g32.counterexample.rhs_bits); // IEEE min returns -0.0!
+    }
+
+    // 6. Exact Axiom G42 canonical NaN bug: F16 `0x7e00` PROVED vs `0x7fff` DISPROVED; BF16 `0x7fc0` PROVED vs `0x7fff` DISPROVED!
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyCanonicalNaN(gpa, .f16, 0x7E00));
+    try testing.expect((try alive.verifyCanonicalNaN(gpa, .f16, 0x7FFF)) == .counterexample);
+    try testing.expectEqual(alive.RewriteVerdict.proved, try alive.verifyCanonicalNaN(gpa, .bf16, 0x7FC0));
+    try testing.expect((try alive.verifyCanonicalNaN(gpa, .bf16, 0x7FFF)) == .counterexample);
+}
+
+test "quant: SMT-LIB2 forall/exists E-matching (McCarthy array axioms & commutativity/associativity)" {
+    const gpa = testing.allocator;
+
+    // 1. McCarthy Array Read-Over-Write axioms via `forall` + explicit `:pattern` triggers:
+    // If i != j, then select(store(store(a, i, v), j, w), i) MUST equal v!
+    {
+        const script =
+            \\(set-logic UF)
+            \\(declare-sort Arr 0)
+            \\(declare-sort Idx 0)
+            \\(declare-sort Val 0)
+            \\(declare-fun select (Arr Idx) Val)
+            \\(declare-fun store (Arr Idx Val) Arr)
+            \\(declare-const a Arr)
+            \\(declare-const i Idx)
+            \\(declare-const j Idx)
+            \\(declare-const v Val)
+            \\(declare-const w Val)
+            \\; Axiom 1: read-over-write same index
+            \\(assert (forall ((m Arr) (k Idx) (x Val))
+            \\  (! (= (select (store m k x) k) x)
+            \\     :pattern ((select (store m k x) k)))))
+            \\; Axiom 2: read-over-write different index
+            \\(assert (forall ((m Arr) (k1 Idx) (k2 Idx) (x Val))
+            \\  (! (=> (distinct k1 k2) (= (select (store m k1 x) k2) (select m k2)))
+            \\     :pattern ((select (store m k1 x) k2)))))
+            \\(assert (distinct i j))
+            \\(assert (distinct (select (store (store a i v) j w) i) v))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 2. Commutativity + Associativity with automatic trigger extraction + `exists` Skolemization.
+    {
+        const script =
+            \\(set-logic UF)
+            \\(declare-sort S 0)
+            \\(declare-fun op (S S) S)
+            \\(declare-const a S)
+            \\(declare-const b S)
+            \\(declare-const c S)
+            \\(assert (forall ((x S) (y S)) (= (op x y) (op y x))))
+            \\(assert (forall ((x S) (y S) (z S)) (= (op (op x y) z) (op x (op y z)))))
+            \\(push 1)
+            \\(assert (distinct (op (op a b) c) (op c (op b a))))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (exists ((e S)) (= (op a e) a)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+}
+
+fn buildPhpFormula(allocator: Allocator, pigeons: u32, holes: u32) !portfolio.CnfFormula {
+    var f = portfolio.CnfFormula.init(allocator);
+    errdefer f.deinit();
+    for (0..pigeons) |p| {
+        var row: std.ArrayList(sat.Lit) = .empty;
+        defer row.deinit(allocator);
+        for (0..holes) |h| try row.append(allocator, sat.posLit(@intCast(p * holes + h)));
+        try f.addClause(row.items);
+    }
+    for (0..holes) |h| {
+        for (0..pigeons) |p1| {
+            for (p1 + 1..pigeons) |p2| {
+                try f.addClause(&.{
+                    sat.negLit(@intCast(p1 * holes + h)),
+                    sat.negLit(@intCast(p2 * holes + h)),
+                });
+            }
+        }
+    }
+    return f;
+}
+
+test "portfolio: multi-threaded PortfolioSolver & CubeAndConquerSolver on SAT and UNSAT" {
+    const gpa = testing.allocator;
+
+    // 1. UNSAT: PHP(6,5) across 4 threads (both Portfolio with clause sharing AND Cube-and-Conquer!).
+    {
+        var php65 = try buildPhpFormula(gpa, 6, 5);
+        defer php65.deinit();
+
+        var pres = try portfolio.PortfolioSolver.solve(gpa, &php65, 4);
+        defer pres.deinit();
+        try testing.expectEqual(sat.SolveResult.unsat, pres.result);
+
+        var cnc = try portfolio.CubeAndConquerSolver.solve(gpa, &php65, 3, 4);
+        defer cnc.deinit();
+        try testing.expectEqual(sat.SolveResult.unsat, cnc.result);
+    }
+
+    // 2. SAT: 24-var structured 3-SAT solved by 4-thread Portfolio & Cube-and-Conquer with verified models!
+    {
+        var f = portfolio.CnfFormula.init(gpa);
+        defer f.deinit();
+        var prng = std.Random.DefaultPrng.init(0x9027_f011_0000_0042);
+        const rng = prng.random();
+        var plant: [24]bool = undefined;
+        for (0..24) |v| plant[v] = rng.boolean();
+        for (0..90) |_| {
+            var cl: [3]sat.Lit = undefined;
+            const force_slot = rng.uintLessThan(usize, 3);
+            for (0..3) |k| {
+                const v = rng.uintLessThan(u32, 24);
+                const sign = if (k == force_slot) !plant[v] else rng.boolean();
+                cl[k] = sat.litFromSign(v, sign);
+            }
+            try f.addClause(&cl);
+        }
+
+        for ([_]bool{ false, true }) |use_cnc| {
+            var res = if (use_cnc)
+                try portfolio.CubeAndConquerSolver.solve(gpa, &f, 3, 4)
+            else
+                try portfolio.PortfolioSolver.solve(gpa, &f, 4);
+            defer res.deinit();
+            try testing.expectEqual(sat.SolveResult.sat, res.result);
+            try testing.expectEqual(@as(usize, 24), res.model.len);
+            for (0..f.clauseCount()) |ci| {
+                var sat_c = false;
+                for (f.clauseSlice(ci)) |l| {
+                    if (res.model[sat.varOf(l)] != sat.isNeg(l)) {
+                        sat_c = true;
+                        break;
+                    }
+                }
+                try testing.expect(sat_c);
+            }
+        }
+    }
+}
+
+test "oom: fp + alive exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const v1 = try alive.verifyCanonicalNaN(allocator, .fp8_e4m3fn, 0x7F);
+            try testing.expectEqual(alive.RewriteVerdict.proved, v1);
+            const v2 = try alive.verifyNaiveMinEqualsIeeeMin(allocator, .fp8_e4m3fn, .bitwise_exact);
+            try testing.expect(v2 == .counterexample);
+        }
+    }.run, .{});
+}
+
+test "oom: quant exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const qscript =
+                \\(declare-sort S 0)
+                \\(declare-fun f (S) S)
+                \\(declare-const a S)
+                \\(assert (forall ((x S)) (= (f (f x)) x)))
+                \\(assert (distinct (f (f a)) a))
+                \\(check-sat)
+            ;
+            const qout = try smtlib.SmtLibRunner.runToString(allocator, qscript);
+            defer allocator.free(qout);
+            try testing.expectEqualStrings("unsat\n", qout);
+        }
+    }.run, .{});
+}
+
+test "oom: portfolio exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var php32 = try buildPhpFormula(allocator, 3, 2);
+            defer php32.deinit();
+            var bus = sat.SharedClauseBus.init(allocator);
+            defer bus.deinit();
+            bus.publish(0, &.{sat.posLit(0)});
+            var pres = try portfolio.PortfolioSolver.solve(allocator, &php32, 1);
+            defer pres.deinit();
+            try testing.expectEqual(sat.SolveResult.unsat, pres.result);
         }
     }.run, .{});
 }

@@ -21,6 +21,12 @@ pub const alive = @import("alive.zig");
 pub const quant = @import("quant.zig");
 pub const portfolio = @import("portfolio.zig");
 
+// Phase 4 Arrays, Word-Level BV Opt / AIG Sweeping, MaxSMT/OMT & Nonlinear Arithmetic modules
+pub const arrays = @import("arrays.zig");
+pub const bv_opt = @import("bv_opt.zig");
+pub const omt = @import("omt.zig");
+pub const nia = @import("nia.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;
@@ -56,6 +62,14 @@ pub const QuantEngine = quant.QuantEngine;
 pub const CnfFormula = portfolio.CnfFormula;
 pub const PortfolioSolver = portfolio.PortfolioSolver;
 pub const CubeAndConquerSolver = portfolio.CubeAndConquerSolver;
+
+pub const ArraySolver = arrays.ArraySolver;
+pub const WordBvOpt = bv_opt.WordBvOpt;
+pub const WordInfo = bv_opt.WordInfo;
+pub const MaxSmtOptimizer = omt.MaxSmtOptimizer;
+pub const OmtOptimizer = omt.OmtOptimizer;
+pub const NiaSolver = nia.NiaSolver;
+pub const NraSolver = nia.NraSolver;
 
 test {
     _ = @import("tests.zig");

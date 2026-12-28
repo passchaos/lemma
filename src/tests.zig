@@ -17,6 +17,10 @@ const fp = @import("fp.zig");
 const alive = @import("alive.zig");
 const quant = @import("quant.zig");
 const portfolio = @import("portfolio.zig");
+const arrays = @import("arrays.zig");
+const bv_opt = @import("bv_opt.zig");
+const omt = @import("omt.zig");
+const nia = @import("nia.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -1888,6 +1892,454 @@ test "oom: portfolio exhaustive allocation failure safety" {
             var pres = try portfolio.PortfolioSolver.solve(allocator, &php32, 1);
             defer pres.deinit();
             try testing.expectEqual(sat.SolveResult.unsat, pres.result);
+        }
+    }.run, .{});
+}
+
+// ===========================================================================
+// Phase 4 Tests: Theory of Arrays (QF_AX / QF_AUFLIA / QF_ABV),
+// Word-Level BV Opt + AIG SAT-Sweeping, MaxSMT / OMT, QF_NIA / QF_NRA & OOM
+// ===========================================================================
+
+test "arrays: QF_AX Read-Over-Write, Extensionality, QF_AUFLIA GPU aliasing & QF_ABV" {
+    const gpa = testing.allocator;
+
+    // 1. QF_AX Read-Over-Write (same index & different index) + SAT when indices unconstrained.
+    {
+        const script =
+            \\(set-logic QF_AX)
+            \\(declare-sort Idx 0)
+            \\(declare-sort Val 0)
+            \\(declare-const a (Array Idx Val))
+            \\(declare-const i Idx)
+            \\(declare-const j Idx)
+            \\(declare-const v Val)
+            \\(declare-const w Val)
+            \\(push 1)
+            \\(assert (distinct i j))
+            \\(assert (distinct (select (store (store a i v) j w) i) v))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (distinct v w))
+            \\(assert (= (select (store (store a i v) j w) i) w))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\nsat\n", out);
+    }
+
+    // 2. QF_AX Extensionality:
+    //    (a) Identity write: `store(a, i, select(a, i)) != a` -> UNSAT
+    //    (b) Overwrite shadow: `store(store(a, i, v), i, w) != store(a, i, w)` -> UNSAT
+    //    (c) Disjoint write commutativity: `i != j => store(store(a,i,v),j,w) == store(store(a,j,w),i,v)` -> UNSAT!
+    {
+        const ext_scripts = [_][]const u8{
+            \\(set-logic QF_AX)
+            \\(declare-sort I 0)
+            \\(declare-sort V 0)
+            \\(declare-const a (Array I V))
+            \\(declare-const i I)
+            \\(assert (distinct (store a i (select a i)) a))
+            \\(check-sat)
+            ,
+            \\(set-logic QF_AX)
+            \\(declare-sort I 0)
+            \\(declare-sort V 0)
+            \\(declare-const a (Array I V))
+            \\(declare-const i I)
+            \\(declare-const v V)
+            \\(declare-const w V)
+            \\(assert (distinct (store (store a i v) i w) (store a i w)))
+            \\(check-sat)
+            ,
+            \\(set-logic QF_AX)
+            \\(declare-sort I 0)
+            \\(declare-sort V 0)
+            \\(declare-const a (Array I V))
+            \\(declare-const i I)
+            \\(declare-const j I)
+            \\(declare-const v V)
+            \\(declare-const w V)
+            \\(assert (distinct i j))
+            \\(assert (distinct (store (store a i v) j w) (store (store a j w) i v)))
+            \\(check-sat)
+        };
+        for (ext_scripts) |sc| {
+            const out = try smtlib.SmtLibRunner.runToString(gpa, sc);
+            defer gpa.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+    }
+
+    // 3. QF_AUFLIA: GPU even/odd stride non-aliasing (`2*tid != 2*tid + 1`) combined with LIA!
+    {
+        const script =
+            \\(set-logic QF_AUFLIA)
+            \\(declare-const buf (Array Int Int))
+            \\(declare-const tid Int)
+            \\(declare-const val Int)
+            \\(assert (and (<= 0 tid) (< tid 32)))
+            \\(assert (distinct (select (store buf (* 2 tid) val) (+ (* 2 tid) 1)) (select buf (+ (* 2 tid) 1))))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 4. QF_ABV: Bit-Vector Indexed & Valued Memory Array (`(Array (_ BitVec 8) (_ BitVec 16))`)!
+    {
+        const script =
+            \\(set-logic QF_ABV)
+            \\(declare-const mem (Array (_ BitVec 8) (_ BitVec 16)))
+            \\(declare-const base (_ BitVec 8))
+            \\(assert (distinct (select (store mem (bvadd base #x04) #xBEEF) (bvadd #x04 base)) #xBEEF))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "bv_opt: word-level known-bits/intervals, algebraic norm, slicing & AIG SAT-sweeping" {
+    const gpa = testing.allocator;
+
+    // 1. Word-level known-bits, unsigned interval & bit-width slicing (0 SAT calls!).
+    {
+        var opt = bv_opt.WordBvOpt.init(gpa);
+        defer opt.deinit();
+
+        const x = try opt.mkVar(32);
+        const y = try opt.mkVar(32);
+        const c15 = try opt.mkConst(32, 15);
+        const c16 = try opt.mkConst(32, 16);
+        const c4 = try opt.mkConst(32, 4);
+        const c1 = try opt.mkConst(32, 1);
+        const c0 = try opt.mkConst(32, 0);
+
+        // `(x & 15) < 16` proved in O(1) via unsigned interval `[0, 15] < [16, 16]`!
+        try testing.expectEqual(bv_opt.TriVerdict.proved_true, try opt.tryProveUlt(try opt.mkAnd(x, c15), c16));
+        // `((x << 4) & 15) == 0` proved in O(1) via known-zeros!
+        try testing.expectEqual(bv_opt.TriVerdict.proved_true, try opt.tryProveEq(try opt.mkAnd(try opt.mkShl(x, c4), c15), c0));
+        // `(x | 1) != 0` proved in O(1) via known-ones!
+        try testing.expectEqual(bv_opt.TriVerdict.proved_false, try opt.tryProveEq(try opt.mkOr(x, c1), c0));
+
+        // 32-bit Hacker's Delight identities proved purely at word level (0 SAT calls!):
+        const hd1_lhs = try opt.mkAdd(try opt.mkXor(x, y), try opt.mkShl(try opt.mkAnd(x, y), c1));
+        const hd1_rhs = try opt.mkAdd(x, y);
+        try testing.expectEqual(bv_opt.ProofVerdict.unsat, try opt.proveEqual(hd1_lhs, hd1_rhs));
+
+        const hd2_lhs = try opt.mkAdd(try opt.mkOr(x, y), try opt.mkAnd(x, y));
+        try testing.expectEqual(bv_opt.ProofVerdict.unsat, try opt.proveEqual(hd2_lhs, hd1_rhs));
+
+        // Bit-width slicing: low 8 bits of 64-bit `(a * b)` == `a[7:0] * b[7:0]`!
+        const a64 = try opt.mkVar(64);
+        const b64 = try opt.mkVar(64);
+        const slice_lhs = try opt.mkExtract(try opt.mkMul(a64, b64), 7, 0);
+        const slice_rhs = try opt.mkMul(try opt.mkExtract(a64, 7, 0), try opt.mkExtract(b64, 7, 0));
+        try testing.expectEqual(bv_opt.ProofVerdict.unsat, try opt.proveEqual(slice_lhs, slice_rhs));
+        try testing.expectEqual(@as(usize, 0), opt.sat_fallback_proofs);
+    }
+
+    // 2. Structural AIG SAT-Sweeping (`proveAigUnsatSwept`) on RAW un-rewritten 32-bit & 64-bit BvBuilder circuits!
+    for ([_]u8{ 32, 64 }) |w| {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        const x = try bvb.bvVar("x", w);
+        const y = try bvb.bvVar("y", w);
+        const lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvShl(try bvb.bvAnd(x, y), try bv.BvBuilder.bvConst(w, 1)));
+        const rhs = try bvb.bvAdd(x, y);
+        const ne = try bvb.bvNe(lhs, rhs);
+        var merges: usize = 0;
+        const res = try bv_opt.proveAigUnsatSwept(gpa, &bvb.aig, ne, &merges);
+        try testing.expectEqual(sat.SolveResult.unsat, res);
+        try testing.expect(merges > 0);
+    }
+
+    // 3. Structural AIG SAT-Sweeping counterexample detection on false identity `(x ^ y) + (x & y) == x + y`!
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+        const x = try bvb.bvVar("x", 32);
+        const y = try bvb.bvVar("y", 32);
+        const bad_lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvAnd(x, y));
+        const rhs = try bvb.bvAdd(x, y);
+        const ne = try bvb.bvNe(bad_lhs, rhs);
+        const res = try bv_opt.proveAigUnsatSwept(gpa, &bvb.aig, ne, null);
+        try testing.expectEqual(sat.SolveResult.sat, res);
+    }
+}
+
+test "omt: core-guided weighted MaxSMT (OLL) + exact linear & lexicographic OMT" {
+    const gpa = testing.allocator;
+
+    // 1. Weighted MaxSMT: Register Allocation / Spill-Cost Minimization!
+    //    4 live values v0..v3 competing for a 2-register clique (all pairwise interfering -> at most 2 kept in regs!),
+    //    with spill weights [10, 4, 7, 2]. Optimal keeps {v0 (10), v2 (7)} and spills {v1 (4), v3 (2)} => cost == 6!
+    {
+        var s = try smt.SmtSolver.init(gpa);
+        defer s.deinit();
+        var v: [4]sat.Lit = undefined;
+        for (0..4) |i| v[i] = try s.newBoolVar();
+
+        // Hard constraint: at most 2 of {v0, v1, v2, v3} can be TRUE (every triple cannot all be TRUE).
+        for (0..4) |i| {
+            for (i + 1..4) |j| {
+                for (j + 1..4) |k| {
+                    try s.assertClause(&.{ sat.neg(v[i]), sat.neg(v[j]), sat.neg(v[k]) });
+                }
+            }
+        }
+
+        var opt = omt.MaxSmtOptimizer.init(gpa, &s);
+        defer opt.deinit();
+        const weights = [_]u64{ 10, 4, 7, 2 };
+        for (0..4) |i| try opt.addSoft(v[i], weights[i]);
+
+        var res = try opt.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .optimal);
+        try testing.expectEqual(@as(u64, 6), res.optimal.cost);
+        try testing.expect(res.optimal.satisfied[0]); // weight 10 kept
+        try testing.expect(!res.optimal.satisfied[1]); // weight 4 spilled
+        try testing.expect(res.optimal.satisfied[2]); // weight 7 kept
+        try testing.expect(!res.optimal.satisfied[3]); // weight 2 spilled
+    }
+
+    // 2. SMT-LIB2 `(assert-soft ... :weight w)` + `(get-objectives)`!
+    {
+        const script =
+            \\(set-logic QF_LIA)
+            \\(declare-const a Bool)
+            \\(declare-const b Bool)
+            \\(declare-const c Bool)
+            \\(assert (not (and a b c)))
+            \\(assert-soft a :weight 5)
+            \\(assert-soft b :weight 3)
+            \\(assert-soft c :weight 8)
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n(objectives\n  (soft-penalty 3)\n)\n", out);
+    }
+
+    // 3. SMT-LIB2 Lexicographic Multi-Objective OMT:
+    //    `x >= 0, y >= 0, x + y >= 10, 2x + y >= 14`:
+    //    Objective 1: minimize `3x + 2y` -> minimum is `24` (at `x=4, y=6` or `x=6, y=4`? Wait:
+    //    at (4,6): 3*4+2*6=24, x+y=10, 2x+y=14; at (5,5): 25; at (2,10): 26 -> unique min 24 at x=4,y=6!).
+    //    Let's make Objective 1 have multiple optima: `minimize (x + y)` -> min is `10` (achieved at `(4,6), (5,5), ..., (10,0)`),
+    //    Objective 2 (lexicographic tie-breaker): `maximize x` subject to `x <= 8` -> `x = 8, y = 2`!
+    {
+        const script =
+            \\(set-logic QF_LIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (>= x 0))
+            \\(assert (<= x 8))
+            \\(assert (>= y 0))
+            \\(assert (>= (+ x y) 10))
+            \\(assert (>= (+ (* 2 x) y) 14))
+            \\(minimize (+ x y))
+            \\(maximize x)
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n(objectives\n  (obj!0 10)\n  (obj!1 8)\n)\n", out);
+    }
+}
+
+test "nia: QF_NIA Blackwell SMEM tile optimization, UNSAT proofs & QF_NRA continuous bounds" {
+    const gpa = testing.allocator;
+
+    // 1. Blackwell 227 KB SMEM Nonlinear Tile Optimization:
+    //    Maximize `tile_m * tile_n` subject to:
+    //      tile_m in [64, 512], 32 | tile_m
+    //      tile_n in [64, 512], 32 | tile_n
+    //      double-buffered BF16: `4 * tile_m * tile_n <= 232448` (i.e. `tile_m * tile_n <= 58112`)
+    //      aspect ratio: `tile_m <= 2 * tile_n` and `tile_n <= 2 * tile_m`
+    //    Exact global optimum: `(256, 224)` or `(224, 256)` => `tile_m * tile_n == 57344` (`229376 bytes <= 232448`)!
+    {
+        var ns = nia.NiaSolver.init(gpa);
+        defer ns.deinit();
+        const tm = try ns.addVarDiv(64, 512, 32);
+        const tn = try ns.addVarDiv(64, 512, 32);
+        const eb = try ns.addVar(4, 4); // 2 buffers * 2 bytes (BF16) = 4 bytes/elem
+        const area = try ns.addProduct(tm, tn);
+        const smem_bytes = try ns.addProduct(area, eb);
+        try ns.addLe(&.{.{ .var_id = smem_bytes, .coeff = 1 }}, 232448);
+        try ns.addLe(&.{ .{ .var_id = tm, .coeff = 1 }, .{ .var_id = tn, .coeff = -2 } }, 0);
+        try ns.addLe(&.{ .{ .var_id = tn, .coeff = 1 }, .{ .var_id = tm, .coeff = -2 } }, 0);
+
+        var opt_res = try ns.optimize(area, .maximize);
+        defer opt_res.deinit();
+        try testing.expect(opt_res == .optimal);
+        try testing.expectEqual(@as(i128, 57344), opt_res.optimal.value);
+        const m_val = opt_res.optimal.model.get(tm);
+        const n_val = opt_res.optimal.model.get(tn);
+        try testing.expectEqual(@as(i128, 57344), m_val * n_val);
+        try testing.expect(m_val * n_val * 4 <= 232448);
+    }
+
+    // 2. QF_NIA Nonlinear UNSAT Proof: `x >= 0, y >= 0, x + y <= 19, x * y >= 100` (AM-GM max is 9*10 = 90 < 100)!
+    {
+        var ns = nia.NiaSolver.init(gpa);
+        defer ns.deinit();
+        const x = try ns.addVar(0, 19);
+        const y = try ns.addVar(0, 19);
+        const xy = try ns.addProduct(x, y);
+        try ns.addLe(&.{ .{ .var_id = x, .coeff = 1 }, .{ .var_id = y, .coeff = 1 } }, 19);
+        try ns.addGe(&.{.{ .var_id = xy, .coeff = 1 }}, 100);
+
+        var res = try ns.solve();
+        defer res.deinit();
+        try testing.expectEqual(nia.NiaResult.unsat, res);
+    }
+
+    // 3. QF_NIA Symbolic Stride Product Feasibility: `s0 * s1 == 128`, `s0 >= 8`, `s1 >= 8`, `s0 + s1 <= 24`!
+    {
+        var ns = nia.NiaSolver.init(gpa);
+        defer ns.deinit();
+        const s0 = try ns.addVar(8, 32);
+        const s1 = try ns.addVar(8, 32);
+        const p = try ns.addProduct(s0, s1);
+        try ns.addEq(&.{.{ .var_id = p, .coeff = 1 }}, 128);
+        try ns.addLe(&.{ .{ .var_id = s0, .coeff = 1 }, .{ .var_id = s1, .coeff = 1 } }, 24);
+
+        var res = try ns.solve();
+        defer res.deinit();
+        try testing.expect(res == .sat);
+        try testing.expectEqual(@as(i128, 128), res.sat.get(s0) * res.sat.get(s1));
+        try testing.expect(res.sat.get(s0) + res.sat.get(s1) <= 24);
+    }
+
+    // 4. QF_NRA Continuous Nonlinear Arithmetic:
+    //    (a) `x^2 + y^2 <= 1` and `x + y >= 2` -> UNSAT (Cauchy-Schwarz: `(x+y)^2 <= 2(x^2+y^2) <= 2 < 4`)!
+    {
+        var nra = nia.NraSolver.init(gpa);
+        defer nra.deinit();
+        const x = try nra.addVar(-2.0, 2.0);
+        const y = try nra.addVar(-2.0, 2.0);
+        const x2 = try nra.addProduct(x, x);
+        const y2 = try nra.addProduct(y, y);
+        try nra.addLe(&.{ .{ .var_id = x2, .coeff = 1.0 }, .{ .var_id = y2, .coeff = 1.0 } }, 1.0);
+        try nra.addLe(&.{ .{ .var_id = x, .coeff = -1.0 }, .{ .var_id = y, .coeff = -1.0 } }, -2.0);
+        var res = try nra.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+    }
+    //    (b) `x * y == 2`, `x + y == 3` on `x in [0.5, 1.5], y in [1.5, 2.5]` -> SAT (`x ≈ 1, y ≈ 2`)!
+    {
+        var nra = nia.NraSolver.init(gpa);
+        defer nra.deinit();
+        const x = try nra.addVar(0.5, 1.5);
+        const y = try nra.addVar(1.5, 2.5);
+        const xy = try nra.addProduct(x, y);
+        try nra.addLe(&.{.{ .var_id = xy, .coeff = 1.0 }}, 2.0);
+        try nra.addLe(&.{.{ .var_id = xy, .coeff = -1.0 }}, -2.0);
+        try nra.addLe(&.{ .{ .var_id = x, .coeff = 1.0 }, .{ .var_id = y, .coeff = 1.0 } }, 3.0);
+        try nra.addLe(&.{ .{ .var_id = x, .coeff = -1.0 }, .{ .var_id = y, .coeff = -1.0 } }, -3.0);
+        var res = try nra.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .sat);
+        try testing.expect(@abs(res.sat[x] - 1.0) < 1e-3);
+        try testing.expect(@abs(res.sat[y] - 2.0) < 1e-3);
+    }
+}
+
+test "oom: arrays exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const script =
+                \\(set-logic QF_AX)
+                \\(declare-sort I 0)
+                \\(declare-sort V 0)
+                \\(declare-const a (Array I V))
+                \\(declare-const i I)
+                \\(assert (distinct (store a i (select a i)) a))
+                \\(check-sat)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+    }.run, .{});
+}
+
+test "oom: bv_opt exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var opt = bv_opt.WordBvOpt.init(allocator);
+            defer opt.deinit();
+            const x = try opt.mkVar(16);
+            const y = try opt.mkVar(16);
+            const c1 = try opt.mkConst(16, 1);
+            const lhs = try opt.mkAdd(try opt.mkXor(x, y), try opt.mkShl(try opt.mkAnd(x, y), c1));
+            const rhs = try opt.mkAdd(x, y);
+            try testing.expectEqual(bv_opt.ProofVerdict.unsat, try opt.proveEqual(lhs, rhs));
+
+            // Also cover AIG SAT-sweeping OOM path on 8-bit circuit!
+            var bvb = try bv.BvBuilder.init(allocator);
+            defer bvb.deinit();
+            const bx = try bvb.bvVar("x", 8);
+            const by = try bvb.bvVar("y", 8);
+            const bl = try bvb.bvAdd(try bvb.bvXor(bx, by), try bvb.bvShl(try bvb.bvAnd(bx, by), try bv.BvBuilder.bvConst(8, 1)));
+            const br = try bvb.bvAdd(bx, by);
+            try testing.expectEqual(sat.SolveResult.unsat, try bv_opt.proveAigUnsatSwept(allocator, &bvb.aig, try bvb.bvNe(bl, br), null));
+        }
+    }.run, .{});
+}
+
+test "oom: omt exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const script =
+                \\(set-logic QF_LIA)
+                \\(declare-const x Int)
+                \\(assert (>= x 2))
+                \\(assert (<= x 5))
+                \\(minimize x)
+                \\(check-sat)
+                \\(get-objectives)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n(objectives\n  (obj!0 2)\n)\n", out);
+
+            var s = try smt.SmtSolver.init(allocator);
+            defer s.deinit();
+            const a = try s.newBoolVar();
+            const b = try s.newBoolVar();
+            try s.assertClause(&.{ sat.neg(a), sat.neg(b) });
+            var mx = omt.MaxSmtOptimizer.init(allocator, &s);
+            defer mx.deinit();
+            try mx.addSoft(a, 5);
+            try mx.addSoft(b, 2);
+            var mr = try mx.solve();
+            defer mr.deinit(allocator);
+            try testing.expectEqual(@as(u64, 2), mr.optimal.cost);
+        }
+    }.run, .{});
+}
+
+test "oom: nia exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var ns = nia.NiaSolver.init(allocator);
+            defer ns.deinit();
+            const x = try ns.addVar(0, 7);
+            const y = try ns.addVar(0, 7);
+            const xy = try ns.addProduct(x, y);
+            try ns.addLe(&.{ .{ .var_id = x, .coeff = 1 }, .{ .var_id = y, .coeff = 1 } }, 7);
+            try ns.addGe(&.{.{ .var_id = xy, .coeff = 1 }}, 15);
+            var res = try ns.solve();
+            defer res.deinit();
+            try testing.expectEqual(nia.NiaResult.unsat, res);
         }
     }.run, .{});
 }

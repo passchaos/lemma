@@ -26,12 +26,12 @@ pub const BvError = Allocator.Error || error{
     InvalidExtract,
 };
 
-const AigGate = struct {
+pub const AigGate = struct {
     lhs: AigLit, // canonical lhs < rhs
     rhs: AigLit,
 };
 
-const AigNode = union(enum) {
+pub const AigNode = union(enum) {
     const_zero,
     input: u32,
     and_gate: AigGate,

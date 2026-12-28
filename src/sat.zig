@@ -232,6 +232,9 @@ pub const SatSolver = struct {
     worker_id: u32 = 0,
     bus_cursor: usize = 0,
 
+    // Minimal UNSAT core (subset of user assumption literals) after `solveWithAssumptions` returns `.unsat`
+    unsat_core: std.ArrayList(Lit) = .empty,
+
     // Optional DRAT/RUP proof logging
     enable_proof_log: bool = false,
     orig_clauses_log: std.ArrayList([]Lit) = .empty,
@@ -287,6 +290,13 @@ pub const SatSolver = struct {
             .delete => |l| self.allocator.free(l),
         };
         self.rup_steps.deinit(self.allocator);
+        self.unsat_core.deinit(self.allocator);
+    }
+
+    /// Returns the minimal UNSAT core (subset of user assumption literals) from the last
+    /// `.unsat` call to `solveWithAssumptions` / `solveWithTheory`.
+    pub fn unsatCore(self: *const SatSolver) []const Lit {
+        return self.unsat_core.items;
     }
 
     pub fn varCount(self: *const SatSolver) usize {
@@ -642,7 +652,9 @@ pub const SatSolver = struct {
                         try self.trail_lim.append(self.allocator, @intCast(self.trail.items.len));
                     },
                     .false_ => {
-                        // Assumption contradicted! UNSAT under current assumptions.
+                        // Assumption contradicted! Extract minimal UNSAT core of user assumptions.
+                        const scope_count = self.scope_lits.items.len;
+                        try self.analyzeFinal(a_lit, scope_count, theory);
                         self.backtrackWithTheory(0, theory);
                         return .unsat;
                     },
@@ -906,6 +918,67 @@ pub const SatSolver = struct {
         bt_level: u32,
         lbd: u16,
     };
+
+    /// MiniSat-style `analyzeFinal` generalized to CDCL(T) theory propagations.
+    /// Populates `self.unsat_core` with the minimal subset of user assumption literals
+    /// (those at decision level > `scope_count`) responsible for contradicting `failing_assumption`.
+    fn analyzeFinal(self: *SatSolver, failing_assumption: Lit, scope_count: usize, theory: anytype) !void {
+        self.unsat_core.clearRetainingCapacity();
+        const cur_level = self.currentLevel();
+        if (cur_level >= scope_count) {
+            try self.unsat_core.append(self.allocator, failing_assumption);
+        }
+        if (cur_level == 0) return;
+
+        var to_clear: std.ArrayList(Var) = .empty;
+        defer {
+            for (to_clear.items) |v| self.seen.items[v] = 0;
+            to_clear.deinit(self.allocator);
+        }
+        var exp_buf: std.ArrayList(Lit) = .empty;
+        defer exp_buf.deinit(self.allocator);
+
+        const fv = varOf(failing_assumption);
+        if (self.levels.items[fv] > 0) {
+            self.seen.items[fv] = 1;
+            try to_clear.append(self.allocator, fv);
+        }
+
+        const stop_idx = self.trail_lim.items[0];
+        var idx: usize = self.trail.items.len;
+        while (idx > stop_idx) {
+            idx -= 1;
+            const p = self.trail.items[idx];
+            const v = varOf(p);
+            if (self.seen.items[v] == 0) continue;
+            const r = self.reasons.items[v];
+            if (r == invalid_clause) {
+                // Decision literal (i.e., an assumption): include in core if it is a user assumption.
+                if (self.levels.items[v] > scope_count) {
+                    try self.unsat_core.append(self.allocator, p);
+                }
+            } else if (r == theory_reason_tag) {
+                exp_buf.clearRetainingCapacity();
+                try theory.explain(self, p, &exp_buf);
+                for (exp_buf.items) |q| {
+                    const qv = varOf(q);
+                    if (qv != v and self.levels.items[qv] > 0 and self.seen.items[qv] == 0) {
+                        self.seen.items[qv] = 1;
+                        try to_clear.append(self.allocator, qv);
+                    }
+                }
+            } else {
+                const cl = self.clauseSlice(r);
+                for (cl) |q| {
+                    const qv = varOf(q);
+                    if (qv != v and self.levels.items[qv] > 0 and self.seen.items[qv] == 0) {
+                        self.seen.items[qv] = 1;
+                        try to_clear.append(self.allocator, qv);
+                    }
+                }
+            }
+        }
+    }
 
     fn analyzeConflict(
         self: *SatSolver,

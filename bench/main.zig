@@ -685,6 +685,307 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("\nlemma Phase 4 Arrays + Word-Level BV Opt / AIG Sweeping + OMT/MaxSMT + QF_NIA/NRA (ReleaseFast)\n", .{});
+    try out.print("=======================================================================================\n", .{});
+
+    // 24. Before/After 32-bit & 64-bit Hacker's Delight BV Speedup:
+    //     Baseline raw bit-blasting vs AIG SAT-Sweeping vs WordBvOpt word-level normalization!
+    {
+        // (a) Baseline raw 32-bit bit-blasting (same workload as Phase 2 row 11)
+        const base_iters: usize = 50;
+        var sink: usize = 0;
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..base_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const x = try bvb.bvVar("x", 32);
+            const y = try bvb.bvVar("y", 32);
+            const lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvShl(try bvb.bvAnd(x, y), try lemma.BvBuilder.bvConst(32, 1)));
+            const rhs = try bvb.bvAdd(x, y);
+            try bvb.aig.assertTrue(&s, try bvb.bvNe(lhs, rhs));
+            sink += @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_base32 = nsPerOp(t0_b, t1_b, base_iters);
+        try printRow(out, "BV 32-bit Hacker's Delight (raw baseline)", base_iters, ns_base32);
+
+        // (b) Structural AIG SAT-Sweeping on RAW 32-bit circuit (no algebraic shortcut!)
+        const sw32_iters: usize = 200;
+        const t0_s32 = Io.Clock.now(.awake, io);
+        for (0..sw32_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            const x = try bvb.bvVar("x", 32);
+            const y = try bvb.bvVar("y", 32);
+            const lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvShl(try bvb.bvAnd(x, y), try lemma.BvBuilder.bvConst(32, 1)));
+            const rhs = try bvb.bvAdd(x, y);
+            sink += @intFromBool((try lemma.bv_opt.proveAigUnsatSwept(gpa, &bvb.aig, try bvb.bvNe(lhs, rhs), null)) == .unsat);
+        }
+        const t1_s32 = Io.Clock.now(.awake, io);
+        const ns_sw32 = nsPerOp(t0_s32, t1_s32, sw32_iters);
+        try printRow(out, "BV 32-bit Hacker's Delight (AIG SAT-Sweep)", sw32_iters, ns_sw32);
+
+        // (c) Structural AIG SAT-Sweeping on RAW 64-bit circuit (2^128 inputs, no algebraic shortcut!)
+        const sw64_iters: usize = 100;
+        const t0_s64 = Io.Clock.now(.awake, io);
+        for (0..sw64_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            const x = try bvb.bvVar("x", 64);
+            const y = try bvb.bvVar("y", 64);
+            const lhs = try bvb.bvAdd(try bvb.bvXor(x, y), try bvb.bvShl(try bvb.bvAnd(x, y), try lemma.BvBuilder.bvConst(64, 1)));
+            const rhs = try bvb.bvAdd(x, y);
+            sink += @intFromBool((try lemma.bv_opt.proveAigUnsatSwept(gpa, &bvb.aig, try bvb.bvNe(lhs, rhs), null)) == .unsat);
+        }
+        const t1_s64 = Io.Clock.now(.awake, io);
+        const ns_sw64 = nsPerOp(t0_s64, t1_s64, sw64_iters);
+        try printRow(out, "BV 64-bit Hacker's Delight (AIG SAT-Sweep)", sw64_iters, ns_sw64);
+
+        // (d) WordBvOpt word-level normalization + known-bits + slicing (32-bit & 64-bit!)
+        const w_iters: usize = 10_000;
+        const t0_w = Io.Clock.now(.awake, io);
+        for (0..w_iters) |_| {
+            var opt = lemma.WordBvOpt.init(gpa);
+            defer opt.deinit();
+            const x = try opt.mkVar(64);
+            const y = try opt.mkVar(64);
+            const c1 = try opt.mkConst(64, 1);
+            const lhs = try opt.mkAdd(try opt.mkXor(x, y), try opt.mkShl(try opt.mkAnd(x, y), c1));
+            const rhs = try opt.mkAdd(x, y);
+            sink += @intFromBool((try opt.proveEqual(lhs, rhs)) == .unsat);
+        }
+        const t1_w = Io.Clock.now(.awake, io);
+        const ns_word64 = nsPerOp(t0_w, t1_w, w_iters);
+        try printRow(out, "BV 64-bit Hacker's Delight (WordBvOpt)", w_iters, ns_word64);
+
+        try out.print("  -> 32-bit AIG SAT-Sweep speedup: {d:.1}x | 64-bit WordBvOpt speedup vs 32-bit raw: {d:.0}x\n", .{
+            ns_base32 / ns_sw32,
+            ns_base32 / ns_word64,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 25. First-Class Theory of Arrays: QF_AX Read-Over-Write & Extensionality
+    {
+        const script =
+            \\(set-logic QF_AX)
+            \\(declare-sort Idx 0)
+            \\(declare-sort Val 0)
+            \\(declare-const a (Array Idx Val))
+            \\(declare-const i Idx)
+            \\(declare-const j Idx)
+            \\(declare-const v Val)
+            \\(declare-const w Val)
+            \\(assert (distinct i j))
+            \\(assert (distinct (select (store (store a i v) j w) i) v))
+            \\(check-sat)
+        ;
+        const iters: usize = 2_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Arrays QF_AX Read-Over-Write (SMT-LIB2)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const script =
+            \\(set-logic QF_AX)
+            \\(declare-sort I 0)
+            \\(declare-sort V 0)
+            \\(declare-const a (Array I V))
+            \\(declare-const i I)
+            \\(declare-const j I)
+            \\(declare-const v V)
+            \\(declare-const w V)
+            \\(assert (distinct i j))
+            \\(assert (distinct (store (store a i v) j w) (store (store a j w) i v)))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Arrays QF_AX Extensionality write-commute", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const script =
+            \\(set-logic QF_AUFLIA)
+            \\(declare-const buf (Array Int Int))
+            \\(declare-const tid Int)
+            \\(declare-const val Int)
+            \\(assert (and (<= 0 tid) (< tid 32)))
+            \\(assert (distinct (select (store buf (* 2 tid) val) (+ (* 2 tid) 1)) (select buf (+ (* 2 tid) 1))))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Arrays QF_AUFLIA GPU even/odd non-aliasing", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const script =
+            \\(set-logic QF_ABV)
+            \\(declare-const mem (Array (_ BitVec 8) (_ BitVec 16)))
+            \\(declare-const base (_ BitVec 8))
+            \\(assert (distinct (select (store mem (bvadd base #x04) #xBEEF) (bvadd #x04 base)) #xBEEF))
+            \\(check-sat)
+        ;
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "Arrays QF_ABV BV-indexed 8x16 memory proof", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 26. OMT & Weighted MaxSMT (Core-Guided OLL + Lexicographic Multi-Objective)
+    {
+        const iters: usize = 2_000;
+        var sink: u64 = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var s = try lemma.SmtSolver.init(gpa);
+            defer s.deinit();
+            var v: [4]lemma.sat.Lit = undefined;
+            for (0..4) |i| v[i] = try s.newBoolVar();
+            for (0..4) |i| {
+                for (i + 1..4) |j| {
+                    for (j + 1..4) |k| {
+                        try s.assertClause(&.{ lemma.sat.neg(v[i]), lemma.sat.neg(v[j]), lemma.sat.neg(v[k]) });
+                    }
+                }
+            }
+            var mx = lemma.MaxSmtOptimizer.init(gpa, &s);
+            defer mx.deinit();
+            const weights = [_]u64{ 10, 4, 7, 2 };
+            for (0..4) |i| try mx.addSoft(v[i], weights[i]);
+            var r = try mx.solve();
+            sink += r.optimal.cost;
+            r.deinit(gpa);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "MaxSMT OLL weighted regalloc spill (4v/2r)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const script =
+            \\(set-logic QF_LIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (>= x 0))
+            \\(assert (<= x 8))
+            \\(assert (>= y 0))
+            \\(assert (>= (+ x y) 10))
+            \\(assert (>= (+ (* 2 x) y) 14))
+            \\(minimize (+ x y))
+            \\(maximize x)
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "OMT Lexicographic 2-obj QF_LIA (SMT-LIB2)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 27. Nonlinear Arithmetic (`QF_NIA` Blackwell 227KB SMEM Tile Opt & `QF_NRA` Cauchy-Schwarz)
+    {
+        const iters: usize = 200;
+        var sink: i128 = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var ns = lemma.NiaSolver.init(gpa);
+            defer ns.deinit();
+            const tm = try ns.addVarDiv(64, 512, 32);
+            const tn = try ns.addVarDiv(64, 512, 32);
+            const eb = try ns.addVar(4, 4);
+            const area = try ns.addProduct(tm, tn);
+            const smem = try ns.addProduct(area, eb);
+            try ns.addLe(&.{.{ .var_id = smem, .coeff = 1 }}, 232448);
+            try ns.addLe(&.{ .{ .var_id = tm, .coeff = 1 }, .{ .var_id = tn, .coeff = -2 } }, 0);
+            try ns.addLe(&.{ .{ .var_id = tn, .coeff = 1 }, .{ .var_id = tm, .coeff = -2 } }, 0);
+            var r = try ns.optimize(area, .maximize);
+            sink += r.optimal.value;
+            r.deinit();
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_NIA Blackwell 227KB SMEM tile opt (max)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var ns = lemma.NiaSolver.init(gpa);
+            defer ns.deinit();
+            const x = try ns.addVar(0, 19);
+            const y = try ns.addVar(0, 19);
+            const xy = try ns.addProduct(x, y);
+            try ns.addLe(&.{ .{ .var_id = x, .coeff = 1 }, .{ .var_id = y, .coeff = 1 } }, 19);
+            try ns.addGe(&.{.{ .var_id = xy, .coeff = 1 }}, 100);
+            var r = try ns.solve();
+            sink += @intFromBool(r == .unsat);
+            r.deinit();
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_NIA AM-GM nonlinear UNSAT (x*y>=100)", iters, nsPerOp(t0, t1, iters));
+    }
+    {
+        const iters: usize = 5_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var nra = lemma.NraSolver.init(gpa);
+            defer nra.deinit();
+            const x = try nra.addVar(-2.0, 2.0);
+            const y = try nra.addVar(-2.0, 2.0);
+            const x2 = try nra.addProduct(x, x);
+            const y2 = try nra.addProduct(y, y);
+            try nra.addLe(&.{ .{ .var_id = x2, .coeff = 1.0 }, .{ .var_id = y2, .coeff = 1.0 } }, 1.0);
+            try nra.addLe(&.{ .{ .var_id = x, .coeff = -1.0 }, .{ .var_id = y, .coeff = -1.0 } }, -2.0);
+            var r = try nra.solve();
+            sink += @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_NRA Cauchy-Schwarz UNSAT (x^2+y^2<=1)", iters, nsPerOp(t0, t1, iters));
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

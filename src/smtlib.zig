@@ -7,6 +7,8 @@ const bv_mod = @import("bv.zig");
 const smt_mod = @import("smt.zig");
 const expr = @import("expr.zig");
 const quant_mod = @import("quant.zig");
+const arrays_mod = @import("arrays.zig");
+const omt_mod = @import("omt.zig");
 
 pub const SmtLibError = smt_mod.Error || error{
     ParseError,
@@ -23,6 +25,7 @@ pub const Sort = union(enum) {
     int,
     bv: u8,
     uninterpreted: u32,
+    array: arrays_mod.ArraySortId,
 
     pub fn eql(a: Sort, b: Sort) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -30,6 +33,7 @@ pub const Sort = union(enum) {
             .bool_, .int => true,
             .bv => |w| w == b.bv,
             .uninterpreted => |id| id == b.uninterpreted,
+            .array => |id| id == b.array,
         };
     }
 };
@@ -82,6 +86,7 @@ const EvalVal = union(enum) {
     int: LinearInt,
     bv: bv_mod.BvVal,
     uf: struct { sort_id: u32, term: euf_mod.TermId },
+    array: struct { sort_id: arrays_mod.ArraySortId, term: euf_mod.TermId },
 
     fn deinit(self: *EvalVal, allocator: Allocator) void {
         if (self.* == .int) self.int.deinit(allocator);
@@ -93,6 +98,7 @@ const EvalVal = union(enum) {
             .int => |*li| .{ .int = try li.clone(allocator) },
             .bv => |b| .{ .bv = b },
             .uf => |u| .{ .uf = u },
+            .array => |a| .{ .array = a },
         };
     }
 
@@ -102,6 +108,7 @@ const EvalVal = union(enum) {
             .int => .int,
             .bv => |b| .{ .bv = b.width },
             .uf => |u| .{ .uninterpreted = u.sort_id },
+            .array => |a| .{ .array = a.sort_id },
         };
     }
 };
@@ -226,6 +233,11 @@ pub const SmtLibRunner = struct {
     true_lit: sat.Lit = 0,
     bool_true_euf: euf_mod.TermId = 0,
     int_const_euf: std.AutoHashMapUnmanaged(i128, euf_mod.TermId) = .empty,
+    // OMT / MaxSMT state (`minimize`, `maximize`, `assert-soft`, `get-objectives`)
+    soft_clauses: std.ArrayList(omt_mod.SoftClause) = .empty,
+    objectives: std.ArrayList(omt_mod.LinearObjective) = .empty,
+    last_obj_outcomes: std.ArrayList(omt_mod.ObjectiveOutcome) = .empty,
+    last_maxsmt_cost: ?u64 = null,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
         var r: SmtLibRunner = .{
@@ -252,6 +264,10 @@ pub const SmtLibRunner = struct {
         self.sorts.deinit(self.allocator);
         for (self.sort_names.items) |sn| self.allocator.free(sn);
         self.sort_names.deinit(self.allocator);
+        self.soft_clauses.deinit(self.allocator);
+        for (self.objectives.items) |obj| self.allocator.free(obj.terms);
+        self.objectives.deinit(self.allocator);
+        self.last_obj_outcomes.deinit(self.allocator);
         self.int_const_euf.deinit(self.allocator);
         self.smt.deinit();
     }
@@ -338,14 +354,35 @@ pub const SmtLibRunner = struct {
                     n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
                 }
                 for (0..n) |_| try self.smt.pop();
+            } else if (std.mem.eql(u8, op, "assert-soft")) {
+                if (cmd.list.len < 2) return error.ParseError;
+                const lit = try self.evalBool(cmd.list[1]);
+                var weight: u64 = 1;
+                var k: usize = 2;
+                while (k + 1 < cmd.list.len) : (k += 2) {
+                    if (cmd.list[k] == .atom and std.mem.eql(u8, cmd.list[k].atom, ":weight") and cmd.list[k + 1] == .atom) {
+                        weight = std.fmt.parseInt(u64, cmd.list[k + 1].atom, 10) catch return error.ParseError;
+                    }
+                }
+                if (weight > 0) try self.soft_clauses.append(self.allocator, .{ .lit = lit, .weight = weight });
+            } else if (std.mem.eql(u8, op, "minimize") or std.mem.eql(u8, op, "maximize")) {
+                if (cmd.list.len != 2) return error.ParseError;
+                var li = try self.evalInt(cmd.list[1]);
+                defer li.deinit(self.allocator);
+                const dir: omt_mod.ObjDirection = if (std.mem.eql(u8, op, "minimize")) .minimize else .maximize;
+                const copy = try self.allocator.dupe(lia_mod.Term, li.terms.items);
+                errdefer self.allocator.free(copy);
+                try self.objectives.append(self.allocator, .{ .direction = dir, .terms = copy, .constant = li.constant });
             } else if (std.mem.eql(u8, op, "check-sat")) {
-                const res = try self.smt.checkSat();
+                const res = try self.runCheckSatOrOptimize();
                 self.last_result = res;
                 switch (res) {
                     .sat => try writer.writeAll("sat\n"),
                     .unsat => try writer.writeAll("unsat\n"),
                     .unknown => try writer.writeAll("unknown\n"),
                 }
+            } else if (std.mem.eql(u8, op, "get-objectives")) {
+                try self.writeObjectives(writer);
             } else if (std.mem.eql(u8, op, "get-model")) {
                 try self.writeModel(writer);
             } else {
@@ -381,6 +418,13 @@ pub const SmtLibRunner = struct {
                     if (w == 0 or w > 64) return error.InvalidWidth;
                     return .{ .bv = w };
                 }
+                if (items.len == 3 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "Array")) {
+                    const idx_s = try self.parseSort(items[1]);
+                    const elem_s = try self.parseSort(items[2]);
+                    const spec = try sortPairToArraySpec(idx_s, elem_s);
+                    const asid = try self.smt.internArraySort(spec);
+                    return .{ .array = asid };
+                }
                 return error.ParseError;
             },
         }
@@ -413,6 +457,11 @@ pub const SmtLibRunner = struct {
                 },
                 .bv => |w| decl.const_bv = try self.smt.bv.bvVar(name_copy, w),
                 .uninterpreted => decl.const_euf_term = try self.smt.mkEufConst(fid),
+                .array => |asid| {
+                    const et = try self.smt.mkEufConst(fid);
+                    try self.smt.registerArrayTerm(et, asid);
+                    decl.const_euf_term = et;
+                },
             }
         }
 
@@ -499,6 +548,7 @@ pub const SmtLibRunner = struct {
                     },
                     .bv => .{ .bv = decl.const_bv.? },
                     .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
+                    .array => |asid| .{ .array = .{ .sort_id = asid, .term = decl.const_euf_term.? } },
                 };
             },
             .list => |items| {
@@ -534,6 +584,14 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, op, "!")) {
                     if (args.len < 1) return error.ParseError;
                     return self.evalTerm(args[0]);
+                }
+
+                // Built-in Theory of Arrays (`select` and `store`) when not shadowed by user `declare-fun`.
+                if (std.mem.eql(u8, op, "select") and !self.funs.contains("select")) {
+                    return self.evalArraySelect(args);
+                }
+                if (std.mem.eql(u8, op, "store") and !self.funs.contains("store")) {
+                    return self.evalArrayStore(args);
                 }
 
                 // `let` bindings
@@ -645,6 +703,16 @@ pub const SmtLibRunner = struct {
                             try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
                             try self.smt.assertClause(&.{ cond, eq_e });
                             break :blk .{ .uf = .{ .sort_id = tu.sort_id, .term = res_t } };
+                        },
+                        .array => |ta| blk: {
+                            const sym = self.smt.newFuncSymbol();
+                            const res_t = try self.smt.mkEufConst(sym);
+                            try self.smt.registerArrayTerm(res_t, ta.sort_id);
+                            const eq_t = try self.smt.mkEufEq(res_t, ta.term);
+                            const eq_e = try self.smt.mkEufEq(res_t, e.array.term);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .array = .{ .sort_id = ta.sort_id, .term = res_t } };
                         },
                     };
                 }
@@ -807,6 +875,11 @@ pub const SmtLibRunner = struct {
                 },
                 .bv => |w| .{ .bv = try self.smt.bv.bvFresh(w) },
                 .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = try self.smt.mkEufConst(self.smt.newFuncSymbol()) } },
+                .array => |asid| blk: {
+                    const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                    try self.smt.registerArrayTerm(et, asid);
+                    break :blk .{ .array = .{ .sort_id = asid, .term = et } };
+                },
             };
             errdefer sk_val.deinit(self.allocator);
             try self.let_env.append(self.allocator, .{ .name = bname, .val = sk_val });
@@ -939,6 +1012,81 @@ pub const SmtLibRunner = struct {
                 return error.UnsupportedTerm;
             },
         }
+    }
+
+    fn sortPairToArraySpec(idx_s: Sort, elem_s: Sort) SmtLibError!arrays_mod.ArraySortSpec {
+        const ik: arrays_mod.ArrayElemKind, const ip: u32 = switch (idx_s) {
+            .uninterpreted => |sid| .{ .uf, sid },
+            .int => .{ .int, 0 },
+            .bv => |w| .{ .bv, w },
+            else => return error.UnsupportedTerm,
+        };
+        const ek: arrays_mod.ArrayElemKind, const ep: u32 = switch (elem_s) {
+            .uninterpreted => |sid| .{ .uf, sid },
+            .int => .{ .int, 0 },
+            .bv => |w| .{ .bv, w },
+            else => return error.UnsupportedTerm,
+        };
+        return .{ .idx_kind = ik, .idx_param = ip, .elem_kind = ek, .elem_param = ep };
+    }
+
+    fn valToArrayArgTerm(self: *SmtLibRunner, v: *const EvalVal, kind: arrays_mod.ArrayElemKind, param: u32) SmtLibError!euf_mod.TermId {
+        return switch (kind) {
+            .uf => if (v.* == .uf and v.uf.sort_id == param) v.uf.term else error.TypeMismatch,
+            .int => if (v.* == .int) try self.intToEufTerm(&v.int) else error.TypeMismatch,
+            .bv => blk: {
+                if (v.* != .bv or v.bv.width != @as(u8, @intCast(param))) return error.TypeMismatch;
+                const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                try self.smt.registerSharedBvTerm(et, v.bv);
+                break :blk et;
+            },
+        };
+    }
+
+    fn evalArraySelect(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
+        if (args.len != 2) return error.ArityMismatch;
+        var arr_v = try self.evalTerm(args[0]);
+        defer arr_v.deinit(self.allocator);
+        if (arr_v != .array) return error.TypeMismatch;
+        const sort_id = arr_v.array.sort_id;
+        const info = self.smt.arrays.sortInfo(sort_id);
+
+        var idx_v = try self.evalTerm(args[1]);
+        defer idx_v.deinit(self.allocator);
+        const idx_term = try self.valToArrayArgTerm(&idx_v, info.spec.idx_kind, info.spec.idx_param);
+        const sel_term = try self.smt.mkSelect(sort_id, arr_v.array.term, idx_term);
+
+        return switch (info.spec.elem_kind) {
+            .uf => .{ .uf = .{ .sort_id = info.spec.elem_param, .term = sel_term } },
+            .int => blk: {
+                const lv = self.smt.euf_to_lia_var.get(sel_term).?;
+                var li: LinearInt = .{ .euf_term = sel_term };
+                errdefer li.deinit(self.allocator);
+                try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                break :blk .{ .int = li };
+            },
+            .bv => .{ .bv = self.smt.getSharedBvVal(sel_term).? },
+        };
+    }
+
+    fn evalArrayStore(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
+        if (args.len != 3) return error.ArityMismatch;
+        var arr_v = try self.evalTerm(args[0]);
+        defer arr_v.deinit(self.allocator);
+        if (arr_v != .array) return error.TypeMismatch;
+        const sort_id = arr_v.array.sort_id;
+        const info = self.smt.arrays.sortInfo(sort_id);
+
+        var idx_v = try self.evalTerm(args[1]);
+        defer idx_v.deinit(self.allocator);
+        const idx_term = try self.valToArrayArgTerm(&idx_v, info.spec.idx_kind, info.spec.idx_param);
+
+        var val_v = try self.evalTerm(args[2]);
+        defer val_v.deinit(self.allocator);
+        const val_term = try self.valToArrayArgTerm(&val_v, info.spec.elem_kind, info.spec.elem_param);
+
+        const st_term = try self.smt.mkStore(sort_id, arr_v.array.term, idx_term, val_term);
+        return .{ .array = .{ .sort_id = sort_id, .term = st_term } };
     }
 
     fn evalIndexedOp(self: *SmtLibRunner, idx_list: []const SExpr, args: []const SExpr) SmtLibError!EvalVal {
@@ -1092,6 +1240,10 @@ pub const SmtLibRunner = struct {
                 break :blk .{ .int = li };
             },
             .bv => error.UnsupportedTerm,
+            .array => |asid| blk: {
+                try self.smt.registerArrayTerm(app_term, asid);
+                break :blk .{ .array = .{ .sort_id = asid, .term = app_term } };
+            },
         };
     }
 
@@ -1100,6 +1252,7 @@ pub const SmtLibRunner = struct {
         return switch (a.*) {
             .bool_ => |la| try self.smt.mkIff(la, b.bool_),
             .uf => |ua| try self.smt.mkEufEq(ua.term, b.uf.term),
+            .array => |aa| try self.smt.mkEufEq(aa.term, b.array.term),
             .bv => |ba| try self.smt.blastBvPred(try self.smt.bv.bvEq(ba, b.bv)),
             .int => |*ia| blk: {
                 var diff = try ia.clone(self.allocator);
@@ -1141,6 +1294,66 @@ pub const SmtLibRunner = struct {
         return v.bv;
     }
 
+    fn runCheckSatOrOptimize(self: *SmtLibRunner) SmtLibError!smt_mod.SolveResult {
+        self.last_obj_outcomes.clearRetainingCapacity();
+        self.last_maxsmt_cost = null;
+
+        if (self.soft_clauses.items.len == 0 and self.objectives.items.len == 0) {
+            return self.smt.checkSat();
+        }
+
+        if (self.soft_clauses.items.len > 0) {
+            var maxsmt = omt_mod.MaxSmtOptimizer.init(self.allocator, &self.smt);
+            defer maxsmt.deinit();
+            for (self.soft_clauses.items) |sc| try maxsmt.addSoft(sc.lit, sc.weight);
+            var mres = try maxsmt.solve();
+            defer mres.deinit(self.allocator);
+            switch (mres) {
+                .unsat => return .unsat,
+                .unknown => return .unknown,
+                .optimal => |opt| self.last_maxsmt_cost = opt.cost,
+            }
+            if (self.objectives.items.len == 0) return .sat;
+        }
+
+        var omt = omt_mod.OmtOptimizer.init(self.allocator, &self.smt);
+        defer omt.deinit();
+        for (self.objectives.items) |obj| {
+            try omt.addObjective(obj.direction, obj.terms, obj.constant);
+        }
+        const outs = try omt.solveLexicographic();
+        defer self.allocator.free(outs);
+        try self.last_obj_outcomes.appendSlice(self.allocator, outs);
+        if (outs.len == 0) return self.smt.checkSat();
+        return switch (outs[0]) {
+            .optimal, .unbounded => .sat,
+            .unsat => .unsat,
+            .unknown => .unknown,
+        };
+    }
+
+    fn writeObjectives(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
+        try writer.writeAll("(objectives\n");
+        if (self.last_maxsmt_cost) |cost| {
+            try writer.print("  (soft-penalty {d})\n", .{cost});
+        }
+        for (self.last_obj_outcomes.items, 0..) |out, idx| {
+            switch (out) {
+                .optimal => |v| {
+                    if (v < 0) {
+                        try writer.print("  (obj!{d} (- {d}))\n", .{ idx, expr.absU128(v) });
+                    } else {
+                        try writer.print("  (obj!{d} {d})\n", .{ idx, v });
+                    }
+                },
+                .unbounded => try writer.print("  (obj!{d} unbounded)\n", .{idx}),
+                .unsat => try writer.print("  (obj!{d} unsat)\n", .{idx}),
+                .unknown => try writer.print("  (obj!{d} unknown)\n", .{idx}),
+            }
+        }
+        try writer.writeAll(")\n");
+    }
+
     fn writeModel(self: *const SmtLibRunner, writer: anytype) Allocator.Error!void {
         try writer.writeAll("(model\n");
         for (self.fun_list.items) |decl| {
@@ -1161,6 +1374,10 @@ pub const SmtLibRunner = struct {
                 .bv => |w| {
                     const val = self.smt.getBvValue(decl.const_bv.?);
                     try writer.print("  (define-fun {s} () (_ BitVec {d}) (_ bv{d} {d}))\n", .{ decl.name, w, val, w });
+                },
+                .array => |asid| {
+                    const rep = self.smt.getEufRep(decl.const_euf_term.?);
+                    try writer.print("  (define-fun {s} () Array!{d} arr!val!{d})\n", .{ decl.name, asid, rep });
                 },
                 .uninterpreted => |sid| {
                     const rep = self.smt.getEufRep(decl.const_euf_term.?);

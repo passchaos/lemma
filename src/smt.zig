@@ -7,7 +7,11 @@ const bv_mod = @import("bv.zig");
 const proof = @import("proof.zig");
 const expr = @import("expr.zig");
 const quant_mod = @import("quant.zig");
+const arrays_mod = @import("arrays.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
+pub const ArraySolver = arrays_mod.ArraySolver;
+pub const ArraySortId = arrays_mod.ArraySortId;
+pub const ArraySortSpec = arrays_mod.ArraySortSpec;
 
 pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
@@ -46,6 +50,12 @@ const SharedIntTerm = struct {
     lia_var: u32,
 };
 
+/// Shared bit-vector term participating in EUF <-> QF_BV equality sharing (`QF_ABV`).
+const SharedBvTerm = struct {
+    euf_term: TermId,
+    bv_val: BvVal,
+};
+
 /// Combined CDCL(T) + Nelson-Oppen SMT Solver supporting:
 /// - Pure propositional SAT (`src/sat.zig`)
 /// - `QF_UF`: Incremental EUF congruence closure + O(log N) LCA explanations (`src/euf.zig`)
@@ -58,6 +68,7 @@ pub const SmtSolver = struct {
     euf: EufSolver,
     bv: BvBuilder,
     quant: QuantEngine,
+    arrays: ArraySolver,
 
     // Mapping from SAT variable -> theory atom index (`maxInt(u32)` if pure boolean).
     var_to_euf_atom: std.ArrayList(u32) = .empty,
@@ -74,6 +85,10 @@ pub const SmtSolver = struct {
     euf_to_lia_var: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     interface_eq_map: std.AutoHashMapUnmanaged(u64, sat.Lit) = .empty,
     interface_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    // Shared BV <-> EUF terms (`QF_ABV`)
+    shared_bv_terms: std.ArrayList(SharedBvTerm) = .empty,
+    euf_to_bv_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
+    bv_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     // Last SAT model from LIA (owned and freed on next solve / deinit)
     last_lia_model: ?lia_mod.Model = null,
@@ -90,6 +105,7 @@ pub const SmtSolver = struct {
             .euf = EufSolver.init(allocator),
             .bv = try BvBuilder.init(allocator),
             .quant = QuantEngine.init(allocator),
+            .arrays = ArraySolver.init(allocator),
         };
     }
 
@@ -105,7 +121,11 @@ pub const SmtSolver = struct {
         self.euf_to_lia_var.deinit(self.allocator);
         self.interface_eq_map.deinit(self.allocator);
         self.interface_linked.deinit(self.allocator);
+        self.shared_bv_terms.deinit(self.allocator);
+        self.euf_to_bv_idx.deinit(self.allocator);
+        self.bv_eq_linked.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
+        self.arrays.deinit();
         self.quant.deinit();
         self.bv.deinit();
         self.euf.deinit();
@@ -282,6 +302,70 @@ pub const SmtSolver = struct {
         return self.mkAnd(le_lit, ge_lit);
     }
 
+    // --- Theory of Arrays (`QF_AX` / `QF_AUFLIA` / `QF_ABV`) API ---
+
+    pub fn internArraySort(self: *SmtSolver, spec: ArraySortSpec) Allocator.Error!ArraySortId {
+        return self.arrays.internSort(spec, &self.next_func_id);
+    }
+
+    pub fn registerArrayTerm(self: *SmtSolver, term: TermId, sort_id: ArraySortId) Allocator.Error!void {
+        try self.arrays.registerArrayTerm(term, sort_id);
+    }
+
+    pub fn registerSharedBvTerm(self: *SmtSolver, euf_term: TermId, bv_val: BvVal) Allocator.Error!void {
+        if (self.euf_to_bv_idx.contains(euf_term)) return;
+        const idx: u32 = @intCast(self.shared_bv_terms.items.len);
+        try self.euf_to_bv_idx.put(self.allocator, euf_term, idx);
+        errdefer _ = self.euf_to_bv_idx.remove(euf_term);
+        try self.shared_bv_terms.append(self.allocator, .{ .euf_term = euf_term, .bv_val = bv_val });
+    }
+
+    pub fn getSharedBvVal(self: *const SmtSolver, euf_term: TermId) ?BvVal {
+        const idx = self.euf_to_bv_idx.get(euf_term) orelse return null;
+        return self.shared_bv_terms.items[idx].bv_val;
+    }
+
+    pub fn mkStore(self: *SmtSolver, sort_id: ArraySortId, base: TermId, idx: TermId, val: TermId) Allocator.Error!TermId {
+        const info = self.arrays.sortInfo(sort_id);
+        const term = try self.mkEufApp(info.store_func_id, &.{ base, idx, val });
+        try self.arrays.recordStore(.{
+            .term = term,
+            .base = base,
+            .idx = idx,
+            .val = val,
+            .sort_id = sort_id,
+        });
+        return term;
+    }
+
+    pub fn mkSelect(self: *SmtSolver, sort_id: ArraySortId, arr: TermId, idx: TermId) Error!TermId {
+        const info = self.arrays.sortInfo(sort_id);
+        const term = try self.mkEufApp(info.select_func_id, &.{ arr, idx });
+        try self.arrays.recordSelect(.{
+            .term = term,
+            .arr = arr,
+            .idx = idx,
+            .sort_id = sort_id,
+        });
+        // Ensure element term participates in LIA or BV equality sharing when applicable.
+        switch (info.spec.elem_kind) {
+            .uf => {},
+            .int => {
+                if (!self.euf_to_lia_var.contains(term)) {
+                    const lv = try self.newIntVar();
+                    try self.registerSharedIntTerm(term, lv);
+                }
+            },
+            .bv => {
+                if (!self.euf_to_bv_idx.contains(term)) {
+                    const bv_v = try self.bv.bvFresh(@intCast(info.spec.elem_param));
+                    try self.registerSharedBvTerm(term, bv_v);
+                }
+            },
+        }
+        return term;
+    }
+
     // --- Bit-Vector (`QF_BV`) Bridge ---
 
     pub fn blastBvPred(self: *SmtSolver, pred: bv_mod.AigLit) sat.Error!sat.Lit {
@@ -428,6 +512,115 @@ pub const SmtSolver = struct {
                     const inst_lit = try self.instantiatePatFormula(ax.body, mb.subst);
                     try sat_solver.addBinary(sat.neg(ax.guard_lit), inst_lit);
                 }
+                try self.syncVarTables();
+                return .recheck;
+            }
+        }
+
+        // 0b. First-Class Lazy Theory of Arrays (Read-Over-Write + Extensionality).
+        if (self.arrays.hasArrays()) {
+            var actions: std.ArrayList(arrays_mod.PendingArrayAction) = .empty;
+            defer actions.deinit(self.allocator);
+            try self.arrays.collectPendingActions(&self.euf, &actions);
+            if (actions.items.len > 0) {
+                sat_solver.backtrack(0);
+                self.backtrack(0);
+                const saved_scopes = sat_solver.scope_lits.items.len;
+                sat_solver.scope_lits.items.len = 0;
+                defer sat_solver.scope_lits.items.len = saved_scopes;
+
+                for (actions.items) |act| {
+                    switch (act) {
+                        .row => |r| {
+                            const st = r.store_rec;
+                            const sel = r.select_rec;
+                            const eq_arr: ?sat.Lit = if (sel.arr == st.term) null else try self.mkEufEq(sel.arr, st.term);
+                            const eq_val = try self.mkEufEq(sel.term, st.val);
+                            if (st.idx == sel.idx) {
+                                // RoW1 (syntactically identical index): (sel.arr == st.term) => (sel.term == st.val)
+                                if (eq_arr) |ea| {
+                                    try sat_solver.addBinary(sat.neg(ea), eq_val);
+                                } else {
+                                    try sat_solver.addUnit(eq_val);
+                                }
+                            } else {
+                                const eq_idx = try self.mkEufEq(st.idx, sel.idx);
+                                // RoW1: (sel.arr == st.term) & (st.idx == sel.idx) => (sel.term == st.val)
+                                if (eq_arr) |ea| {
+                                    try sat_solver.addTernary(sat.neg(ea), sat.neg(eq_idx), eq_val);
+                                } else {
+                                    try sat_solver.addBinary(sat.neg(eq_idx), eq_val);
+                                }
+                                // RoW2: (sel.arr == st.term) & (st.idx != sel.idx) => (sel.term == select(st.base, sel.idx))
+                                const base_sel = try self.mkSelect(r.sort_id, st.base, sel.idx);
+                                const eq_base = try self.mkEufEq(sel.term, base_sel);
+                                if (eq_arr) |ea| {
+                                    try sat_solver.addTernary(sat.neg(ea), eq_idx, eq_base);
+                                } else {
+                                    try sat_solver.addBinary(eq_idx, eq_base);
+                                }
+                            }
+                        },
+                        .extensionality => |ext| {
+                            const info = self.arrays.sortInfo(ext.sort_id);
+                            const k_euf = try self.mkEufConst(self.newFuncSymbol());
+                            switch (info.spec.idx_kind) {
+                                .uf => {},
+                                .int => {
+                                    const kv = try self.newIntVar();
+                                    try self.registerSharedIntTerm(k_euf, kv);
+                                },
+                                .bv => {
+                                    const kb = try self.bv.bvFresh(@intCast(info.spec.idx_param));
+                                    try self.registerSharedBvTerm(k_euf, kb);
+                                },
+                            }
+                            const sa = try self.mkSelect(ext.sort_id, ext.lhs, k_euf);
+                            const sb = try self.mkSelect(ext.sort_id, ext.rhs, k_euf);
+                            const eq_ab = try self.mkEufEq(ext.lhs, ext.rhs);
+                            const eq_s = try self.mkEufEq(sa, sb);
+                            // (a != b) => (select(a, k) != select(b, k))
+                            try sat_solver.addBinary(eq_ab, sat.neg(eq_s));
+                        },
+                    }
+                }
+                try self.syncVarTables();
+                return .recheck;
+            }
+        }
+
+        // 0c. Lazy EUF <-> QF_BV equality sharing (`QF_ABV`).
+        if (self.shared_bv_terms.items.len >= 2) {
+            var emitted_bv_bridge = false;
+            for (0..self.shared_bv_terms.items.len) |i| {
+                const ti = self.shared_bv_terms.items[i];
+                for (i + 1..self.shared_bv_terms.items.len) |j| {
+                    const tj = self.shared_bv_terms.items[j];
+                    if (ti.bv_val.width != tj.bv_val.width) continue;
+                    const euf_eq = self.euf.areEqual(ti.euf_term, tj.euf_term);
+                    const bv_eq = self.bv.evalModel(sat_solver, ti.bv_val) == self.bv.evalModel(sat_solver, tj.bv_val);
+                    if (euf_eq != bv_eq) {
+                        const key = pairKey(ti.euf_term, tj.euf_term);
+                        if (!self.bv_eq_linked.contains(key)) {
+                            if (!emitted_bv_bridge) {
+                                sat_solver.backtrack(0);
+                                self.backtrack(0);
+                                emitted_bv_bridge = true;
+                            }
+                            const saved_scopes = sat_solver.scope_lits.items.len;
+                            sat_solver.scope_lits.items.len = 0;
+                            defer sat_solver.scope_lits.items.len = saved_scopes;
+                            const eq_euf = try self.mkEufEq(ti.euf_term, tj.euf_term);
+                            const eq_bv_aig = try self.bv.bvEq(ti.bv_val, tj.bv_val);
+                            const eq_bv = try self.bv.aig.blastToSat(sat_solver, eq_bv_aig);
+                            try sat_solver.addBinary(sat.neg(eq_euf), eq_bv);
+                            try sat_solver.addBinary(eq_euf, sat.neg(eq_bv));
+                            try self.bv_eq_linked.put(self.allocator, key, {});
+                        }
+                    }
+                }
+            }
+            if (emitted_bv_bridge) {
                 try self.syncVarTables();
                 return .recheck;
             }

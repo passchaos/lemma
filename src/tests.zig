@@ -32,6 +32,7 @@ const mbqi = @import("mbqi.zig");
 const cli = @import("cli_runner.zig");
 const bv_prop = @import("bv_prop.zig");
 const nlsat = @import("nlsat.zig");
+const c_abi = @import("c_abi.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -4009,6 +4010,384 @@ test "oom: alethe proof export & portfolio proof builder exhaustive allocation f
             defer run_out.deinit(allocator);
             try testing.expect(run_out.proof_bytes != null);
             try testing.expect(try cli.checkProofBytes(allocator, run_out.proof_bytes.?));
+        }
+    }.run, .{});
+}
+
+// ============================================================================
+// Phase 9 Tests: Core-Guided `RC2` MaxSAT/OMT, Gomory/Hermite `QF_LIA`,
+// `QF_ABV` Memory Model (`as const` + 64-bit Offset RoW), & C99 ABI `liblemma`
+// ============================================================================
+
+test "rc2 omt: stratified RC2 weighted MaxSAT with IncrementalTotalizer, hardening, and compiler register-spill OMT" {
+    const gpa = testing.allocator;
+
+    // 1. Stratified multi-weight RC2 (`100, 35, 12, 4, 1`) with overlapping cardinality cores:
+    //    Exact cross-check against `solveLinearSearch()`!
+    {
+        var s1 = try smt.SmtSolver.init(gpa);
+        defer s1.deinit();
+        var s2 = try smt.SmtSolver.init(gpa);
+        defer s2.deinit();
+
+        var mx_rc2 = omt.MaxSmtOptimizer.init(gpa, &s1);
+        defer mx_rc2.deinit();
+        var mx_lin = omt.MaxSmtOptimizer.init(gpa, &s2);
+        defer mx_lin.deinit();
+
+        const weights = [_]u64{ 1000, 350, 350, 120, 120, 40, 10 };
+        var v1: [7]sat.Lit = undefined;
+        var v2: [7]sat.Lit = undefined;
+        for (0..7) |i| {
+            v1[i] = try s1.newBoolVar();
+            v2[i] = try s2.newBoolVar();
+            try mx_rc2.addSoft(v1[i], weights[i]);
+            try mx_lin.addSoft(v2[i], weights[i]);
+        }
+        // Duplicate soft literal coalescing check (`+200` on `v[0]`):
+        try mx_rc2.addSoft(v1[0], 200);
+        try mx_lin.addSoft(v2[0], 200);
+
+        const pairs = [_][2]usize{
+            .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 }, // clique {0,1,2} -> spills 35 + 35 = 70
+            .{ 2, 3 }, .{ 3, 4 }, .{ 2, 4 }, // clique {2,3,4} -> with 2=false, {3,4} spills 12
+            .{ 4, 5 }, .{ 5, 6 }, .{ 4, 6 }, // clique {4,5,6} -> spills 4 + 1 = 5 (or 12 + 1) => min total = 70 + 12 + 4 = 86? Exact check!
+        };
+        for (pairs) |p| {
+            try s1.assertClause(&.{ sat.neg(v1[p[0]]), sat.neg(v1[p[1]]) });
+            try s2.assertClause(&.{ sat.neg(v2[p[0]]), sat.neg(v2[p[1]]) });
+        }
+
+        var r_rc2 = try mx_rc2.solve();
+        defer r_rc2.deinit(gpa);
+        var r_lin = try mx_lin.solveLinearSearch();
+        defer r_lin.deinit(gpa);
+
+        try testing.expectEqual(r_lin.optimal.cost, r_rc2.optimal.cost);
+        try testing.expect(r_rc2.optimal.cores_found >= 3);
+        try testing.expect(r_rc2.optimal.sat_calls <= 16);
+    }
+
+    // 2. Compiler Register-Spill `(minimize (+ (ite r_i 0 spill_w_i) ...))` & Bounded Tile OMT in SMT-LIB2:
+    {
+        const reg_spill_smt =
+            \\(set-logic QF_LIA)
+            \\(declare-const r0 Bool)
+            \\(declare-const r1 Bool)
+            \\(declare-const r2 Bool)
+            \\(declare-const r3 Bool)
+            \\; 4 mutually-interfering live ranges, at most 1 can stay in the accumulator register:
+            \\(assert (or (not r0) (not r1)))
+            \\(assert (or (not r0) (not r2)))
+            \\(assert (or (not r0) (not r3)))
+            \\(assert (or (not r1) (not r2)))
+            \\(assert (or (not r1) (not r3)))
+            \\(assert (or (not r2) (not r3)))
+            \\; Keep `r1` (weight 80), spill r0(50) + r2(30) + r3(15) = 95!
+            \\(minimize (+ (ite r0 0 50) (+ (ite r1 0 80) (+ (ite r2 0 30) (ite r3 0 15)))))
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, reg_spill_smt);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n(objectives\n  (obj!0 95)\n)\n", out);
+    }
+
+    // 3. Multi-variable bounded integer OMT (`maximize` & lexicographic `minimize`):
+    {
+        const tile_omt =
+            \\(set-logic QF_LIA)
+            \\(declare-const tm Int)
+            \\(declare-const tn Int)
+            \\(assert (and (>= tm 1) (<= tm 8)))
+            \\(assert (and (>= tn 1) (<= tn 8)))
+            \\(assert (<= (+ (* 2 tm) tn) 11))
+            \\(maximize (+ (* 5 tm) (* 3 tn)))
+            \\(minimize tm)
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        // Max `5*tm + 3*tn` s.t. `2*tm + tn <= 11`, `1 <= tm, tn <= 8`:
+        // tm=1,tn=8 -> 29; tm=2,tn=7 -> 31; tm=3,tn=5 -> 30; tm=4,tn=3 -> 29; tm=5,tn=1 -> 28 => max = 31 at (tm=2, tn=7)!
+        const out = try smtlib.SmtLibRunner.runToString(gpa, tile_omt);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n(objectives\n  (obj!0 31)\n  (obj!1 2)\n)\n", out);
+    }
+}
+
+test "gomory lia: free-variable snapToExtremeVertex, Hermite Diophantine GCD, bound tightening & ProofChecker" {
+    const gpa = testing.allocator;
+
+    // 1. Unbounded free-variable parity (`2x + 2y = 1` over all integers Z^2, WITHOUT x>=0, y>=0!)
+    //    and 3-variable `4x - 6y + 10z = 3` -> instant UNSAT + `<700L` ProofChecker!
+    {
+        var s = lia.LiaSolver.init(gpa);
+        defer s.deinit();
+        try s.addEq(&.{ .{ .var_id = 0, .coeff = 2 }, .{ .var_id = 1, .coeff = 2 } }, 1);
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        var sn = try s.snapshotProblem();
+        defer sn.deinit();
+        try testing.expect(try proof.ProofChecker.verifyChecked(gpa, sn.asProblem(), res.unsat));
+    }
+
+    // 2. Coupled Multi-Equation Diophantine Parity (`x + y == 1001 /\ x - y == 0` on `[0, 1000]^2`
+    //    and `3x + 5y + 7z == 10 /\ 6x + 10y + 14z == 21` where EACH individual equation has gcd == 1!):
+    {
+        var s = lia.LiaSolver.init(gpa);
+        defer s.deinit();
+        try s.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+        try s.addLe(&.{.{ .var_id = 0, .coeff = 1 }}, 1000);
+        try s.addGe(&.{.{ .var_id = 1, .coeff = 1 }}, 0);
+        try s.addLe(&.{.{ .var_id = 1, .coeff = 1 }}, 1000);
+        try s.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 1001);
+        try s.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } }, 0);
+
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        // Verified zero-branch cutting-plane proof (`with_cuts` -> `farkas`, NO exponential `branch_split`!):
+        try testing.expect(res.unsat == .presburger);
+        try testing.expect(res.unsat.presburger == .with_cuts);
+        try testing.expect(res.unsat.presburger.with_cuts.child.* == .farkas);
+        var sn = try s.snapshotProblem();
+        defer sn.deinit();
+        try testing.expect(try proof.ProofChecker.verifyChecked(gpa, sn.asProblem(), res.unsat));
+
+        var s3 = lia.LiaSolver.init(gpa);
+        defer s3.deinit();
+        try s3.addEq(&.{ .{ .var_id = 0, .coeff = 3 }, .{ .var_id = 1, .coeff = 5 }, .{ .var_id = 2, .coeff = 7 } }, 10);
+        try s3.addEq(&.{ .{ .var_id = 0, .coeff = 6 }, .{ .var_id = 1, .coeff = 10 }, .{ .var_id = 2, .coeff = 14 } }, 21);
+        var r3 = try s3.solve();
+        defer r3.deinit(gpa);
+        try testing.expect(r3 == .unsat);
+        var sn3 = try s3.snapshotProblem();
+        defer sn3.deinit();
+        try testing.expect(try proof.ProofChecker.verifyChecked(gpa, sn3.asProblem(), r3.unsat));
+    }
+
+    // 3. Classic 3D Chvátal–Gomory Fractional Polytope (`x + y <= 1, x + z <= 1, y + z <= 1, x + y + z >= 2`,
+    //    LP optimum `(0.5, 0.5, 0.5)`, integer hull empty!) + ProofChecker verification:
+    {
+        var s = lia.LiaSolver.init(gpa);
+        defer s.deinit();
+        for (0..3) |v| {
+            try s.addGe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 0);
+            try s.addLe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 5);
+        }
+        try s.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 1);
+        try s.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+        try s.addLe(&.{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+        try s.addGe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 2);
+
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        var sn = try s.snapshotProblem();
+        defer sn.deinit();
+        try testing.expect(try proof.ProofChecker.verifyChecked(gpa, sn.asProblem(), res.unsat));
+    }
+}
+
+test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offset RoW bypassing" {
+    const gpa = testing.allocator;
+
+    // 1. 64-bit stack frame initialized via `((as const ...) #x00000000)` with 8 struct-field stores
+    //    and reads at written offsets + unwritten padding offset:
+    {
+        const script =
+            \\(set-logic QF_ABV)
+            \\(declare-const rsp (_ BitVec 64))
+            \\(declare-const v0 (_ BitVec 32))
+            \\(declare-const v1 (_ BitVec 32))
+            \\(define-fun m0 () (Array (_ BitVec 64) (_ BitVec 32)) ((as const (Array (_ BitVec 64) (_ BitVec 32))) #x00000000))
+            \\(define-fun m1 () (Array (_ BitVec 64) (_ BitVec 32)) (store m0 (bvadd rsp #x0000000000000000) v0))
+            \\(define-fun m2 () (Array (_ BitVec 64) (_ BitVec 32)) (store m1 (bvadd rsp #x0000000000000004) v1))
+            \\(define-fun m3 () (Array (_ BitVec 64) (_ BitVec 32)) (store m2 (bvadd rsp #x0000000000000008) #xCAFEBABE))
+            \\(define-fun m4 () (Array (_ BitVec 64) (_ BitVec 32)) (store m3 (bvsub rsp #x0000000000000008) #xFEEDFACE))
+            \\(assert (or
+            \\  (distinct (select m4 rsp) v0)
+            \\  (distinct (select m4 (bvadd #x0000000000000004 rsp)) v1)
+            \\  (distinct (select m4 (bvsub rsp #x0000000000000008)) #xFEEDFACE)
+            \\  (distinct (select m4 (bvadd rsp #x0000000000000010)) #x00000000)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 2. Non-equal base pointers `p` and `q` CAN alias (`p + 4 == q + 8` => SAT!):
+    {
+        const sat_abv =
+            \\(set-logic QF_ABV)
+            \\(declare-const p (_ BitVec 16))
+            \\(declare-const q (_ BitVec 16))
+            \\(define-fun m0 () (Array (_ BitVec 16) (_ BitVec 8)) ((as const (Array (_ BitVec 16) (_ BitVec 8))) #x00))
+            \\(define-fun m1 () (Array (_ BitVec 16) (_ BitVec 8)) (store m0 (bvadd p #x0004) #xAA))
+            \\(assert (= (select m1 (bvadd q #x0008)) #xAA))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, sat_abv);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n", out);
+    }
+}
+
+test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
+    const gpa = testing.allocator;
+
+    try testing.expectEqualStrings("0.9.0", std.mem.span(c_abi.lemma_version()));
+
+    const ctx = c_abi.lemma_new().?;
+    defer c_abi.lemma_free(ctx);
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_threads(ctx, 2));
+
+    const unsat_smt: [:0]const u8 =
+        \\(set-logic QF_UFLIA)
+        \\(declare-fun f (Int) Int)
+        \\(declare-const x Int)
+        \\(declare-const y Int)
+        \\(assert (= (+ (* 2 x) (* 2 y)) 2))
+        \\(assert (= (+ x y) 1))
+        \\(assert (distinct (f (+ x y)) (f 1)))
+        \\(check-sat)
+    ;
+    const res_ptr = c_abi.lemma_eval_smtlib(ctx, unsat_smt.ptr).?;
+    try testing.expectEqualStrings("unsat\n", std.mem.span(res_ptr));
+    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_last_status(ctx));
+    try testing.expectEqualStrings("unsat\n", std.mem.span(c_abi.lemma_last_output(ctx)));
+
+    // Verify all 3 proof formats (`LMPRF005` binary, `LEMMA-PROOF-V5` text, `Alethe`) via `lemma_check_proof`:
+    for ([_]u32{ c_abi.LEMMA_PROOF_LMPRF, c_abi.LEMMA_PROOF_TEXT, c_abi.LEMMA_PROOF_ALETHE }) |fmt| {
+        var pbytes: [*]const u8 = undefined;
+        var plen: usize = 0;
+        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_emit_proof(ctx, fmt, &pbytes, &plen));
+        try testing.expect(plen > 0);
+        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_check_proof(pbytes, plen));
+    }
+
+    // Parse-error reporting + recovery via `lemma_reset`:
+    try testing.expect(c_abi.lemma_eval_smtlib(ctx, "(invalid-cmd)") == null);
+    try testing.expectEqual(c_abi.LEMMA_ERR_PARSE, c_abi.lemma_last_status(ctx));
+    try testing.expect(std.mem.span(c_abi.lemma_last_error(ctx)).len > 0);
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
+    const sat_smt: [:0]const u8 = "(declare-const z Int)\n(assert (= z 42))\n(check-sat)\n";
+    var out_len: usize = 0;
+    const sat_out = c_abi.lemma_eval_smtlib_len(ctx, sat_smt.ptr, sat_smt.len, &out_len).?;
+    try testing.expectEqual(@as(usize, 4), out_len);
+    try testing.expectEqualStrings("sat\n", std.mem.span(sat_out));
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_last_status(ctx));
+    _ = gpa;
+}
+
+test "oom: rc2 weighted MaxSAT & OMT pseudo-Boolean decomposition exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. Stratified RC2 with Totalizer tree expansion (`core.len >= 3`):
+            var s = try smt.SmtSolver.init(allocator);
+            defer s.deinit();
+            var mx = omt.MaxSmtOptimizer.init(allocator, &s);
+            defer mx.deinit();
+            const a = try s.newBoolVar();
+            const b = try s.newBoolVar();
+            const c = try s.newBoolVar();
+            // At most 1 of `{a, b, c}` can be true (`~a | ~b`, `~a | ~c`, `~b | ~c`), AND `~a | ~b | ~c`:
+            try s.assertClause(&.{ sat.neg(a), sat.neg(b), sat.neg(c) });
+            try s.assertClause(&.{ sat.neg(a), sat.neg(b) });
+            try mx.addSoft(a, 10);
+            try mx.addSoft(b, 6);
+            try mx.addSoft(c, 4);
+            var mr = try mx.solve();
+            defer mr.deinit(allocator);
+            try testing.expectEqual(@as(u64, 6), mr.optimal.cost);
+
+            // 2. Pseudo-Boolean `(minimize (+ (ite ...) ...))` OMT via SmtLibRunner:
+            const script =
+                \\(set-logic QF_LIA)
+                \\(declare-const p Bool)
+                \\(declare-const q Bool)
+                \\(assert (or (not p) (not q)))
+                \\(minimize (+ (ite p 0 9) (ite q 0 4)))
+                \\(check-sat)
+                \\(get-objectives)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n(objectives\n  (obj!0 4)\n)\n", out);
+        }
+    }.run, .{});
+}
+
+test "oom: gomory cutting planes, Hermite GCD & bound-tightening LIA exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. Hermite equality GCD + ProofChecker:
+            var s1 = lia.LiaSolver.init(allocator);
+            defer s1.deinit();
+            try s1.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+            try s1.addLe(&.{.{ .var_id = 0, .coeff = 1 }}, 50);
+            try s1.addGe(&.{.{ .var_id = 1, .coeff = 1 }}, 0);
+            try s1.addLe(&.{.{ .var_id = 1, .coeff = 1 }}, 50);
+            try s1.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 51);
+            try s1.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } }, 0);
+            var r1 = try s1.solve();
+            defer r1.deinit(allocator);
+            try testing.expect(r1 == .unsat);
+            var sn1 = try s1.snapshotProblem();
+            defer sn1.deinit();
+            try testing.expect(try proof.ProofChecker.verifyChecked(allocator, sn1.asProblem(), r1.unsat));
+
+            // 2. 3D Chvátal–Gomory fractional polytope + bound tightening + ProofChecker:
+            var s2 = lia.LiaSolver.init(allocator);
+            defer s2.deinit();
+            for (0..3) |v| {
+                try s2.addGe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 0);
+                try s2.addLe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 3);
+            }
+            try s2.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 1);
+            try s2.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+            try s2.addLe(&.{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+            try s2.addGe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 2);
+            var r2 = try s2.solve();
+            defer r2.deinit(allocator);
+            try testing.expect(r2 == .unsat);
+            var sn2 = try s2.snapshotProblem();
+            defer sn2.deinit();
+            try testing.expect(try proof.ProofChecker.verifyChecked(allocator, sn2.asProblem(), r2.unsat));
+        }
+    }.run, .{});
+}
+
+test "oom: c_abi opaque-handle API & proof emission/verification exhaustive allocation failure safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const ctx = c_abi.newWithAllocator(allocator, true) orelse return error.OutOfMemory;
+            defer c_abi.lemma_free(ctx);
+
+            const script = "(declare-const x Int)\n(assert (= (* 2 x) 1))\n(check-sat)\n";
+            var out_len: usize = 0;
+            const out_ptr = c_abi.lemma_eval_smtlib_len(ctx, script.ptr, script.len, &out_len) orelse {
+                if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+                return error.TestUnexpectedResult;
+            };
+            try testing.expectEqualStrings("unsat\n", out_ptr[0..out_len]);
+
+            var pbytes: [*]const u8 = undefined;
+            var plen: usize = 0;
+            const emit_rc = c_abi.lemma_emit_proof(ctx, c_abi.LEMMA_PROOF_LMPRF, &pbytes, &plen);
+            if (emit_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_OK, emit_rc);
+
+            const chk_rc = c_abi.checkProofWithAllocator(allocator, pbytes, plen);
+            if (chk_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(@as(c_int, 1), chk_rc);
+
+            const rst_rc = c_abi.lemma_reset(ctx);
+            if (rst_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_OK, rst_rc);
         }
     }.run, .{});
 }

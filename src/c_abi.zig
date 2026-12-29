@@ -1,0 +1,290 @@
+//! Zero-overhead C99 ABI (`liblemma.a` / `liblemma.so`) for embedding `lemma` into
+//! C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const smtlib = @import("smtlib.zig");
+const smt_mod = @import("smt.zig");
+const proof_io = @import("proof_io.zig");
+const cli_runner = @import("cli_runner.zig");
+
+pub const LEMMA_OK: c_int = 0;
+pub const LEMMA_SAT: c_int = 10;
+pub const LEMMA_UNSAT: c_int = 20;
+pub const LEMMA_UNKNOWN: c_int = 30;
+
+pub const LEMMA_ERR_NULL_ARG: c_int = -1;
+pub const LEMMA_ERR_OOM: c_int = -2;
+pub const LEMMA_ERR_PARSE: c_int = -3;
+pub const LEMMA_ERR_PROOF_INVALID: c_int = -4;
+
+pub const LEMMA_PROOF_LMPRF: u32 = 0;
+pub const LEMMA_PROOF_TEXT: u32 = 1;
+pub const LEMMA_PROOF_ALETHE: u32 = 2;
+
+pub const version_cstr: [:0]const u8 = "0.9.0";
+
+const empty_cstr: [:0]const u8 = "";
+
+const BufWriter = struct {
+    allocator: Allocator,
+    list: *std.ArrayList(u8),
+
+    pub fn print(self: *BufWriter, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        var tmp: [256]u8 = undefined;
+        const s = std.fmt.bufPrint(&tmp, fmt, args) catch {
+            const dyn = try std.fmt.allocPrint(self.allocator, fmt, args);
+            defer self.allocator.free(dyn);
+            try self.list.appendSlice(self.allocator, dyn);
+            return;
+        };
+        try self.list.appendSlice(self.allocator, s);
+    }
+
+    pub fn writeAll(self: *BufWriter, bytes: []const u8) Allocator.Error!void {
+        try self.list.appendSlice(self.allocator, bytes);
+    }
+};
+
+pub const LemmaContext = struct {
+    allocator: Allocator,
+    enable_proofs: bool,
+    runner: smtlib.SmtLibRunner,
+    output_buf: std.ArrayList(u8) = .empty,
+    error_buf: std.ArrayList(u8) = .empty,
+    proof_buf: std.ArrayList(u8) = .empty,
+    status: c_int = LEMMA_OK,
+
+    fn setError(self: *LemmaContext, code: c_int, msg: []const u8) void {
+        self.status = code;
+        self.error_buf.clearRetainingCapacity();
+        self.error_buf.appendSlice(self.allocator, msg) catch {
+            self.error_buf.clearRetainingCapacity();
+            return;
+        };
+        self.error_buf.append(self.allocator, 0) catch {
+            self.error_buf.clearRetainingCapacity();
+        };
+    }
+
+    fn clearError(self: *LemmaContext) void {
+        self.error_buf.clearRetainingCapacity();
+    }
+};
+
+/// Internal allocator-parameterized constructor (enables exhaustive `checkAllAllocationFailures` OOM testing!).
+pub fn newWithAllocator(allocator: Allocator, enable_proofs: bool) ?*LemmaContext {
+    const ctx = allocator.create(LemmaContext) catch return null;
+    const runner = (if (enable_proofs)
+        smtlib.SmtLibRunner.initWithProofLog(allocator)
+    else
+        smtlib.SmtLibRunner.init(allocator)) catch {
+        allocator.destroy(ctx);
+        return null;
+    };
+    ctx.* = .{
+        .allocator = allocator,
+        .enable_proofs = enable_proofs,
+        .runner = runner,
+    };
+    return ctx;
+}
+
+/// Internal allocator-parameterized `< 700`-line `ProofChecker` entrypoint for exhaustive OOM testing.
+pub fn checkProofWithAllocator(allocator: Allocator, bytes_ptr: ?[*]const u8, len: usize) c_int {
+    const ptr = bytes_ptr orelse return LEMMA_ERR_NULL_ARG;
+    if (len == 0) return 0;
+    const ok = cli_runner.checkProofBytes(allocator, ptr[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return LEMMA_ERR_OOM,
+        else => return 0,
+    };
+    return if (ok) 1 else 0;
+}
+
+pub export fn lemma_version() [*:0]const u8 {
+    return version_cstr.ptr;
+}
+
+pub export fn lemma_new() ?*LemmaContext {
+    return newWithAllocator(std.heap.smp_allocator, true);
+}
+
+pub export fn lemma_new_with_proofs(enable_proofs: c_int) ?*LemmaContext {
+    return newWithAllocator(std.heap.smp_allocator, enable_proofs != 0);
+}
+
+pub export fn lemma_free(ctx_opt: ?*LemmaContext) void {
+    const ctx = ctx_opt orelse return;
+    const alloc = ctx.allocator;
+    ctx.output_buf.deinit(alloc);
+    ctx.error_buf.deinit(alloc);
+    ctx.proof_buf.deinit(alloc);
+    ctx.runner.deinit();
+    alloc.destroy(ctx);
+}
+
+pub export fn lemma_reset(ctx_opt: ?*LemmaContext) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const threads = ctx.runner.portfolio_threads;
+    const new_runner = (if (ctx.enable_proofs)
+        smtlib.SmtLibRunner.initWithProofLog(ctx.allocator)
+    else
+        smtlib.SmtLibRunner.init(ctx.allocator)) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return LEMMA_ERR_OOM;
+    };
+    ctx.runner.deinit();
+    ctx.runner = new_runner;
+    ctx.runner.portfolio_threads = threads;
+    ctx.output_buf.clearRetainingCapacity();
+    ctx.error_buf.clearRetainingCapacity();
+    ctx.proof_buf.clearRetainingCapacity();
+    ctx.status = LEMMA_OK;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_set_threads(ctx_opt: ?*LemmaContext, threads: u32) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    ctx.runner.portfolio_threads = if (threads == 0) 1 else threads;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_eval_smtlib_len(
+    ctx_opt: ?*LemmaContext,
+    script_ptr: ?[*]const u8,
+    script_len: usize,
+    out_len_opt: ?*usize,
+) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    const sptr = script_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullScriptPointer");
+        return null;
+    };
+
+    ctx.clearError();
+    ctx.output_buf.clearRetainingCapacity();
+    var writer = BufWriter{ .allocator = ctx.allocator, .list = &ctx.output_buf };
+
+    ctx.runner.run(sptr[0..script_len], &writer) catch |err| {
+        const code: c_int = if (err == error.OutOfMemory) LEMMA_ERR_OOM else LEMMA_ERR_PARSE;
+        ctx.setError(code, @errorName(err));
+        return null;
+    };
+
+    const payload_len = ctx.output_buf.items.len;
+    ctx.output_buf.append(ctx.allocator, 0) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return null;
+    };
+
+    ctx.status = if (ctx.runner.lastResult()) |lr| switch (lr) {
+        .sat => LEMMA_SAT,
+        .unsat => LEMMA_UNSAT,
+        .unknown => LEMMA_UNKNOWN,
+    } else LEMMA_OK;
+
+    if (out_len_opt) |ol| ol.* = payload_len;
+    return @ptrCast(ctx.output_buf.items[0..payload_len :0].ptr);
+}
+
+pub export fn lemma_eval_smtlib(
+    ctx_opt: ?*LemmaContext,
+    script_cstr: ?[*:0]const u8,
+) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    const cstr = script_cstr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullScriptPointer");
+        return null;
+    };
+    const slice = std.mem.span(cstr);
+    return lemma_eval_smtlib_len(ctx, slice.ptr, slice.len, null);
+}
+
+pub export fn lemma_last_status(ctx_opt: ?*const LemmaContext) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    return ctx.status;
+}
+
+pub export fn lemma_last_output(ctx_opt: ?*const LemmaContext) [*:0]const u8 {
+    const ctx = ctx_opt orelse return empty_cstr.ptr;
+    if (ctx.output_buf.items.len == 0 or ctx.output_buf.items[ctx.output_buf.items.len - 1] != 0) {
+        return empty_cstr.ptr;
+    }
+    const n = ctx.output_buf.items.len - 1;
+    return @ptrCast(ctx.output_buf.items[0..n :0].ptr);
+}
+
+pub export fn lemma_last_error(ctx_opt: ?*const LemmaContext) [*:0]const u8 {
+    const ctx = ctx_opt orelse return empty_cstr.ptr;
+    if (ctx.error_buf.items.len == 0 or ctx.error_buf.items[ctx.error_buf.items.len - 1] != 0) {
+        return empty_cstr.ptr;
+    }
+    const n = ctx.error_buf.items.len - 1;
+    return @ptrCast(ctx.error_buf.items[0..n :0].ptr);
+}
+
+pub export fn lemma_emit_proof(
+    ctx_opt: ?*LemmaContext,
+    format: u32,
+    out_bytes_opt: ?*[*]const u8,
+    out_len_opt: ?*usize,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const out_bytes = out_bytes_opt orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullOutBytesPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const out_len = out_len_opt orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullOutLenPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+
+    if (!ctx.enable_proofs or ctx.runner.lastResult() != .unsat) {
+        ctx.setError(LEMMA_ERR_PROOF_INVALID, "NoUnsatProofAvailable");
+        return LEMMA_ERR_PROOF_INVALID;
+    }
+
+    const fmt: proof_io.ProofFormat = switch (format) {
+        LEMMA_PROOF_LMPRF => .lmprf,
+        LEMMA_PROOF_TEXT => .text,
+        LEMMA_PROOF_ALETHE => .alethe,
+        else => {
+            ctx.setError(LEMMA_ERR_PARSE, "InvalidProofFormat");
+            return LEMMA_ERR_PARSE;
+        },
+    };
+
+    var bundle = ctx.runner.buildProof(ctx.allocator) catch |err| {
+        const code: c_int = if (err == error.OutOfMemory) LEMMA_ERR_OOM else LEMMA_ERR_PROOF_INVALID;
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    defer bundle.deinit();
+
+    const serialized = (switch (fmt) {
+        .lmprf => proof_io.serializeBinary(ctx.allocator, bundle.asProblem(), bundle.cert),
+        .text => proof_io.serializeText(ctx.allocator, bundle.asProblem(), bundle.cert),
+        .alethe => proof_io.serializeAlethe(ctx.allocator, bundle.asProblem(), bundle.cert),
+    }) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return LEMMA_ERR_OOM;
+    };
+    defer ctx.allocator.free(serialized);
+
+    ctx.proof_buf.clearRetainingCapacity();
+    ctx.proof_buf.ensureTotalCapacity(ctx.allocator, serialized.len + 1) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return LEMMA_ERR_OOM;
+    };
+    ctx.proof_buf.appendSliceAssumeCapacity(serialized);
+    ctx.proof_buf.appendAssumeCapacity(0);
+
+    ctx.clearError();
+    out_bytes.* = ctx.proof_buf.items.ptr;
+    out_len.* = serialized.len;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_check_proof(proof_bytes: ?[*]const u8, proof_len: usize) c_int {
+    return checkProofWithAllocator(std.heap.smp_allocator, proof_bytes, proof_len);
+}

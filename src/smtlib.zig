@@ -627,7 +627,7 @@ pub const SmtLibRunner = struct {
                     if (std.mem.eql(u8, key, ":name")) {
                         try writer.writeAll("(:name \"lemma\")\n");
                     } else if (std.mem.eql(u8, key, ":version")) {
-                        try writer.writeAll("(:version \"0.8.0\")\n");
+                        try writer.writeAll("(:version \"0.9.0\")\n");
                     } else if (std.mem.eql(u8, key, ":all-statistics")) {
                         try self.writeStats(writer);
                     } else {
@@ -1424,6 +1424,8 @@ pub const SmtLibRunner = struct {
                         },
                         .int => blk: {
                             const lv = try self.smt.newIntVar();
+                            const t_const = t.int.isConst();
+                            const e_const = e.int.isConst();
                             var dt = try t.int.clone(self.allocator);
                             defer dt.deinit(self.allocator);
                             try dt.terms.append(self.allocator, .{ .var_id = lv, .coeff = -1 });
@@ -1434,6 +1436,15 @@ pub const SmtLibRunner = struct {
                             const eq_e = try self.smt.mkLiaEq(de.terms.items, expr.checkedSub(0, de.constant) orelse return error.Overflow);
                             try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
                             try self.smt.assertClause(&.{ cond, eq_e });
+                            if (t_const) |kt| {
+                                if (e_const) |ke| {
+                                    const lo_k = @min(kt, ke);
+                                    const hi_k = @max(kt, ke);
+                                    try self.smt.assertLit(try self.smt.mkLiaGe(&.{.{ .var_id = lv, .coeff = 1 }}, lo_k));
+                                    try self.smt.assertLit(try self.smt.mkLiaLe(&.{.{ .var_id = lv, .coeff = 1 }}, hi_k));
+                                    try self.smt.registerIteIntDef(lv, cond, kt, ke);
+                                }
+                            }
                             var li: LinearInt = .{};
                             errdefer li.deinit(self.allocator);
                             try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
@@ -1884,9 +1895,7 @@ pub const SmtLibRunner = struct {
             .int => if (v.* == .int) try self.intToEufTerm(&v.int) else error.TypeMismatch,
             .bv => blk: {
                 if (v.* != .bv or v.bv.width != @as(u8, @intCast(param))) return error.TypeMismatch;
-                const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
-                try self.smt.registerSharedBvTerm(et, v.bv);
-                break :blk et;
+                break :blk try self.smt.internSharedBvTerm(v.bv);
             },
         };
     }
@@ -1938,6 +1947,21 @@ pub const SmtLibRunner = struct {
     }
 
     fn evalIndexedOp(self: *SmtLibRunner, idx_list: []const SExpr, args: []const SExpr) SmtLibError!EvalVal {
+        // SMT-LIB2 constant array: `((as const (Array IndexSort ElemSort)) default_val)`
+        if (idx_list.len == 3 and idx_list[0] == .atom and std.mem.eql(u8, idx_list[0].atom, "as") and
+            idx_list[1] == .atom and std.mem.eql(u8, idx_list[1].atom, "const"))
+        {
+            if (args.len != 1) return error.ArityMismatch;
+            const srt = try self.parseSort(idx_list[2]);
+            if (srt != .array) return error.TypeMismatch;
+            const sort_id = srt.array;
+            const info = self.smt.arrays.sortInfo(sort_id);
+            var def_v = try self.evalTerm(args[0]);
+            defer def_v.deinit(self.allocator);
+            const def_term = try self.valToArrayArgTerm(&def_v, info.spec.elem_kind, info.spec.elem_param);
+            const ca_term = try self.smt.mkConstArray(sort_id, def_term);
+            return .{ .array = .{ .sort_id = sort_id, .term = ca_term } };
+        }
         if (idx_list.len < 3 or idx_list[0] != .atom or !std.mem.eql(u8, idx_list[0].atom, "_") or idx_list[1] != .atom) {
             return error.UnsupportedTerm;
         }

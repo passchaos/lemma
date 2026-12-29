@@ -2158,6 +2158,276 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 9: Core-Guided RC2 MaxSAT/OMT, Gomory/Hermite QF_LIA, QF_ABV & C99 ABI liblemma\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 44. Phase 9 Core-Guided Stratified `RC2` Weighted MaxSAT & OMT vs Phase 4 Linear Search:
+    {
+        var sink: u64 = 0;
+        const maxsat_iters: usize = 50;
+
+        const buildRegAllocMaxSat = struct {
+            fn populate(s: *lemma.SmtSolver, mx: *lemma.MaxSmtOptimizer) !void {
+                // 10 live ranges pairwise interfering across 5 cliques of size 2 + ring conflicts,
+                // with stratified compiler loop-nesting spill weights (total forced spill = 420)!
+                const weights = [_]u64{ 120, 95, 80, 75, 65, 60, 50, 45, 35, 30 };
+                var vars: [10]lemma.sat.Lit = undefined;
+                for (0..10) |i| {
+                    vars[i] = try s.newBoolVar();
+                    try mx.addSoft(vars[i], weights[i]);
+                }
+                // Clique 1: at most 1 of {0, 1, 2} in fast register -> spills 2 of {120, 95, 80} => 95 + 80 = 175
+                try s.assertClause(&.{ lemma.sat.neg(vars[0]), lemma.sat.neg(vars[1]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[0]), lemma.sat.neg(vars[2]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[1]), lemma.sat.neg(vars[2]) });
+                // Clique 2: at most 1 of {3, 4, 5} -> spills 65 + 60 = 125
+                try s.assertClause(&.{ lemma.sat.neg(vars[3]), lemma.sat.neg(vars[4]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[3]), lemma.sat.neg(vars[5]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[4]), lemma.sat.neg(vars[5]) });
+                // Clique 3: at most 1 of {6, 7, 8} -> spills 45 + 35 = 80
+                try s.assertClause(&.{ lemma.sat.neg(vars[6]), lemma.sat.neg(vars[7]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[6]), lemma.sat.neg(vars[8]) });
+                try s.assertClause(&.{ lemma.sat.neg(vars[7]), lemma.sat.neg(vars[8]) });
+                // Cross conflict `{2, 9}` and `{5, 9}` (forces 9=30 spilled when 0,3 kept; wait: 9 doesn't conflict with 0,3, so conflict `{0, 9}` -> spills 30):
+                try s.assertClause(&.{ lemma.sat.neg(vars[0]), lemma.sat.neg(vars[9]) });
+            }
+        }.populate;
+
+        const t0_lin_ms = Io.Clock.now(.awake, io);
+        for (0..maxsat_iters) |_| {
+            var s = try lemma.SmtSolver.init(gpa);
+            defer s.deinit();
+            var mx = lemma.MaxSmtOptimizer.init(gpa, &s);
+            defer mx.deinit();
+            try buildRegAllocMaxSat(&s, &mx);
+            var r = try mx.solveLinearSearch();
+            sink +%= r.optimal.cost;
+            r.deinit(gpa);
+        }
+        const t1_lin_ms = Io.Clock.now(.awake, io);
+        const ns_lin_ms = nsPerOp(t0_lin_ms, t1_lin_ms, maxsat_iters);
+        try printRow(out, "MaxSMT RegAlloc 10-Range Spill (Linear Search)", maxsat_iters, ns_lin_ms);
+
+        const t0_rc2_ms = Io.Clock.now(.awake, io);
+        for (0..maxsat_iters) |_| {
+            var s = try lemma.SmtSolver.init(gpa);
+            defer s.deinit();
+            var mx = lemma.MaxSmtOptimizer.init(gpa, &s);
+            defer mx.deinit();
+            try buildRegAllocMaxSat(&s, &mx);
+            var r = try mx.solve();
+            sink +%= r.optimal.cost;
+            r.deinit(gpa);
+        }
+        const t1_rc2_ms = Io.Clock.now(.awake, io);
+        const ns_rc2_ms = nsPerOp(t0_rc2_ms, t1_rc2_ms, maxsat_iters);
+        try printRow(out, "MaxSMT RegAlloc 10-Range Spill (Stratified RC2)", maxsat_iters, ns_rc2_ms);
+
+        // B. Compiler Tile-Schedule Penalty `(minimize (+ (ite ...) ...))` OMT: Linear Search vs RC2 OMT!
+        const omt_iters: usize = 40;
+        const buildTileOmt = struct {
+            fn setup(s: *lemma.SmtSolver, opt: *lemma.OmtOptimizer) !lemma.omt.LinearObjective {
+                const costs = [_]i128{ 90, 75, 60, 55, 45, 40, 35, 25 };
+                var lits: [8]lemma.sat.Lit = undefined;
+                var terms: [8]lemma.lia.Term = undefined;
+                for (0..8) |i| {
+                    lits[i] = try s.newBoolVar();
+                    const iv = try s.newIntVar();
+                    // `iv = ite(lits[i], 0, costs[i])`
+                    const eq0 = try s.mkLiaEq(&.{.{ .var_id = iv, .coeff = 1 }}, 0);
+                    const eqc = try s.mkLiaEq(&.{.{ .var_id = iv, .coeff = 1 }}, costs[i]);
+                    try s.assertClause(&.{ lemma.sat.neg(lits[i]), eq0 });
+                    try s.assertClause(&.{ lits[i], eqc });
+                    try s.assertLit(try s.mkLiaGe(&.{.{ .var_id = iv, .coeff = 1 }}, 0));
+                    try s.assertLit(try s.mkLiaLe(&.{.{ .var_id = iv, .coeff = 1 }}, costs[i]));
+                    try s.registerIteIntDef(iv, lits[i], 0, costs[i]);
+                    terms[i] = .{ .var_id = iv, .coeff = 1 };
+                }
+                // Hardware SMEM/register conflicts: at most 1 per conflict group!
+                try s.assertClause(&.{ lemma.sat.neg(lits[0]), lemma.sat.neg(lits[1]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[0]), lemma.sat.neg(lits[2]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[1]), lemma.sat.neg(lits[2]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[3]), lemma.sat.neg(lits[4]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[3]), lemma.sat.neg(lits[5]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[4]), lemma.sat.neg(lits[5]) });
+                try s.assertClause(&.{ lemma.sat.neg(lits[6]), lemma.sat.neg(lits[7]) });
+                try opt.addMinimize(&terms, 0);
+                return opt.objectives.items[0];
+            }
+        }.setup;
+
+        const t0_lin_omt = Io.Clock.now(.awake, io);
+        for (0..omt_iters) |_| {
+            var s = try lemma.SmtSolver.init(gpa);
+            defer s.deinit();
+            var opt = lemma.OmtOptimizer.init(gpa, &s);
+            defer opt.deinit();
+            const obj = try buildTileOmt(&s, &opt);
+            const out_v = try opt.optimizeOneLinearSearch(obj);
+            sink +%= @intCast(out_v.optimal);
+        }
+        const t1_lin_omt = Io.Clock.now(.awake, io);
+        const ns_lin_omt = nsPerOp(t0_lin_omt, t1_lin_omt, omt_iters);
+        try printRow(out, "OMT Compiler Tile Penalty (Linear Search)", omt_iters, ns_lin_omt);
+
+        const t0_rc2_omt = Io.Clock.now(.awake, io);
+        for (0..omt_iters) |_| {
+            var s = try lemma.SmtSolver.init(gpa);
+            defer s.deinit();
+            var opt = lemma.OmtOptimizer.init(gpa, &s);
+            defer opt.deinit();
+            const obj = try buildTileOmt(&s, &opt);
+            const out_v = try opt.optimizeOne(obj);
+            sink +%= @intCast(out_v.optimal);
+        }
+        const t1_rc2_omt = Io.Clock.now(.awake, io);
+        const ns_rc2_omt = nsPerOp(t0_rc2_omt, t1_rc2_omt, omt_iters);
+        try printRow(out, "OMT Compiler Tile Penalty (Core-Guided RC2)", omt_iters, ns_rc2_omt);
+
+        try out.print("  -> Stratified RC2 MaxSMT speedup: {d:.1}x | Core-Guided RC2 OMT speedup: {d:.1}x\n", .{
+            ns_lin_ms / ns_rc2_ms,
+            ns_lin_omt / ns_rc2_omt,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 45. Phase 9 Gomory Cutting Planes & Hermite Equality GCD `QF_LIA` (+ `<700L` `ProofChecker`) vs Pure B&B:
+    {
+        var sink: usize = 0;
+        const bnb_iters: usize = 25;
+        const gom_iters: usize = 2_000;
+
+        // Coupled polyhedral bank-stride system (`x + y - 2*k == 1 /\ x + y - 4*q == 0` on `[0, 120]^2`,
+        // EVERY individual row has gcd == 1, so Pure B&B enumerates the diagonal while Hermite+Gomory closes in 1 cut!):
+        const buildPolyhedral = struct {
+            fn setup(s: *lemma.LiaSolver) !void {
+                try s.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+                try s.addLe(&.{.{ .var_id = 0, .coeff = 1 }}, 120);
+                try s.addGe(&.{.{ .var_id = 1, .coeff = 1 }}, 0);
+                try s.addLe(&.{.{ .var_id = 1, .coeff = 1 }}, 120);
+                try s.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = -2 } }, 1);
+                try s.addEq(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 3, .coeff = -4 } }, 0);
+            }
+        }.setup;
+
+        const t0_bnb = Io.Clock.now(.awake, io);
+        for (0..bnb_iters) |_| {
+            var s = lemma.LiaSolver.init(gpa);
+            defer s.deinit();
+            s.enable_cutting_planes = false;
+            try buildPolyhedral(&s);
+            var r = try s.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_bnb = Io.Clock.now(.awake, io);
+        const ns_bnb = nsPerOp(t0_bnb, t1_bnb, bnb_iters);
+        try printRow(out, "QF_LIA Polyhedral Tile Parity (Pure B&B)", bnb_iters, ns_bnb);
+
+        const t0_gom = Io.Clock.now(.awake, io);
+        for (0..gom_iters) |_| {
+            var s = lemma.LiaSolver.init(gpa);
+            defer s.deinit();
+            try buildPolyhedral(&s);
+            var r = try s.solve();
+            var snap = try s.snapshotProblem();
+            const ok = try lemma.ProofChecker.verifyChecked(gpa, snap.asProblem(), r.unsat);
+            snap.deinit();
+            sink +%= @intFromBool(ok);
+            r.deinit(gpa);
+        }
+        const t1_gom = Io.Clock.now(.awake, io);
+        const ns_gom = nsPerOp(t0_gom, t1_gom, gom_iters);
+        try printRow(out, "QF_LIA Polyhedral Parity (Gomory+ProofChecker)", gom_iters, ns_gom);
+
+        // Fractional 3-way Simplex Gomory polytope (`x + y <= 1, x + z <= 1, y + z <= 1, x + y + z >= 2` -> LP opt (1/2, 1/2, 1/2), integer UNSAT!):
+        const t0_fpoly = Io.Clock.now(.awake, io);
+        for (0..gom_iters) |_| {
+            var s = lemma.LiaSolver.init(gpa);
+            defer s.deinit();
+            for (0..3) |v| {
+                try s.addGe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 0);
+                try s.addLe(&.{.{ .var_id = @intCast(v), .coeff = 1 }}, 10);
+            }
+            try s.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 1);
+            try s.addLe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+            try s.addLe(&.{ .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 1);
+            try s.addGe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 }, .{ .var_id = 2, .coeff = 1 } }, 2);
+            var r = try s.solve();
+            var snap = try s.snapshotProblem();
+            sink +%= @intFromBool(try lemma.ProofChecker.verifyChecked(gpa, snap.asProblem(), r.unsat));
+            snap.deinit();
+            r.deinit(gpa);
+        }
+        const t1_fpoly = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_LIA 3D Chvatal Polytope (Gomory+ProofChecker)", gom_iters, nsPerOp(t0_fpoly, t1_fpoly, gom_iters));
+
+        try out.print("  -> Gomory + Hermite Cutting-Plane QF_LIA (+ ProofChecker) speedup vs Pure B&B: {d:.1}x\n", .{
+            ns_bnb / ns_gom,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 46. Phase 9 `QF_ABV` 64-Bit Constant-Initialized Stack Memory + 8 Pointer-Offset Stores:
+    {
+        var sink: usize = 0;
+        const abv_iters: usize = 1_000;
+        const abv_smt =
+            \\(set-logic QF_ABV)
+            \\(declare-const rsp (_ BitVec 64))
+            \\(define-fun m0 () (Array (_ BitVec 64) (_ BitVec 32)) ((as const (Array (_ BitVec 64) (_ BitVec 32))) #x00000000))
+            \\(define-fun m1 () (Array (_ BitVec 64) (_ BitVec 32)) (store m0 (bvadd rsp #x0000000000000000) #x11111111))
+            \\(define-fun m2 () (Array (_ BitVec 64) (_ BitVec 32)) (store m1 (bvadd rsp #x0000000000000004) #x22222222))
+            \\(define-fun m3 () (Array (_ BitVec 64) (_ BitVec 32)) (store m2 (bvadd rsp #x0000000000000008) #x33333333))
+            \\(define-fun m4 () (Array (_ BitVec 64) (_ BitVec 32)) (store m3 (bvadd rsp #x000000000000000C) #x44444444))
+            \\(define-fun m5 () (Array (_ BitVec 64) (_ BitVec 32)) (store m4 (bvadd rsp #x0000000000000010) #x55555555))
+            \\(define-fun m6 () (Array (_ BitVec 64) (_ BitVec 32)) (store m5 (bvadd rsp #x0000000000000014) #x66666666))
+            \\(define-fun m7 () (Array (_ BitVec 64) (_ BitVec 32)) (store m6 (bvadd rsp #x0000000000000018) #x77777777))
+            \\(define-fun m8 () (Array (_ BitVec 64) (_ BitVec 32)) (store m7 (bvadd rsp #x000000000000001C) #x88888888))
+            \\(assert (or (distinct (select m8 rsp) #x11111111) (distinct (select m8 (bvadd rsp #x0000000000000020)) #x00000000)))
+            \\(check-sat)
+        ;
+        const t0_abv = Io.Clock.now(.awake, io);
+        for (0..abv_iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, abv_smt);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1_abv = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_ABV 64-bit Const-Array + 8 Offset Stores", abv_iters, nsPerOp(t0_abv, t1_abv, abv_iters));
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 47. Phase 9 Zero-Overhead C99 ABI `liblemma` (`lemma_eval_smtlib` + `lemma_emit_proof` + `lemma_check_proof`):
+    {
+        var sink: usize = 0;
+        const cabi_iters: usize = 2_000;
+        const ctx = lemma.c_abi.lemma_new().?;
+        defer lemma.c_abi.lemma_free(ctx);
+
+        const script: [:0]const u8 =
+            \\(set-logic QF_LIA)
+            \\(declare-const x Int)
+            \\(declare-const y Int)
+            \\(assert (= (+ (* 2 x) (* 2 y)) 1))
+            \\(check-sat)
+        ;
+        const t0_cabi = Io.Clock.now(.awake, io);
+        for (0..cabi_iters) |_| {
+            _ = lemma.c_abi.lemma_reset(ctx);
+            const out_s = lemma.c_abi.lemma_eval_smtlib(ctx, script.ptr).?;
+            sink +%= out_s[0];
+            var pbytes: [*]const u8 = undefined;
+            var plen: usize = 0;
+            _ = lemma.c_abi.lemma_emit_proof(ctx, lemma.c_abi.LEMMA_PROOF_LMPRF, &pbytes, &plen);
+            sink +%= @intCast(lemma.c_abi.lemma_check_proof(pbytes, plen));
+        }
+        const t1_cabi = Io.Clock.now(.awake, io);
+        try printRow(out, "C99 ABI Eval + LMPRF005 Emit + ProofChecker", cabi_iters, nsPerOp(t0_cabi, t1_cabi, cabi_iters));
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

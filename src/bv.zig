@@ -305,6 +305,9 @@ pub const Aig = struct {
 pub const BvVal = struct {
     width: u8,
     bits: [64]AigLit = [_]AigLit{aig_false} ** 64,
+    /// Non-zero when equal to `base + affine_offset (mod 2^width)` for canonical input `affine_base_id`.
+    affine_base_id: u32 = 0,
+    affine_offset: u64 = 0,
 
     pub fn isConst(self: BvVal) ?u64 {
         var acc: u64 = 0;
@@ -349,6 +352,7 @@ pub const BvBuilder = struct {
     aig: Aig,
     vars: std.StringHashMapUnmanaged(BvVal) = .empty,
     var_names: std.ArrayList([]u8) = .empty,
+    next_affine_id: u32 = 1,
 
     pub fn init(allocator: Allocator) Allocator.Error!BvBuilder {
         return .{
@@ -384,7 +388,7 @@ pub const BvBuilder = struct {
         const copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(copy);
 
-        var out: BvVal = .{ .width = width };
+        var out: BvVal = .{ .width = width, .affine_base_id = self.next_affine_id, .affine_offset = 0 };
         var bit: u8 = 0;
         while (bit < width) : (bit += 1) {
             out.bits[bit] = try self.aig.newInput();
@@ -392,16 +396,20 @@ pub const BvBuilder = struct {
         try self.var_names.append(self.allocator, copy);
         errdefer _ = self.var_names.pop();
         try self.vars.put(self.allocator, copy, out);
+        self.next_affine_id +%= 1;
+        if (self.next_affine_id == 0) self.next_affine_id = 1;
         return out;
     }
 
     pub fn bvFresh(self: *BvBuilder, width: u8) BvError!BvVal {
         if (width == 0 or width > 64) return error.InvalidWidth;
-        var out: BvVal = .{ .width = width };
+        var out: BvVal = .{ .width = width, .affine_base_id = self.next_affine_id, .affine_offset = 0 };
         var bit: u8 = 0;
         while (bit < width) : (bit += 1) {
             out.bits[bit] = try self.aig.newInput();
         }
+        self.next_affine_id +%= 1;
+        if (self.next_affine_id == 0) self.next_affine_id = 1;
         return out;
     }
 
@@ -513,12 +521,25 @@ pub const BvBuilder = struct {
 
     pub fn bvAdd(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
         if (a.width != b.width) return error.WidthMismatch;
+        const mask = widthMask(a.width);
         if (a.isConst()) |ca| {
             if (b.isConst()) |cb| return bvConst(a.width, ca +% cb);
             if (ca == 0) return b;
+            var out = (try self.addWithCarry(a, b, aig_false)).sum;
+            if (b.affine_base_id != 0) {
+                out.affine_base_id = b.affine_base_id;
+                out.affine_offset = (b.affine_offset +% ca) & mask;
+            }
+            return out;
         }
         if (b.isConst()) |cb| {
             if (cb == 0) return a;
+            var out = (try self.addWithCarry(a, b, aig_false)).sum;
+            if (a.affine_base_id != 0) {
+                out.affine_base_id = a.affine_base_id;
+                out.affine_offset = (a.affine_offset +% cb) & mask;
+            }
+            return out;
         }
         return (try self.addWithCarry(a, b, aig_false)).sum;
     }
@@ -531,12 +552,22 @@ pub const BvBuilder = struct {
 
     pub fn bvSub(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
         if (a.width != b.width) return error.WidthMismatch;
+        const mask = widthMask(a.width);
         if (BvVal.eqlBits(a, b)) return bvConst(a.width, 0);
+        if (a.affine_base_id != 0 and a.affine_base_id == b.affine_base_id) {
+            return bvConst(a.width, (a.affine_offset -% b.affine_offset) & mask);
+        }
         if (a.isConst()) |ca| {
             if (b.isConst()) |cb| return bvConst(a.width, ca -% cb);
         }
         if (b.isConst()) |cb| {
             if (cb == 0) return a;
+            var out = (try self.addWithCarry(a, self.bvNot(b), aig_true)).sum;
+            if (a.affine_base_id != 0) {
+                out.affine_base_id = a.affine_base_id;
+                out.affine_offset = (a.affine_offset -% cb) & mask;
+            }
+            return out;
         }
         return (try self.addWithCarry(a, self.bvNot(b), aig_true)).sum;
     }
@@ -716,6 +747,9 @@ pub const BvBuilder = struct {
     pub fn bvEq(self: *BvBuilder, a: BvVal, b: BvVal) BvError!AigLit {
         if (a.width != b.width) return error.WidthMismatch;
         if (BvVal.eqlBits(a, b)) return aig_true;
+        if (a.affine_base_id != 0 and a.affine_base_id == b.affine_base_id) {
+            return if (a.affine_offset == b.affine_offset) aig_true else aig_false;
+        }
         if (a.isConst()) |ca| {
             if (b.isConst()) |cb| return if (ca == cb) aig_true else aig_false;
         }

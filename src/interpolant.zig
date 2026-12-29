@@ -402,11 +402,25 @@ pub fn computeLiaInterpolant(
             if (try extractFarkasHalfspaceFromCert(allocator, a_constraints, n_a, cert)) |hs| {
                 return .{ .unsat = hs };
             }
-            // Fallback for pure integer parity/branching `Presburger` certificates where rational LP is feasible:
+            // Pure integer parity/cutting-plane `Presburger` certificates where rational LP is feasible:
             // Replay cutting-plane steps tracking the `A`-projection of each derived row!
             if (cert.* == .presburger) {
                 if (try extractPresburgerHalfspace(allocator, a_constraints, b_constraints, &cert.presburger)) |hs| {
                     return .{ .unsat = hs };
+                }
+            }
+            // Fallback without mixed cutting planes so pure Farkas or partition-pure CG cuts succeed.
+            sab.enable_cutting_planes = false;
+            var res_pure = try sab.solve();
+            defer res_pure.deinit(allocator);
+            if (res_pure == .unsat) {
+                if (try extractFarkasHalfspaceFromCert(allocator, a_constraints, n_a, &res_pure.unsat)) |hs| {
+                    return .{ .unsat = hs };
+                }
+                if (res_pure.unsat == .presburger) {
+                    if (try extractPresburgerHalfspace(allocator, a_constraints, b_constraints, &res_pure.unsat.presburger)) |hs| {
+                        return .{ .unsat = hs };
+                    }
                 }
             }
             return error.Overflow;
@@ -466,11 +480,13 @@ fn extractPresburgerHalfspace(
     b_constraints: []const proof.LinearConstraint,
     node: *const proof.PresburgerNode,
 ) lia.Error!?LinearHalfspace {
-    // Track `A`-component `(terms, rhs, is_pure_a)` for every row!
+    // Track `A`-component `(terms, rhs, pure_a, pure_b, valid)` for every row!
     const TrackedRow = struct {
         terms: []lia.Term,
         rhs: i128,
         pure_a: bool,
+        pure_b: bool,
+        valid: bool = true,
     };
     var rows: std.ArrayList(TrackedRow) = .empty;
     defer {
@@ -481,10 +497,11 @@ fn extractPresburgerHalfspace(
     for (a_constraints) |c| {
         const tcopy = try allocator.alloc(lia.Term, c.terms.len);
         for (c.terms, 0..) |t, i| tcopy[i] = .{ .var_id = t.var_id, .coeff = t.coeff };
-        try rows.append(allocator, .{ .terms = tcopy, .rhs = c.rhs, .pure_a = true });
+        errdefer if (tcopy.len > 0) allocator.free(tcopy);
+        try rows.append(allocator, .{ .terms = tcopy, .rhs = c.rhs, .pure_a = true, .pure_b = false });
     }
     for (b_constraints) |_| {
-        try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false });
+        try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false, .pure_b = true });
     }
 
     var cur = node;
@@ -497,6 +514,7 @@ fn extractPresburgerHalfspace(
                 for (weights) |fw| {
                     if (fw.weight <= 0 or fw.constraint_idx >= rows.items.len) continue;
                     const r = rows.items[fw.constraint_idx];
+                    if (!r.valid) return null;
                     const wr = expr.checkedMul(fw.weight, r.rhs) orelse return error.Overflow;
                     rhs_sum = expr.checkedAdd(rhs_sum, wr) orelse return error.Overflow;
                     for (r.terms) |t| {
@@ -515,6 +533,7 @@ fn extractPresburgerHalfspace(
                 if (!(try applyPresburgerProjectedSteps(allocator, &rows, s.derived))) return null;
                 if (s.final_idx >= rows.items.len) return null;
                 const fin = rows.items[s.final_idx];
+                if (!fin.valid) return null;
                 return try fin_to_hs: {
                     var acc: std.AutoHashMapUnmanaged(u32, i128) = .empty;
                     defer acc.deinit(allocator);
@@ -543,10 +562,17 @@ fn applyPresburgerProjectedSteps(
                 defer acc.deinit(allocator);
                 var rhs_sum: i128 = 0;
                 var all_pure_a = true;
+                var all_pure_b = true;
+                var all_valid = true;
                 for (weights) |fw| {
                     if (fw.weight <= 0 or fw.constraint_idx >= rows.items.len) continue;
                     const r = rows.items[fw.constraint_idx];
+                    if (!r.valid) {
+                        all_valid = false;
+                        break;
+                    }
                     if (!r.pure_a) all_pure_a = false;
+                    if (!r.pure_b) all_pure_b = false;
                     const wr = expr.checkedMul(fw.weight, r.rhs) orelse return error.Overflow;
                     rhs_sum = expr.checkedAdd(rhs_sum, wr) orelse return error.Overflow;
                     for (r.terms) |t| {
@@ -559,17 +585,37 @@ fn applyPresburgerProjectedSteps(
                             wc;
                     }
                 }
-                const hs = if (all_pure_a)
-                    try finalizeGcdHalfspace(allocator, &acc, rhs_sum)
-                else
-                    try mapRawHalfspace(allocator, &acc, rhs_sum);
+                if (!all_valid) {
+                    try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false, .pure_b = false, .valid = false });
+                    continue;
+                }
+                const hs = try mapRawHalfspace(allocator, &acc, rhs_sum);
                 errdefer hs.deinit(allocator);
-                try rows.append(allocator, .{ .terms = hs.terms, .rhs = hs.rhs, .pure_a = all_pure_a });
+                try rows.append(allocator, .{
+                    .terms = hs.terms,
+                    .rhs = hs.rhs,
+                    .pure_a = all_pure_a,
+                    .pure_b = all_pure_b,
+                    .valid = true,
+                });
             },
             .cg_round => |cg| {
                 if (cg.source_idx >= rows.items.len or cg.divisor <= 0) return false;
                 const src = rows.items[cg.source_idx];
-                if (!src.pure_a) return false;
+                if (!src.valid) {
+                    try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false, .pure_b = false, .valid = false });
+                    continue;
+                }
+                if (src.pure_b) {
+                    // Pure `B` CG cut has `0 <= 0` projection onto `A`!
+                    try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false, .pure_b = true, .valid = true });
+                    continue;
+                }
+                if (!src.pure_a) {
+                    // Mixed `A + B` CG cut: mark invalid unless unused by final Farkas combination.
+                    try rows.append(allocator, .{ .terms = &.{}, .rhs = 0, .pure_a = false, .pure_b = false, .valid = false });
+                    continue;
+                }
                 const new_terms = try allocator.alloc(lia.Term, src.terms.len);
                 for (src.terms, 0..) |t, i| {
                     if (@rem(t.coeff, cg.divisor) != 0) {
@@ -582,7 +628,8 @@ fn applyPresburgerProjectedSteps(
                     allocator.free(new_terms);
                     return false;
                 };
-                try rows.append(allocator, .{ .terms = new_terms, .rhs = new_rhs, .pure_a = true });
+                errdefer if (new_terms.len > 0) allocator.free(new_terms);
+                try rows.append(allocator, .{ .terms = new_terms, .rhs = new_rhs, .pure_a = true, .pure_b = false, .valid = true });
             },
         }
     }

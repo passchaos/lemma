@@ -120,6 +120,8 @@ pub const SmtSolver = struct {
     quant_rounds: u32 = 0,
     mbqi_incomplete: bool = false,
     int_const_euf: std.AutoHashMapUnmanaged(i128, TermId) = .empty,
+    euf_to_int_const: std.AutoHashMapUnmanaged(TermId, i128) = .empty,
+    ite_int_defs: std.AutoHashMapUnmanaged(u32, IteIntDef) = .empty,
 
     pub fn init(allocator: Allocator) Allocator.Error!SmtSolver {
         var bv_inst = try BvBuilder.init(allocator);
@@ -171,6 +173,8 @@ pub const SmtSolver = struct {
         self.datatypes.deinit();
         self.arrays.deinit();
         self.int_const_euf.deinit(self.allocator);
+        self.euf_to_int_const.deinit(self.allocator);
+        self.ite_int_defs.deinit(self.allocator);
         self.mbqi.deinit();
         self.quant.deinit();
         self.bv.deinit();
@@ -178,11 +182,22 @@ pub const SmtSolver = struct {
         self.sat.deinit();
     }
 
+    /// Resets both `self.sat` and all attached theory trails (`euf`, `lia_trail`) to decision level 0
+    /// before adding permanent/scoped clauses after a prior `checkSat` model!
+    pub fn backtrackToRoot(self: *SmtSolver) void {
+        if (self.sat.currentLevel() > 0) {
+            self.sat.backtrack(0);
+        }
+        self.backtrack(0);
+    }
+
     pub fn push(self: *SmtSolver) Allocator.Error!void {
+        self.backtrackToRoot();
         try self.sat.push();
     }
 
     pub fn pop(self: *SmtSolver) sat.Error!void {
+        self.backtrackToRoot();
         try self.sat.pop();
     }
 
@@ -209,11 +224,13 @@ pub const SmtSolver = struct {
     }
 
     pub fn assertLit(self: *SmtSolver, l: sat.Lit) sat.Error!void {
+        self.backtrackToRoot();
         try self.sat.addUnit(l);
         try self.syncVarTables();
     }
 
     pub fn assertClause(self: *SmtSolver, lits: []const sat.Lit) sat.Error!void {
+        self.backtrackToRoot();
         try self.sat.addClause(lits);
         try self.syncVarTables();
     }
@@ -322,6 +339,8 @@ pub const SmtSolver = struct {
         const et = try self.mkEufConst(self.newFuncSymbol());
         try self.registerSharedIntTerm(et, lv);
         try self.int_const_euf.put(self.allocator, val, et);
+        errdefer _ = self.int_const_euf.remove(val);
+        try self.euf_to_int_const.put(self.allocator, et, val);
         try self.syncVarTables();
         return et;
     }
@@ -394,6 +413,21 @@ pub const SmtSolver = struct {
         try self.arrays.registerArrayTerm(term, sort_id);
     }
 
+    pub const IteIntDef = struct {
+        cond: sat.Lit,
+        val_true: i128,
+        val_false: i128,
+    };
+
+    pub fn registerIteIntDef(self: *SmtSolver, var_id: u32, cond: sat.Lit, val_true: i128, val_false: i128) Allocator.Error!void {
+        if (self.sat.scope_lits.items.len > 0) return;
+        try self.ite_int_defs.put(self.allocator, var_id, .{
+            .cond = cond,
+            .val_true = val_true,
+            .val_false = val_false,
+        });
+    }
+
     pub fn registerSharedBvTerm(self: *SmtSolver, euf_term: TermId, bv_val: BvVal) Allocator.Error!void {
         if (self.euf_to_bv_idx.contains(euf_term)) return;
         const idx: u32 = @intCast(self.shared_bv_terms.items.len);
@@ -402,9 +436,31 @@ pub const SmtSolver = struct {
         try self.shared_bv_terms.append(self.allocator, .{ .euf_term = euf_term, .bv_val = bv_val });
     }
 
+    /// Interns a `BvVal` into a canonical shared EUF `TermId` so structurally identical
+    /// bit-vector expressions (`p + 4`, `#x00`) share the exact same `TermId` in `QF_ABV`!
+    pub fn internSharedBvTerm(self: *SmtSolver, bv_val: BvVal) Allocator.Error!TermId {
+        for (self.shared_bv_terms.items) |sb| {
+            if (BvVal.eqlBits(sb.bv_val, bv_val)) return sb.euf_term;
+        }
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        try self.registerSharedBvTerm(et, bv_val);
+        return et;
+    }
+
     pub fn getSharedBvVal(self: *const SmtSolver, euf_term: TermId) ?BvVal {
         const idx = self.euf_to_bv_idx.get(euf_term) orelse return null;
         return self.shared_bv_terms.items[idx].bv_val;
+    }
+
+    pub fn mkConstArray(self: *SmtSolver, sort_id: ArraySortId, default_val: TermId) Error!TermId {
+        const info = self.arrays.sortInfo(sort_id);
+        const term = try self.mkEufApp(info.const_arr_func_id, &.{default_val});
+        try self.arrays.recordConstArray(.{
+            .term = term,
+            .default_val = default_val,
+            .sort_id = sort_id,
+        });
+        return term;
     }
 
     pub fn mkStore(self: *SmtSolver, sort_id: ArraySortId, base: TermId, idx: TermId, val: TermId) Allocator.Error!TermId {
@@ -420,17 +476,31 @@ pub const SmtSolver = struct {
         return term;
     }
 
-    pub fn mkSelect(self: *SmtSolver, sort_id: ArraySortId, arr: TermId, idx: TermId) Error!TermId {
-        const info = self.arrays.sortInfo(sort_id);
-        const term = try self.mkEufApp(info.select_func_id, &.{ arr, idx });
-        try self.arrays.recordSelect(.{
-            .term = term,
-            .arr = arr,
-            .idx = idx,
-            .sort_id = sort_id,
-        });
-        // Ensure element term participates in LIA or BV equality sharing when applicable.
-        switch (info.spec.elem_kind) {
+    /// Pure tautological syntactic distinctness check for array indices (`QF_ABV` `p + c1 != p + c2`
+    /// via exact AIG bit-complementarity & `QF_AUFLIA` distinct integer constants).
+    fn areSyntacticallyDistinctArrayIndices(self: *const SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
+        if (idx_a == idx_b) return false;
+        switch (spec.idx_kind) {
+            .bv => {
+                const ba = self.getSharedBvVal(idx_a) orelse return false;
+                const bb = self.getSharedBvVal(idx_b) orelse return false;
+                if (ba.width != bb.width) return false;
+                for (0..ba.width) |k| {
+                    if (ba.bits[k] == bv_mod.aigNot(bb.bits[k])) return true;
+                }
+                return false;
+            },
+            .int => {
+                const ca = self.euf_to_int_const.get(idx_a) orelse return false;
+                const cb = self.euf_to_int_const.get(idx_b) orelse return false;
+                return ca != cb;
+            },
+            .uf => return false,
+        }
+    }
+
+    fn ensureArrayElemShared(self: *SmtSolver, elem_kind: arrays_mod.ArrayElemKind, elem_param: u32, term: TermId) Error!void {
+        switch (elem_kind) {
             .uf => {},
             .int => {
                 if (!self.euf_to_lia_var.contains(term)) {
@@ -440,11 +510,45 @@ pub const SmtSolver = struct {
             },
             .bv => {
                 if (!self.euf_to_bv_idx.contains(term)) {
-                    const bv_v = try self.bv.bvFresh(@intCast(info.spec.elem_param));
+                    const bv_v = try self.bv.bvFresh(@intCast(elem_param));
                     try self.registerSharedBvTerm(term, bv_v);
                 }
             },
         }
+    }
+
+    pub fn mkSelect(self: *SmtSolver, sort_id: ArraySortId, arr: TermId, idx: TermId) Error!TermId {
+        const info = self.arrays.sortInfo(sort_id);
+
+        // Word-level store-chain RoW1 / RoW2 & constant-array forwarding!
+        var cur_arr = arr;
+        var hops: usize = 0;
+        while (hops < 256) : (hops += 1) {
+            if (self.arrays.store_by_term.get(cur_arr)) |st| {
+                if (st.idx == idx) {
+                    try self.ensureArrayElemShared(info.spec.elem_kind, info.spec.elem_param, st.val);
+                    return st.val;
+                }
+                if (self.areSyntacticallyDistinctArrayIndices(info.spec, st.idx, idx)) {
+                    cur_arr = st.base;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (self.arrays.const_by_term.get(cur_arr)) |def_val| {
+            try self.ensureArrayElemShared(info.spec.elem_kind, info.spec.elem_param, def_val);
+            return def_val;
+        }
+
+        const term = try self.mkEufApp(info.select_func_id, &.{ cur_arr, idx });
+        try self.arrays.recordSelect(.{
+            .term = term,
+            .arr = cur_arr,
+            .idx = idx,
+            .sort_id = sort_id,
+        });
+        try self.ensureArrayElemShared(info.spec.elem_kind, info.spec.elem_param, term);
         return term;
     }
 
@@ -1426,6 +1530,16 @@ pub const SmtSolver = struct {
                                 }
                             }
                         },
+                        .const_read => |cr| {
+                            // `(select_arr == arr_term) => (select(select_arr, j) == default_val)`
+                            const eq_val = try self.mkEufEq(cr.select_term, cr.default_val);
+                            if (cr.select_arr == cr.arr_term) {
+                                try sat_solver.addUnit(eq_val);
+                            } else {
+                                const eq_arr = try self.mkEufEq(cr.select_arr, cr.arr_term);
+                                try sat_solver.addBinary(sat.neg(eq_arr), eq_val);
+                            }
+                        },
                         .extensionality => |ext| {
                             const info = self.arrays.sortInfo(ext.sort_id);
                             const k_euf = try self.mkEufConst(self.newFuncSymbol());
@@ -1928,47 +2042,82 @@ pub const SmtSolver = struct {
     }
 };
 
+/// Exact backward cone-of-influence extraction over a `PresburgerNode` proof DAG:
+/// traces only the base constraints (`< total_base`) transitively used by the final
+/// UNSAT leaf, ignoring unused speculative cutting planes or bound tightenings!
 fn collectPresburgerIndices(
     allocator: Allocator,
     node: *const proof.PresburgerNode,
     total_base: u32,
     out: *std.AutoHashMapUnmanaged(u32, void),
 ) Allocator.Error!void {
+    var needed: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer needed.deinit(allocator);
+    try collectPresburgerCone(allocator, node, total_base, &needed);
+    var it = needed.keyIterator();
+    while (it.next()) |kptr| {
+        if (kptr.* < total_base) try out.put(allocator, kptr.*, {});
+    }
+}
+
+fn collectPresburgerCone(
+    allocator: Allocator,
+    node: *const proof.PresburgerNode,
+    cur_limit: u32,
+    needed: *std.AutoHashMapUnmanaged(u32, void),
+) Allocator.Error!void {
     switch (node.*) {
         .farkas => |weights| {
-            for (weights) |fw| {
-                if (fw.constraint_idx < total_base) try out.put(allocator, fw.constraint_idx, {});
-            }
+            for (weights) |fw| try needed.put(allocator, fw.constraint_idx, {});
         },
         .div_direct => {},
-        .steps => |s| try collectStepsIndices(allocator, s.derived, total_base, out),
+        .steps => |s| {
+            try needed.put(allocator, s.final_idx, {});
+            try propagateStepsBackward(allocator, s.derived, cur_limit, needed);
+        },
         .with_cuts => |wc| {
-            try collectStepsIndices(allocator, wc.derived, total_base, out);
-            try collectPresburgerIndices(allocator, wc.child, total_base, out);
+            const next_limit: u32 = cur_limit + @as(u32, @intCast(wc.derived.len));
+            try collectPresburgerCone(allocator, wc.child, next_limit, needed);
+            try propagateStepsBackward(allocator, wc.derived, cur_limit, needed);
         },
         .branch_split => |b| {
-            try collectPresburgerIndices(allocator, b.left, total_base, out);
-            try collectPresburgerIndices(allocator, b.right, total_base, out);
+            var left_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer left_set.deinit(allocator);
+            try collectPresburgerCone(allocator, b.left, cur_limit + 1, &left_set);
+            _ = left_set.remove(cur_limit);
+            var lit = left_set.keyIterator();
+            while (lit.next()) |k| try needed.put(allocator, k.*, {});
+
+            var right_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer right_set.deinit(allocator);
+            try collectPresburgerCone(allocator, b.right, cur_limit + 1, &right_set);
+            _ = right_set.remove(cur_limit);
+            var rit = right_set.keyIterator();
+            while (rit.next()) |k| try needed.put(allocator, k.*, {});
         },
     }
 }
 
-fn collectStepsIndices(
+fn propagateStepsBackward(
     allocator: Allocator,
     steps: []const proof.CuttingPlaneStep,
-    total_base: u32,
-    out: *std.AutoHashMapUnmanaged(u32, void),
+    base_limit: u32,
+    needed: *std.AutoHashMapUnmanaged(u32, void),
 ) Allocator.Error!void {
-    for (steps) |st| switch (st) {
-        .farkas_combine => |weights| {
-            for (weights) |fw| {
-                if (fw.constraint_idx < total_base) try out.put(allocator, fw.constraint_idx, {});
-            }
-        },
-        .cg_round => |cg| {
-            if (cg.source_idx < total_base) try out.put(allocator, cg.source_idx, {});
-        },
-    };
+    var k: usize = steps.len;
+    while (k > 0) {
+        k -= 1;
+        const step_cidx: u32 = base_limit + @as(u32, @intCast(k));
+        if (!needed.remove(step_cidx)) continue;
+        switch (steps[k]) {
+            .farkas_combine => |weights| {
+                for (weights) |fw| try needed.put(allocator, fw.constraint_idx, {});
+            },
+            .cg_round => |cg| {
+                try needed.put(allocator, cg.source_idx, {});
+            },
+        }
+    }
 }
 
 fn pairKey(a: TermId, b: TermId) u64 {

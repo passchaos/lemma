@@ -46,6 +46,9 @@ pub const cli = @import("cli_runner.zig");
 pub const bv_prop = @import("bv_prop.zig");
 pub const nlsat = @import("nlsat.zig");
 
+// Phase 9 Zero-Overhead C99 ABI (`liblemma.a` / `liblemma.so`)
+pub const c_abi = @import("c_abi.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;

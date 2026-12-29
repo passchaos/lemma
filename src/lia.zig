@@ -588,20 +588,143 @@ const SimplexTableau = struct {
         return scaleRatWeights(self.allocator, raw.items, lcm_den);
     }
 
-    /// Attempts to generate a verified Chvatal-Gomory fractional cut from a fractional basic integer variable row.
-    fn tryGomoryCut(
-        self: *const SimplexTableau,
-        row: u32,
-        base_constraints: []const OwnedLinear,
-    ) Error!?struct {
+    const GomoryCut = struct {
         combine_weights: []FarkasWeight,
         divisor: i128,
         rounded_terms: []Term,
         rounded_rhs: i128,
-    } {
+
+        fn deinit(self: *const GomoryCut, allocator: Allocator) void {
+            allocator.free(self.combine_weights);
+            allocator.free(self.rounded_terms);
+        }
+    };
+
+    /// Pivots unbounded (free) non-basic variables into the basis and snaps any interior
+    /// bounded non-basic variables to an extreme LP vertex so non-basic columns are tight
+    /// at integer bounds (`at_lo` or `at_hi`) for Gomory cut generation!
+    fn snapToExtremeVertex(self: *SimplexTableau) Error!void {
+        // Pass 1: Pivot free (`lo == null and hi == null`) non-basic variables into the basis
+        // in exchange for bounded basic variables (`theta = 0`, preserving primal feasibility!).
+        var col: u32 = 0;
+        while (col < self.num_nonbasic) : (col += 1) {
+            const nb = self.nonbasic.items[col];
+            if (self.lo.items[nb] != null or self.hi.items[nb] != null) continue;
+            var best_row: ?u32 = null;
+            var r: u32 = 0;
+            while (r < self.num_basic) : (r += 1) {
+                const c = self.coeffAt(r, col);
+                if (c.isZero()) continue;
+                const bv = self.basic.items[r];
+                if (self.lo.items[bv] != null or self.hi.items[bv] != null) {
+                    best_row = r;
+                    if (c.den == 1 and (c.num == 1 or c.num == -1)) break;
+                }
+            }
+            if (best_row) |prow| {
+                const bv = self.basic.items[prow];
+                try self.pivot(prow, col, self.vals.items[bv]);
+            }
+        }
+
+        // Pass 2: Push any bounded interior non-basic variable that participates with a fractional
+        // coefficient in a fractional basic row until either it or a basic variable hits a bound!
+        var guard: u32 = 0;
+        const max_snaps: u32 = self.num_nonbasic * 2 + 4;
+        col = 0;
+        while (col < self.num_nonbasic and guard < max_snaps) {
+            const nb = self.nonbasic.items[col];
+            const lo_b = self.lo.items[nb];
+            const hi_b = self.hi.items[nb];
+            if (lo_b == null and hi_b == null) {
+                col += 1;
+                continue;
+            }
+            const cur_v = self.vals.items[nb];
+            const at_hi = hi_b != null and cur_v.cmpInt(hi_b.?.val) == .eq;
+            const at_lo = lo_b != null and cur_v.cmpInt(lo_b.?.val) == .eq;
+            if (at_hi or at_lo) {
+                col += 1;
+                continue;
+            }
+
+            // Check if `col` has a fractional entry in any fractional basic row.
+            var blocks_cut = false;
+            for (0..self.num_basic) |r_usize| {
+                const r: u32 = @intCast(r_usize);
+                const bv = self.basic.items[r];
+                if (!self.vals.items[bv].isInt() and !self.coeffAt(r, col).isInt()) {
+                    blocks_cut = true;
+                    break;
+                }
+            }
+            if (!blocks_cut) {
+                col += 1;
+                continue;
+            }
+
+            const push_up = (hi_b != null);
+            const own_target_i: i128 = if (push_up) hi_b.?.val else lo_b.?.val;
+            var max_delta = if (push_up)
+                try Rat.fromInt(own_target_i).sub(cur_v)
+            else
+                try cur_v.sub(Rat.fromInt(own_target_i));
+
+            var lim_row: ?u32 = null;
+            var lim_bound_val: i128 = 0;
+
+            for (0..self.num_basic) |r_usize| {
+                const r: u32 = @intCast(r_usize);
+                const c = self.coeffAt(r, col);
+                if (c.isZero()) continue;
+                const bv = self.basic.items[r];
+                const bval = self.vals.items[bv];
+                const eff_sign_pos = if (push_up) (c.num > 0) else (c.num < 0);
+                const abs_c = if (c.num < 0) try c.neg() else c;
+                if (eff_sign_pos) {
+                    if (self.hi.items[bv]) |ub| {
+                        const slack = try Rat.fromInt(ub.val).sub(bval);
+                        const step_cap = try slack.div(abs_c);
+                        if (step_cap.cmp(max_delta) == .lt) {
+                            max_delta = step_cap;
+                            lim_row = r;
+                            lim_bound_val = ub.val;
+                        }
+                    }
+                } else {
+                    if (self.lo.items[bv]) |lb| {
+                        const slack = try bval.sub(Rat.fromInt(lb.val));
+                        const step_cap = try slack.div(abs_c);
+                        if (step_cap.cmp(max_delta) == .lt) {
+                            max_delta = step_cap;
+                            lim_row = r;
+                            lim_bound_val = lb.val;
+                        }
+                    }
+                }
+            }
+
+            guard += 1;
+            if (lim_row) |prow| {
+                try self.pivot(prow, col, Rat.fromInt(lim_bound_val));
+                // Re-inspect `col` since a new variable just entered `nonbasic[col]`!
+            } else {
+                try self.updateNonBasic(col, Rat.fromInt(own_target_i));
+                col += 1;
+            }
+        }
+    }
+
+    fn tryGomoryCutSign(
+        self: *const SimplexTableau,
+        row: u32,
+        base_constraints: []const OwnedLinear,
+        negate_row: bool,
+    ) Error!?GomoryCut {
         const bv = self.basic.items[row];
-        const bval = self.vals.items[bv];
-        if (bval.isInt()) return null;
+        const bval_raw = self.vals.items[bv];
+        if (bval_raw.isInt()) return null;
+        const bval = if (negate_row) try bval_raw.neg() else bval_raw;
 
         const RatWeight = struct { idx: u32, w: Rat };
         var raw_f: std.ArrayList(RatWeight) = .empty;
@@ -610,16 +733,14 @@ const SimplexTableau = struct {
         var lcm_den: u256 = @intCast(bval.den);
         var col: u32 = 0;
         while (col < self.num_nonbasic) : (col += 1) {
-            const c = self.coeffAt(row, col);
-            if (c.isZero()) continue;
-            // An integer-valued variable/slack with an integer coefficient has frac == 0 even if free!
-            if (c.isInt()) continue;
+            const c_raw = self.coeffAt(row, col);
+            if (c_raw.isZero() or c_raw.isInt()) continue;
+            const c = if (negate_row) try c_raw.neg() else c_raw;
             const nb = self.nonbasic.items[col];
             const at_hi = self.hi.items[nb] != null and self.vals.items[nb].cmpInt(self.hi.items[nb].?.val) == .eq;
             const at_lo = self.lo.items[nb] != null and self.vals.items[nb].cmpInt(self.lo.items[nb].?.val) == .eq;
-            if (!at_hi and !at_lo) return null; // Free non-basic variable with fractional coeff.
+            if (!at_hi and !at_lo) return null;
 
-            // alpha_j = c_j if at upper bound (v_j = u_j - v_tilde_j), else -c_j (v_j = l_j + v_tilde_j).
             const alpha = if (at_hi) c else try c.neg();
             const frac = try alpha.fracPart();
             if (!frac.isZero()) {
@@ -629,10 +750,9 @@ const SimplexTableau = struct {
             }
         }
         if (raw_f.items.len == 0) return null;
-        if (lcm_den <= 1 or lcm_den > @as(u256, @intCast(std.math.maxInt(i128)))) return null;
+        if (lcm_den <= 1 or lcm_den > 1_000_000_000_000) return null;
         const divisor: i128 = @intCast(lcm_den);
 
-        // Compute integer weights W_j = divisor * f_j (do NOT divide out gcd with divisor, keep exact divisor).
         var merged: std.AutoHashMapUnmanaged(u32, i128) = .empty;
         defer merged.deinit(self.allocator);
         for (raw_f.items) |rw| {
@@ -648,15 +768,20 @@ const SimplexTableau = struct {
         }
 
         const combine_weights = try self.allocator.alloc(FarkasWeight, merged.count());
-        errdefer self.allocator.free(combine_weights);
+        var owns_weights = true;
+        errdefer if (owns_weights) self.allocator.free(combine_weights);
         var w_idx: usize = 0;
         var mit = merged.iterator();
         while (mit.next()) |e| {
             combine_weights[w_idx] = .{ .constraint_idx = e.key_ptr.*, .weight = e.value_ptr.* };
             w_idx += 1;
         }
+        std.mem.sort(FarkasWeight, combine_weights, {}, struct {
+            fn lt(_: void, a: FarkasWeight, b: FarkasWeight) bool {
+                return a.constraint_idx < b.constraint_idx;
+            }
+        }.lt);
 
-        // Compute combined inequality explicitly and divide by `divisor`.
         var term_acc: std.AutoHashMapUnmanaged(u32, i128) = .empty;
         defer term_acc.deinit(self.allocator);
         var rhs_sum: i128 = 0;
@@ -691,7 +816,6 @@ const SimplexTableau = struct {
             }
         }
 
-        // Verify exact divisibility of every variable coefficient by `divisor`, and strict rounding on RHS.
         var nz: usize = 0;
         var tit = term_acc.iterator();
         while (tit.next()) |e| {
@@ -723,13 +847,45 @@ const SimplexTableau = struct {
                 t_idx += 1;
             }
         }
-
+        std.mem.sort(Term, rounded_terms, {}, struct {
+            fn lt(_: void, a: Term, b: Term) bool {
+                return a.var_id < b.var_id;
+            }
+        }.lt);
+        owns_weights = false;
         return .{
             .combine_weights = combine_weights,
             .divisor = divisor,
             .rounded_terms = rounded_terms,
             .rounded_rhs = rounded_rhs,
         };
+    }
+
+    /// Generates the stronger of the `+row` and `-row` Chvátal–Gomory fractional cuts
+    /// (guaranteeing fractional violation >= 1/2!).
+    fn tryGomoryCut(
+        self: *const SimplexTableau,
+        row: u32,
+        base_constraints: []const OwnedLinear,
+    ) Error!?GomoryCut {
+        const pos_opt = try self.tryGomoryCutSign(row, base_constraints, false);
+        errdefer if (pos_opt) |pc| pc.deinit(self.allocator);
+        const neg_opt = try self.tryGomoryCutSign(row, base_constraints, true);
+        if (pos_opt == null) return neg_opt;
+        if (neg_opt == null) return pos_opt;
+        const pc = pos_opt.?;
+        const nc = neg_opt.?;
+        const prefer_neg = (nc.rounded_terms.len == 0 and nc.rounded_rhs < 0) or
+            (!(pc.rounded_terms.len == 0 and pc.rounded_rhs < 0) and
+                (nc.rounded_terms.len < pc.rounded_terms.len or
+                    (nc.rounded_terms.len == pc.rounded_terms.len and nc.divisor < pc.divisor)));
+        if (prefer_neg) {
+            pc.deinit(self.allocator);
+            return nc;
+        } else {
+            nc.deinit(self.allocator);
+            return pc;
+        }
     }
 };
 
@@ -790,6 +946,7 @@ pub const LiaSolver = struct {
     divs: std.ArrayList(OwnedDiv) = .empty,
     max_pivots: u32 = 8192,
     max_branch_nodes: u32 = 4096,
+    enable_cutting_planes: bool = true,
 
     pub fn init(allocator: Allocator) LiaSolver {
         return .{ .allocator = allocator };
@@ -1047,7 +1204,7 @@ pub const LiaSolver = struct {
             return .{ .sat = .{ .allocator = self.allocator } };
         }
 
-        // 4. Prelude GCD / Chvatal-Gomory cuts on every base constraint with gcd > 1 and non-divisible rhs.
+        // 4. Prelude GCD / Chvatal-Gomory cuts on every base constraint (`gcd > 1` or univariate normalization!).
         var prelude_steps: std.ArrayList(CuttingPlaneStep) = .empty;
         defer freeCuttingSteps(self.allocator, &prelude_steps);
 
@@ -1059,14 +1216,19 @@ pub const LiaSolver = struct {
             for (c.terms) |t| g = expr.gcdU128(g, expr.absU128(t.coeff));
             if (g > 1 and g <= @as(u128, @intCast(std.math.maxInt(i128)))) {
                 const g_i128: i128 = @intCast(g);
-                if ((expr.floorMod(c.rhs, g_i128) orelse 0) != 0) {
+                const non_div = (expr.floorMod(c.rhs, g_i128) orelse 0) != 0;
+                // Normalize ALL univariate constraints (`a*x <= b` -> `(+/-1)*x <= floor(b/|a|)`) AND
+                // any multivariate row where `g` does not divide `rhs`!
+                if (non_div or (self.enable_cutting_planes and c.terms.len == 1)) {
                     const new_rhs = expr.floorDiv(c.rhs, g_i128) orelse return error.Overflow;
                     const new_terms = try self.allocator.alloc(Term, c.terms.len);
-                    errdefer self.allocator.free(new_terms);
+                    var owns_new = true;
+                    errdefer if (owns_new) self.allocator.free(new_terms);
                     for (c.terms, 0..) |t, tidx| {
                         new_terms[tidx] = .{ .var_id = t.var_id, .coeff = @divExact(t.coeff, g_i128) };
                     }
                     try all_constraints.append(self.allocator, .{ .terms = new_terms, .rhs = new_rhs });
+                    owns_new = false;
                     try prelude_steps.append(self.allocator, .{
                         .cg_round = .{ .source_idx = @intCast(idx), .divisor = g_i128 },
                     });
@@ -1074,58 +1236,76 @@ pub const LiaSolver = struct {
             }
         }
 
-        // 5. Build initial Simplex tableau.
+        // 4b. Proof-producing Hermite / Diophantine Equality GCD Elimination (`E_r <- m_r E_r +/- m_p E_p`):
+        if (self.enable_cutting_planes) {
+            if (try self.deriveEqualityGcdCuts(&all_constraints, &prelude_steps)) |eq_unsat_weights| {
+                return self.wrapUnsat(eq_unsat_weights, &prelude_steps);
+            }
+        }
+
+        // 5. Build initial Simplex tableau (loading unit bounds `x <= ub` / `-x <= -lb` directly onto variables!).
         var tab = try SimplexTableau.init(self.allocator, n_total_orig);
         defer tab.deinit();
 
         for (all_constraints.items, 0..) |c, idx| {
+            if (c.terms.len == 0) {
+                if (c.rhs < 0) {
+                    const w = try self.allocator.alloc(FarkasWeight, 1);
+                    w[0] = .{ .constraint_idx = @intCast(idx), .weight = 1 };
+                    return self.wrapUnsat(w, &prelude_steps);
+                }
+                continue;
+            }
+            if (self.enable_cutting_planes and c.terms.len == 1 and (c.terms[0].coeff == 1 or c.terms[0].coeff == -1)) {
+                const v = c.terms[0].var_id;
+                const is_upper = (c.terms[0].coeff == 1);
+                const bval = if (is_upper) c.rhs else (expr.checkedSub(0, c.rhs) orelse return error.Overflow);
+                if (try tab.pushBound(v, is_upper, bval, @intCast(idx))) |direct_farkas| {
+                    return self.wrapUnsat(direct_farkas, &prelude_steps);
+                }
+                continue;
+            }
             try tab.addRow(c.terms, c.rhs, @intCast(idx));
         }
 
-        // 6. Root Gomory cut loop (eliminates unbounded integer-infeasible strips before branching).
-        var root_gomory: u32 = 0;
-        while (root_gomory < 16) : (root_gomory += 1) {
-            switch (try tab.checkFeasible(self.max_pivots)) {
-                .unsat => |weights| {
-                    return self.wrapUnsat(weights, &prelude_steps);
-                },
-                .feasible => {},
+        // 5b. Proof-producing constraint-propagation variable-bound tightening at root!
+        if (self.enable_cutting_planes) {
+            if (try self.tightenVarBoundsWithProof(&tab, &all_constraints, &prelude_steps, 4)) |bt_farkas| {
+                return self.wrapUnsat(bt_farkas, &prelude_steps);
             }
-            const frac_var = pickFractionalVar(&tab) orelse {
-                const model = try extractModel(self.allocator, &tab, compact_to_ext.items[0..n_user_vars]);
-                return .{ .sat = model };
-            };
-            const vp = tab.pos.items[frac_var];
-            if (!vp.is_basic) break;
-            const cut_opt = try tab.tryGomoryCut(vp.idx, all_constraints.items);
-            const cut = cut_opt orelse break;
-
-            var owns_weights = true;
-            var owns_rounded = true;
-            errdefer {
-                if (owns_weights) self.allocator.free(cut.combine_weights);
-                if (owns_rounded) self.allocator.free(cut.rounded_terms);
-            }
-            // Append placeholder for intermediate `farkas_combine` constraint so indices stay 1-to-1 with `ProofChecker`.
-            const combine_idx: u32 = @intCast(all_constraints.items.len);
-            const dummy_terms = try self.allocator.alloc(Term, 0);
-            var owns_dummy = true;
-            errdefer if (owns_dummy) self.allocator.free(dummy_terms);
-            try all_constraints.append(self.allocator, .{ .terms = dummy_terms, .rhs = 0 });
-            owns_dummy = false;
-            const rounded_idx: u32 = @intCast(all_constraints.items.len);
-            try all_constraints.append(self.allocator, .{ .terms = cut.rounded_terms, .rhs = cut.rounded_rhs });
-            owns_rounded = false;
-
-            try prelude_steps.append(self.allocator, .{ .farkas_combine = cut.combine_weights });
-            owns_weights = false;
-            try prelude_steps.append(self.allocator, .{
-                .cg_round = .{ .source_idx = combine_idx, .divisor = cut.divisor },
-            });
-            try tab.addRow(cut.rounded_terms, cut.rounded_rhs, rounded_idx);
         }
 
-        // 7. Exact Branch-and-Bound with proof tree construction.
+        // 6. Multi-row Gomory Mixed-Integer Cutting-Plane loop at root!
+        const max_root_rounds: u32 = if (self.enable_cutting_planes) 32 else 0;
+        var root_gomory: u32 = 0;
+        while (root_gomory < max_root_rounds) : (root_gomory += 1) {
+            switch (try tab.checkFeasible(self.max_pivots)) {
+                .unsat => |weights| return self.wrapUnsat(weights, &prelude_steps),
+                .feasible => {},
+            }
+            if (pickFractionalVar(&tab) == null) {
+                const model = try extractModel(self.allocator, &tab, compact_to_ext.items[0..n_user_vars]);
+                return .{ .sat = model };
+            }
+
+            try tab.snapToExtremeVertex();
+            if (pickFractionalVar(&tab) == null) {
+                const model = try extractModel(self.allocator, &tab, compact_to_ext.items[0..n_user_vars]);
+                return .{ .sat = model };
+            }
+
+            const added = try self.emitGomoryCutBatch(&tab, &all_constraints, &prelude_steps, 4);
+            if (added.unsat_weights) |uw| {
+                return self.wrapUnsat(uw, &prelude_steps);
+            }
+            if (added.cuts_added == 0) break;
+
+            if (try self.tightenVarBoundsWithProof(&tab, &all_constraints, &prelude_steps, 1)) |bt_farkas| {
+                return self.wrapUnsat(bt_farkas, &prelude_steps);
+            }
+        }
+
+        // 7. Exact Branch-and-Cut / Branch-and-Bound with proof tree construction.
         var nodes_explored: u32 = 0;
         const bnb_res = try self.branchAndBound(
             &tab,
@@ -1145,6 +1325,7 @@ pub const LiaSolver = struct {
                     }
                     return .{ .unsat = .{ .presburger = node } };
                 }
+                errdefer node.deinit(self.allocator);
                 const child_ptr = try self.allocator.create(PresburgerNode);
                 errdefer self.allocator.destroy(child_ptr);
                 child_ptr.* = node;
@@ -1161,6 +1342,598 @@ pub const LiaSolver = struct {
                 };
             },
         }
+    }
+
+    fn sameLinearRow(a: OwnedLinear, b: OwnedLinear) bool {
+        if (a.rhs != b.rhs or a.terms.len != b.terms.len) return false;
+        for (a.terms, b.terms) |ta, tb| {
+            if (ta.var_id != tb.var_id or ta.coeff != tb.coeff) return false;
+        }
+        return true;
+    }
+
+    /// Scans all fractional basic rows in `tab` and emits up to `max_cuts` deduplicated
+    /// Chvátal–Gomory cuts into `all_constraints`, `steps`, and `tab`.
+    fn emitGomoryCutBatch(
+        self: *const LiaSolver,
+        tab: *SimplexTableau,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        steps: *std.ArrayList(CuttingPlaneStep),
+        max_cuts: u32,
+    ) Error!struct { cuts_added: u32, unsat_weights: ?[]FarkasWeight } {
+        var cuts_added: u32 = 0;
+        const orig_basic_count = tab.num_basic;
+        var r: u32 = 0;
+        while (r < orig_basic_count and cuts_added < max_cuts) : (r += 1) {
+            const bv = tab.basic.items[r];
+            if (tab.vals.items[bv].isInt()) continue;
+            const cut_opt = try tab.tryGomoryCut(r, all_constraints.items);
+            const cut = cut_opt orelse continue;
+
+            // Skip if an identical cut constraint is already present at the tail of `all_constraints`!
+            const check_start = if (all_constraints.items.len > 32) all_constraints.items.len - 32 else 0;
+            var is_dup = false;
+            for (all_constraints.items[check_start..]) |prev_c| {
+                if (sameLinearRow(prev_c, .{ .terms = cut.rounded_terms, .rhs = cut.rounded_rhs })) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (is_dup) {
+                cut.deinit(self.allocator);
+                continue;
+            }
+
+            var owns_weights = true;
+            var owns_rounded = true;
+            errdefer {
+                if (owns_weights) self.allocator.free(cut.combine_weights);
+                if (owns_rounded) self.allocator.free(cut.rounded_terms);
+            }
+
+            const combine_idx: u32 = @intCast(all_constraints.items.len);
+            const dummy_terms = try self.allocator.alloc(Term, 0);
+            var owns_dummy = true;
+            errdefer if (owns_dummy) self.allocator.free(dummy_terms);
+            try all_constraints.append(self.allocator, .{ .terms = dummy_terms, .rhs = 0 });
+            owns_dummy = false;
+
+            const rounded_idx: u32 = @intCast(all_constraints.items.len);
+            try all_constraints.append(self.allocator, .{ .terms = cut.rounded_terms, .rhs = cut.rounded_rhs });
+            owns_rounded = false;
+
+            try steps.append(self.allocator, .{ .farkas_combine = cut.combine_weights });
+            owns_weights = false;
+            try steps.append(self.allocator, .{
+                .cg_round = .{ .source_idx = combine_idx, .divisor = cut.divisor },
+            });
+
+            const r_terms = all_constraints.items[rounded_idx].terms;
+            const r_rhs = all_constraints.items[rounded_idx].rhs;
+            if (r_terms.len == 0 and r_rhs < 0) {
+                const w = try self.allocator.alloc(FarkasWeight, 1);
+                w[0] = .{ .constraint_idx = rounded_idx, .weight = 1 };
+                return .{ .cuts_added = cuts_added + 1, .unsat_weights = w };
+            }
+            if (r_terms.len == 1 and (r_terms[0].coeff == 1 or r_terms[0].coeff == -1)) {
+                const v = r_terms[0].var_id;
+                const is_up = (r_terms[0].coeff == 1);
+                const bval = if (is_up) r_rhs else (expr.checkedSub(0, r_rhs) orelse return error.Overflow);
+                if (try tab.pushBound(v, is_up, bval, rounded_idx)) |direct_farkas| {
+                    return .{ .cuts_added = cuts_added + 1, .unsat_weights = direct_farkas };
+                }
+            } else {
+                try tab.addRow(r_terms, r_rhs, rounded_idx);
+            }
+            cuts_added += 1;
+        }
+        return .{ .cuts_added = cuts_added, .unsat_weights = null };
+    }
+
+    /// Proof-producing integer domain / bound propagation (`a_i x_i <= rhs - sum_{j!=i} a_j bound(x_j)`),
+    /// emitting exact `farkas_combine` + `cg_round` steps into `all_constraints` & `steps`!
+    fn tightenVarBoundsWithProof(
+        self: *const LiaSolver,
+        tab: *SimplexTableau,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        steps: *std.ArrayList(CuttingPlaneStep),
+        max_passes: u32,
+    ) Error!?[]FarkasWeight {
+        var pass: u32 = 0;
+        while (pass < max_passes) : (pass += 1) {
+            var changed = false;
+            const n_scan = all_constraints.items.len;
+            for (0..n_scan) |c_idx_usize| {
+                const c_idx: u32 = @intCast(c_idx_usize);
+                const c = all_constraints.items[c_idx_usize];
+                if (c.terms.len < 2 or c.terms.len > 16) continue;
+
+                for (0..c.terms.len) |target_k| {
+                    const target = c.terms[target_k];
+                    const a_i = target.coeff;
+                    if (a_i == 0) continue;
+
+                    // Check if all other variables `j != target_k` have finite bounds cancelling `a_j * x_j`!
+                    var can_bound = true;
+                    var adj_rhs: i128 = c.rhs;
+                    for (c.terms, 0..) |other, j| {
+                        if (j == target_k) continue;
+                        if (other.coeff > 0) {
+                            // Need lower bound `-x_j <= -lb_j` (`weight = other.coeff`): `a_i x_i <= rhs - other.coeff * lb_j`
+                            const lb = tab.lo.items[other.var_id] orelse {
+                                can_bound = false;
+                                break;
+                            };
+                            const prod = expr.checkedMul(other.coeff, lb.val) orelse {
+                                can_bound = false;
+                                break;
+                            };
+                            adj_rhs = expr.checkedSub(adj_rhs, prod) orelse {
+                                can_bound = false;
+                                break;
+                            };
+                        } else {
+                            // `other.coeff < 0`: need upper bound `x_j <= ub_j` (`weight = -other.coeff`):
+                            // `a_i x_i <= rhs + (-other.coeff) * ub_j`
+                            const ub = tab.hi.items[other.var_id] orelse {
+                                can_bound = false;
+                                break;
+                            };
+                            const abs_c = expr.checkedSub(0, other.coeff) orelse {
+                                can_bound = false;
+                                break;
+                            };
+                            const prod = expr.checkedMul(abs_c, ub.val) orelse {
+                                can_bound = false;
+                                break;
+                            };
+                            adj_rhs = expr.checkedAdd(adj_rhs, prod) orelse {
+                                can_bound = false;
+                                break;
+                            };
+                        }
+                    }
+                    if (!can_bound) continue;
+
+                    const abs_ai_u = expr.absU128(a_i);
+                    if (abs_ai_u == 0 or abs_ai_u > @as(u128, @intCast(std.math.maxInt(i128)))) continue;
+                    const abs_ai: i128 = @intCast(abs_ai_u);
+                    const rounded_rhs = expr.floorDiv(adj_rhs, abs_ai) orelse continue;
+
+                    const is_upper = (a_i > 0);
+                    const new_bound_val: i128 = if (is_upper)
+                        rounded_rhs
+                    else
+                        (expr.checkedSub(0, rounded_rhs) orelse continue);
+
+                    // Only emit proof steps if strictly tighter than existing bound in `tab`!
+                    if (is_upper) {
+                        if (tab.hi.items[target.var_id]) |cur_ub| {
+                            if (new_bound_val >= cur_ub.val) continue;
+                        }
+                    } else {
+                        if (tab.lo.items[target.var_id]) |cur_lb| {
+                            if (new_bound_val <= cur_lb.val) continue;
+                        }
+                    }
+
+                    // Build merged positive Farkas weights: `(c_idx, 1)` + `(bound_idx_j, |a_j|)`!
+                    var wmap: std.AutoHashMapUnmanaged(u32, i128) = .empty;
+                    defer wmap.deinit(self.allocator);
+                    try wmap.put(self.allocator, c_idx, 1);
+                    var weight_overflow = false;
+                    for (c.terms, 0..) |other, j| {
+                        if (j == target_k) continue;
+                        const b_cidx: u32 = if (other.coeff > 0)
+                            tab.lo.items[other.var_id].?.constraint_idx
+                        else
+                            tab.hi.items[other.var_id].?.constraint_idx;
+                        const w_j: i128 = if (other.coeff > 0) other.coeff else (expr.checkedSub(0, other.coeff) orelse {
+                            weight_overflow = true;
+                            break;
+                        });
+                        const gop = try wmap.getOrPut(self.allocator, b_cidx);
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = w_j;
+                        } else {
+                            gop.value_ptr.* = expr.checkedAdd(gop.value_ptr.*, w_j) orelse {
+                                weight_overflow = true;
+                                break;
+                            };
+                        }
+                    }
+                    if (weight_overflow) continue;
+
+                    const fweights = try self.allocator.alloc(FarkasWeight, wmap.count());
+                    var owns_fw = true;
+                    errdefer if (owns_fw) self.allocator.free(fweights);
+                    var wi: usize = 0;
+                    var wit = wmap.iterator();
+                    while (wit.next()) |e| {
+                        fweights[wi] = .{ .constraint_idx = e.key_ptr.*, .weight = e.value_ptr.* };
+                        wi += 1;
+                    }
+
+                    const sign_coeff: i128 = if (is_upper) 1 else -1;
+                    if (abs_ai == 1) {
+                        const unit_terms = try self.allocator.alloc(Term, 1);
+                        var owns_ut = true;
+                        errdefer if (owns_ut) self.allocator.free(unit_terms);
+                        unit_terms[0] = .{ .var_id = target.var_id, .coeff = sign_coeff };
+                        const derived_idx: u32 = @intCast(all_constraints.items.len);
+                        try all_constraints.append(self.allocator, .{ .terms = unit_terms, .rhs = rounded_rhs });
+                        owns_ut = false;
+                        try steps.append(self.allocator, .{ .farkas_combine = fweights });
+                        owns_fw = false;
+                        if (try tab.pushBound(target.var_id, is_upper, new_bound_val, derived_idx)) |df| return df;
+                    } else {
+                        const combine_idx: u32 = @intCast(all_constraints.items.len);
+                        const dummy = try self.allocator.alloc(Term, 0);
+                        var owns_dm = true;
+                        errdefer if (owns_dm) self.allocator.free(dummy);
+                        try all_constraints.append(self.allocator, .{ .terms = dummy, .rhs = 0 });
+                        owns_dm = false;
+
+                        const unit_terms = try self.allocator.alloc(Term, 1);
+                        var owns_ut = true;
+                        errdefer if (owns_ut) self.allocator.free(unit_terms);
+                        unit_terms[0] = .{ .var_id = target.var_id, .coeff = sign_coeff };
+                        const derived_idx: u32 = @intCast(all_constraints.items.len);
+                        try all_constraints.append(self.allocator, .{ .terms = unit_terms, .rhs = rounded_rhs });
+                        owns_ut = false;
+
+                        try steps.append(self.allocator, .{ .farkas_combine = fweights });
+                        owns_fw = false;
+                        try steps.append(self.allocator, .{
+                            .cg_round = .{ .source_idx = combine_idx, .divisor = abs_ai },
+                        });
+                        if (try tab.pushBound(target.var_id, is_upper, new_bound_val, derived_idx)) |df| return df;
+                    }
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+        return null;
+    }
+
+    /// Detects linear equality pairs (`+A x <= b` and `-A x <= -b`) and performs bounded integer
+    /// Hermite row reduction to expose hidden multi-equation Diophantine GCD contradictions over Z^n!
+    fn deriveEqualityGcdCuts(
+        self: *const LiaSolver,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        steps: *std.ArrayList(CuttingPlaneStep),
+    ) Error!?[]FarkasWeight {
+        const EqPairRow = struct {
+            terms: []Term,
+            rhs: i128,
+            pos_idx: u32,
+            neg_idx: u32,
+            pivoted: bool = false,
+        };
+        var eqs: std.ArrayList(EqPairRow) = .empty;
+        defer {
+            for (eqs.items) |er| self.allocator.free(er.terms);
+            eqs.deinit(self.allocator);
+        }
+
+        const n_init = all_constraints.items.len;
+        if (n_init < 4) return null;
+
+        // Scan for opposite inequality pairs `c_i` and `c_j` (`terms_j == -terms_i` and `rhs_j == -rhs_i`).
+        var paired = try self.allocator.alloc(bool, n_init);
+        defer self.allocator.free(paired);
+        @memset(paired, false);
+
+        for (0..n_init) |i| {
+            if (paired[i]) continue;
+            const ci = all_constraints.items[i];
+            if (ci.terms.len == 0 or ci.terms.len > 16) continue;
+            for (i + 1..n_init) |j| {
+                if (paired[j]) continue;
+                const cj = all_constraints.items[j];
+                if (cj.terms.len != ci.terms.len) continue;
+                const neg_rhs = expr.checkedSub(0, ci.rhs) orelse continue;
+                if (cj.rhs != neg_rhs) continue;
+                var opp = true;
+                for (ci.terms, cj.terms) |ti, tj| {
+                    const neg_c = expr.checkedSub(0, ti.coeff) orelse {
+                        opp = false;
+                        break;
+                    };
+                    if (ti.var_id != tj.var_id or tj.coeff != neg_c) {
+                        opp = false;
+                        break;
+                    }
+                }
+                if (opp) {
+                    paired[i] = true;
+                    paired[j] = true;
+                    const tcopy = try self.allocator.dupe(Term, ci.terms);
+                    errdefer self.allocator.free(tcopy);
+                    try eqs.append(self.allocator, .{
+                        .terms = tcopy,
+                        .rhs = ci.rhs,
+                        .pos_idx = @intCast(i),
+                        .neg_idx = @intCast(j),
+                    });
+                    if (eqs.items.len >= 24) break;
+                    break;
+                }
+            }
+            if (eqs.items.len >= 24) break;
+        }
+
+        if (eqs.items.len < 2) return null;
+
+        var elim_step: usize = 0;
+        while (elim_step < eqs.items.len) : (elim_step += 1) {
+            // Choose unpivoted equality with smallest `|coeff|` (`<= 1_000_000`) on its leading variable.
+            var best_r: ?usize = null;
+            var best_var: u32 = 0;
+            var best_abs: u128 = std.math.maxInt(u128);
+
+            for (eqs.items, 0..) |er, r_idx| {
+                if (er.pivoted or er.terms.len == 0) continue;
+                for (er.terms) |t| {
+                    const ac = expr.absU128(t.coeff);
+                    if (ac > 0 and ac <= 1_000_000 and ac < best_abs) {
+                        best_abs = ac;
+                        best_r = r_idx;
+                        best_var = t.var_id;
+                    }
+                }
+            }
+            const piv_idx = best_r orelse break;
+            eqs.items[piv_idx].pivoted = true;
+
+            var c_piv: i128 = 0;
+            for (eqs.items[piv_idx].terms) |t| if (t.var_id == best_var) {
+                c_piv = t.coeff;
+                break;
+            };
+            if (c_piv == 0) continue;
+
+            for (0..eqs.items.len) |r_idx| {
+                if (r_idx == piv_idx) continue;
+                var c_row: i128 = 0;
+                for (eqs.items[r_idx].terms) |t| if (t.var_id == best_var) {
+                    c_row = t.coeff;
+                    break;
+                };
+                if (c_row == 0) continue;
+
+                const g_u = expr.gcdU128(expr.absU128(c_piv), expr.absU128(c_row));
+                const m_row_u = expr.absU128(c_piv) / g_u;
+                const m_piv_u = expr.absU128(c_row) / g_u;
+                if (m_row_u == 0 or m_piv_u == 0 or m_row_u > 1_000_000 or m_piv_u > 1_000_000) continue;
+                const m_row: i128 = @intCast(m_row_u);
+                const m_piv: i128 = @intCast(m_piv_u);
+                const add_same: bool = (c_row > 0) != (c_piv > 0);
+                const s_piv: i128 = if (add_same) m_piv else -m_piv;
+
+                // Compute `new_eq = m_row * eq[r_idx] + s_piv * eq[piv_idx]`.
+                var acc: std.AutoHashMapUnmanaged(u32, i128) = .empty;
+                defer acc.deinit(self.allocator);
+                var coeff_ov = false;
+                for (eqs.items[r_idx].terms) |t| {
+                    const p = expr.checkedMul(m_row, t.coeff) orelse {
+                        coeff_ov = true;
+                        break;
+                    };
+                    try acc.put(self.allocator, t.var_id, p);
+                }
+                if (coeff_ov) continue;
+                for (eqs.items[piv_idx].terms) |t| {
+                    const p = expr.checkedMul(s_piv, t.coeff) orelse {
+                        coeff_ov = true;
+                        break;
+                    };
+                    const gop = try acc.getOrPut(self.allocator, t.var_id);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = p;
+                    } else {
+                        gop.value_ptr.* = expr.checkedAdd(gop.value_ptr.*, p) orelse {
+                            coeff_ov = true;
+                            break;
+                        };
+                    }
+                }
+                if (coeff_ov) continue;
+                const r1 = expr.checkedMul(m_row, eqs.items[r_idx].rhs) orelse continue;
+                const r2 = expr.checkedMul(s_piv, eqs.items[piv_idx].rhs) orelse continue;
+                const new_rhs_raw = expr.checkedAdd(r1, r2) orelse continue;
+
+                var nz: usize = 0;
+                var max_c: u128 = 0;
+                var row_gcd: u128 = 0;
+                var ait = acc.iterator();
+                while (ait.next()) |e| {
+                    if (e.value_ptr.* != 0) {
+                        nz += 1;
+                        const ac = expr.absU128(e.value_ptr.*);
+                        max_c = @max(max_c, ac);
+                        row_gcd = expr.gcdU128(row_gcd, ac);
+                    }
+                }
+                if (max_c > 1_000_000_000_000) continue;
+
+                // Emit `+new_eq` and `-new_eq` via `farkas_combine`!
+                const piv_for_pos: u32 = if (add_same) eqs.items[piv_idx].pos_idx else eqs.items[piv_idx].neg_idx;
+                const piv_for_neg: u32 = if (add_same) eqs.items[piv_idx].neg_idx else eqs.items[piv_idx].pos_idx;
+
+                const pos_comb_idx = try self.emitTwoRowCombine(
+                    all_constraints,
+                    steps,
+                    eqs.items[r_idx].pos_idx,
+                    m_row,
+                    piv_for_pos,
+                    m_piv,
+                    &acc,
+                    nz,
+                    1,
+                    new_rhs_raw,
+                );
+                const neg_rhs_raw = expr.checkedSub(0, new_rhs_raw) orelse continue;
+                const neg_comb_idx = try self.emitTwoRowCombine(
+                    all_constraints,
+                    steps,
+                    eqs.items[r_idx].neg_idx,
+                    m_row,
+                    piv_for_neg,
+                    m_piv,
+                    &acc,
+                    nz,
+                    -1,
+                    neg_rhs_raw,
+                );
+
+                if (nz == 0) {
+                    if (new_rhs_raw != 0) {
+                        const bad_idx = if (new_rhs_raw < 0) pos_comb_idx else neg_comb_idx;
+                        const w = try self.allocator.alloc(FarkasWeight, 1);
+                        w[0] = .{ .constraint_idx = bad_idx, .weight = 1 };
+                        return w;
+                    }
+                    self.allocator.free(eqs.items[r_idx].terms);
+                    eqs.items[r_idx].terms = try self.allocator.alloc(Term, 0);
+                    eqs.items[r_idx].rhs = 0;
+                    eqs.items[r_idx].pos_idx = pos_comb_idx;
+                    eqs.items[r_idx].neg_idx = neg_comb_idx;
+                    continue;
+                }
+
+                var final_pos_idx = pos_comb_idx;
+                var final_neg_idx = neg_comb_idx;
+                var final_div: i128 = 1;
+                if (row_gcd > 1 and row_gcd <= @as(u128, @intCast(std.math.maxInt(i128)))) {
+                    const g_i128: i128 = @intCast(row_gcd);
+                    final_pos_idx = try self.emitRoundConstraint(all_constraints, steps, pos_comb_idx, g_i128);
+                    final_neg_idx = try self.emitRoundConstraint(all_constraints, steps, neg_comb_idx, g_i128);
+                    if ((expr.floorMod(new_rhs_raw, g_i128) orelse 0) != 0) {
+                        // Immediate Diophantine GCD contradiction: `L <= floor(b/g)` and `-L <= -floor(b/g) - 1`!
+                        const w = try self.allocator.alloc(FarkasWeight, 2);
+                        w[0] = .{ .constraint_idx = final_pos_idx, .weight = 1 };
+                        w[1] = .{ .constraint_idx = final_neg_idx, .weight = 1 };
+                        return w;
+                    }
+                    final_div = g_i128;
+                }
+
+                const new_row_terms = try self.allocator.dupe(Term, all_constraints.items[final_pos_idx].terms);
+                self.allocator.free(eqs.items[r_idx].terms);
+                eqs.items[r_idx].terms = new_row_terms;
+                eqs.items[r_idx].rhs = @divExact(new_rhs_raw, final_div);
+                eqs.items[r_idx].pos_idx = final_pos_idx;
+                eqs.items[r_idx].neg_idx = final_neg_idx;
+            }
+        }
+        return null;
+    }
+
+    fn emitTwoRowCombine(
+        self: *const LiaSolver,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        steps: *std.ArrayList(CuttingPlaneStep),
+        idx_a: u32,
+        w_a: i128,
+        idx_b: u32,
+        w_b: i128,
+        acc: *const std.AutoHashMapUnmanaged(u32, i128),
+        nz: usize,
+        sign: i128,
+        rhs_val: i128,
+    ) Error!u32 {
+        const terms = try self.allocator.alloc(Term, nz);
+        var owns_terms = true;
+        errdefer if (owns_terms) self.allocator.free(terms);
+        var ti: usize = 0;
+        var it = acc.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* != 0) {
+                terms[ti] = .{
+                    .var_id = e.key_ptr.*,
+                    .coeff = expr.checkedMul(e.value_ptr.*, sign) orelse return error.Overflow,
+                };
+                ti += 1;
+            }
+        }
+        std.mem.sort(Term, terms, {}, struct {
+            fn lt(_: void, a: Term, b: Term) bool {
+                return a.var_id < b.var_id;
+            }
+        }.lt);
+
+        const fw = if (idx_a == idx_b) blk: {
+            const w = try self.allocator.alloc(FarkasWeight, 1);
+            w[0] = .{ .constraint_idx = idx_a, .weight = expr.checkedAdd(w_a, w_b) orelse {
+                self.allocator.free(w);
+                return error.Overflow;
+            } };
+            break :blk w;
+        } else blk: {
+            const w = try self.allocator.alloc(FarkasWeight, 2);
+            if (idx_a < idx_b) {
+                w[0] = .{ .constraint_idx = idx_a, .weight = w_a };
+                w[1] = .{ .constraint_idx = idx_b, .weight = w_b };
+            } else {
+                w[0] = .{ .constraint_idx = idx_b, .weight = w_b };
+                w[1] = .{ .constraint_idx = idx_a, .weight = w_a };
+            }
+            break :blk w;
+        };
+        var owns_fw = true;
+        errdefer if (owns_fw) self.allocator.free(fw);
+
+        const out_idx: u32 = @intCast(all_constraints.items.len);
+        try all_constraints.append(self.allocator, .{ .terms = terms, .rhs = rhs_val });
+        owns_terms = false;
+        try steps.append(self.allocator, .{ .farkas_combine = fw });
+        owns_fw = false;
+        return out_idx;
+    }
+
+    fn emitRoundConstraint(
+        self: *const LiaSolver,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        steps: *std.ArrayList(CuttingPlaneStep),
+        src_idx: u32,
+        divisor: i128,
+    ) Error!u32 {
+        const src = all_constraints.items[src_idx];
+        const new_rhs = expr.floorDiv(src.rhs, divisor) orelse return error.Overflow;
+        const terms = try self.allocator.alloc(Term, src.terms.len);
+        var owns_terms = true;
+        errdefer if (owns_terms) self.allocator.free(terms);
+        for (src.terms, 0..) |t, i| {
+            terms[i] = .{ .var_id = t.var_id, .coeff = @divExact(t.coeff, divisor) };
+        }
+        const out_idx: u32 = @intCast(all_constraints.items.len);
+        try all_constraints.append(self.allocator, .{ .terms = terms, .rhs = new_rhs });
+        owns_terms = false;
+        try steps.append(self.allocator, .{ .cg_round = .{ .source_idx = src_idx, .divisor = divisor } });
+        return out_idx;
+    }
+
+    fn truncateOwnedLinear(allocator: Allocator, list: *std.ArrayList(OwnedLinear), target_len: usize) void {
+        while (list.items.len > target_len) {
+            const popped = list.pop().?;
+            allocator.free(popped.terms);
+        }
+    }
+
+    fn wrapNodeWithLocalCuts(
+        self: *const LiaSolver,
+        child: PresburgerNode,
+        local_steps: *std.ArrayList(CuttingPlaneStep),
+    ) Allocator.Error!PresburgerNode {
+        if (local_steps.items.len == 0) return child;
+        errdefer child.deinit(self.allocator);
+        const child_ptr = try self.allocator.create(PresburgerNode);
+        errdefer self.allocator.destroy(child_ptr);
+        child_ptr.* = child;
+        const owned = try local_steps.toOwnedSlice(self.allocator);
+        return .{ .with_cuts = .{ .derived = owned, .child = child_ptr } };
     }
 
     fn wrapUnsat(self: *const LiaSolver, weights: []FarkasWeight, prelude_steps: *std.ArrayList(CuttingPlaneStep)) Error!Result {
@@ -1207,6 +1980,87 @@ pub const LiaSolver = struct {
             .feasible => {},
         }
 
+        if (pickFractionalVar(tab) == null) {
+            const model = try extractModel(self.allocator, tab, compact_to_ext[0..n_user_vars]);
+            return .{ .sat = model };
+        }
+
+        // Subtree Branch-and-Cut (`depth in 1..=6`): clone `tab` locally and apply Gomory cuts + bound tightening!
+        if (self.enable_cutting_planes and depth >= 1 and depth <= 6) {
+            var local_tab = try tab.clone();
+            defer local_tab.deinit();
+            var local_steps: std.ArrayList(CuttingPlaneStep) = .empty;
+            defer freeCuttingSteps(self.allocator, &local_steps);
+            const c_mark = all_constraints.items.len;
+            defer truncateOwnedLinear(self.allocator, all_constraints, c_mark);
+
+            try local_tab.snapToExtremeVertex();
+            if (pickFractionalVar(&local_tab) == null) {
+                const model = try extractModel(self.allocator, &local_tab, compact_to_ext[0..n_user_vars]);
+                return .{ .sat = model };
+            }
+
+            if (try self.tightenVarBoundsWithProof(&local_tab, all_constraints, &local_steps, 1)) |bt_w| {
+                return .{ .unsat = try self.wrapNodeWithLocalCuts(.{ .farkas = bt_w }, &local_steps) };
+            }
+
+            var sub_round: u32 = 0;
+            while (sub_round < 2) : (sub_round += 1) {
+                const batch = try self.emitGomoryCutBatch(&local_tab, all_constraints, &local_steps, 2);
+                if (batch.unsat_weights) |uw| {
+                    return .{ .unsat = try self.wrapNodeWithLocalCuts(.{ .farkas = uw }, &local_steps) };
+                }
+                if (batch.cuts_added == 0) break;
+                switch (try local_tab.checkFeasible(self.max_pivots)) {
+                    .unsat => |weights| {
+                        return .{ .unsat = try self.wrapNodeWithLocalCuts(.{ .farkas = weights }, &local_steps) };
+                    },
+                    .feasible => {},
+                }
+                if (pickFractionalVar(&local_tab) == null) {
+                    const model = try extractModel(self.allocator, &local_tab, compact_to_ext[0..n_user_vars]);
+                    return .{ .sat = model };
+                }
+            }
+
+            if (local_steps.items.len > 0) {
+                const sub_res = try self.branchAndBoundNoLocalCuts(
+                    &local_tab,
+                    all_constraints,
+                    compact_to_ext,
+                    n_user_vars,
+                    @intCast(all_constraints.items.len),
+                    depth,
+                    nodes_explored,
+                );
+                return switch (sub_res) {
+                    .sat => |m| .{ .sat = m },
+                    .unsat => |n| .{ .unsat = try self.wrapNodeWithLocalCuts(n, &local_steps) },
+                };
+            }
+        }
+
+        return self.branchAndBoundNoLocalCuts(
+            tab,
+            all_constraints,
+            compact_to_ext,
+            n_user_vars,
+            next_proof_idx,
+            depth,
+            nodes_explored,
+        );
+    }
+
+    fn branchAndBoundNoLocalCuts(
+        self: *const LiaSolver,
+        tab: *SimplexTableau,
+        all_constraints: *std.ArrayList(OwnedLinear),
+        compact_to_ext: []const u32,
+        n_user_vars: u32,
+        next_proof_idx: u32,
+        depth: u32,
+        nodes_explored: *u32,
+    ) Error!BnbResult {
         const frac_var = pickFractionalVar(tab) orelse {
             const model = try extractModel(self.allocator, tab, compact_to_ext[0..n_user_vars]);
             return .{ .sat = model };
@@ -1214,11 +2068,18 @@ pub const LiaSolver = struct {
 
         const split_val = tab.vals.items[frac_var].floorInt();
         const right_lo = expr.checkedAdd(split_val, 1) orelse return error.Overflow;
+        const neg_right_lo = expr.checkedSub(0, right_lo) orelse return error.Overflow;
         const ext_var_id = compact_to_ext[frac_var];
 
-        // Left branch: x <= split_val at proof index `next_proof_idx`.
+        // Left branch: `x <= split_val` at proof index `next_proof_idx` (`all_constraints` kept 1-to-1!).
         const left_mark = tab.undo.items.len;
+        const left_c_mark = all_constraints.items.len;
         const left_node: PresburgerNode = blk: {
+            const l_terms = try self.allocator.dupe(Term, &.{.{ .var_id = frac_var, .coeff = 1 }});
+            errdefer self.allocator.free(l_terms);
+            try all_constraints.append(self.allocator, .{ .terms = l_terms, .rhs = split_val });
+            defer truncateOwnedLinear(self.allocator, all_constraints, left_c_mark);
+
             if (try tab.pushBound(frac_var, true, split_val, next_proof_idx)) |direct_farkas| {
                 break :blk .{ .farkas = direct_farkas };
             }
@@ -1239,9 +2100,15 @@ pub const LiaSolver = struct {
         };
         errdefer left_node.deinit(self.allocator);
 
-        // Right branch: -x <= -(split_val + 1) (i.e. x >= split_val + 1) at proof index `next_proof_idx`.
+        // Right branch: `-x <= -(split_val + 1)` at proof index `next_proof_idx`.
         const right_mark = tab.undo.items.len;
+        const right_c_mark = all_constraints.items.len;
         const right_node: PresburgerNode = blk: {
+            const r_terms = try self.allocator.dupe(Term, &.{.{ .var_id = frac_var, .coeff = -1 }});
+            errdefer self.allocator.free(r_terms);
+            try all_constraints.append(self.allocator, .{ .terms = r_terms, .rhs = neg_right_lo });
+            defer truncateOwnedLinear(self.allocator, all_constraints, right_c_mark);
+
             if (try tab.pushBound(frac_var, false, right_lo, next_proof_idx)) |direct_farkas| {
                 break :blk .{ .farkas = direct_farkas };
             }

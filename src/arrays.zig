@@ -28,6 +28,7 @@ pub const ArraySortInfo = struct {
     spec: ArraySortSpec,
     select_func_id: u32,
     store_func_id: u32,
+    const_arr_func_id: u32,
 };
 
 pub const StoreRecord = struct {
@@ -45,13 +46,25 @@ pub const SelectRecord = struct {
     sort_id: ArraySortId,
 };
 
-/// Pending Read-Over-Write or Extensionality lemma returned by `ArraySolver.collectLemmas`
+pub const ConstArrayRecord = struct {
+    term: TermId,
+    default_val: TermId,
+    sort_id: ArraySortId,
+};
+
+/// Pending Read-Over-Write, Constant-Array, or Extensionality lemma returned by `ArraySolver`
 /// so `SmtSolver` can instantiate terms & clauses cleanly at SAT level 0.
 pub const PendingArrayAction = union(enum) {
     row: struct {
         sort_id: ArraySortId,
         store_rec: StoreRecord,
         select_rec: SelectRecord,
+    },
+    const_read: struct {
+        arr_term: TermId,
+        select_arr: TermId,
+        select_term: TermId,
+        default_val: TermId,
     },
     extensionality: struct {
         sort_id: ArraySortId,
@@ -60,23 +73,27 @@ pub const PendingArrayAction = union(enum) {
     },
 };
 
-/// First-Class Lazy CDCL(T) Theory of Arrays (`QF_AX` / `QF_AUFLIA` / `QF_ABV`).
+/// First-Class Lazy + Store-Forwarding CDCL(T) Theory of Arrays (`QF_AX` / `QF_AUFLIA` / `QF_ABV`).
 ///
-/// Implements the McCarthy Read-Over-Write (RoW1 / RoW2) and Extensionality axioms
-/// lazily on top of `EufSolver` congruence classes, avoiding eager E-matching blowup
-/// on GPU memory-aliasing and compiler SSA memory-dependence queries.
+/// Implements McCarthy Read-Over-Write (RoW1 / RoW2), SMT-LIB2 `((as const (Array ...)) val)`
+/// constant-initialized memory arrays, word-level store-chain lookup tables (`store_by_term`,
+/// `const_by_term`), and Extensionality lazily on top of `EufSolver` congruence classes.
 pub const ArraySolver = struct {
     allocator: Allocator,
     sorts: std.ArrayList(ArraySortInfo) = .empty,
     stores: std.ArrayList(StoreRecord) = .empty,
     selects: std.ArrayList(SelectRecord) = .empty,
+    const_arrays: std.ArrayList(ConstArrayRecord) = .empty,
 
     // Fast lookup of every registered array-sorted EUF term -> its ArraySortId.
     term_sort: std.AutoHashMapUnmanaged(TermId, ArraySortId) = .empty,
-    // Deduplication of already-recorded store/select terms & emitted lemmas.
-    store_seen: std.AutoHashMapUnmanaged(TermId, void) = .empty,
+    // Direct store-chain and constant-array lookup tables for O(1) RoW1/RoW2 forwarding!
+    store_by_term: std.AutoHashMapUnmanaged(TermId, StoreRecord) = .empty,
+    const_by_term: std.AutoHashMapUnmanaged(TermId, TermId) = .empty,
+    // Deduplication of already-recorded select terms & emitted lemmas.
     select_seen: std.AutoHashMapUnmanaged(TermId, void) = .empty,
     row_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    const_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
     ext_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     // Statistics for diagnostics / benchmarks.
@@ -91,10 +108,13 @@ pub const ArraySolver = struct {
         self.sorts.deinit(self.allocator);
         self.stores.deinit(self.allocator);
         self.selects.deinit(self.allocator);
+        self.const_arrays.deinit(self.allocator);
         self.term_sort.deinit(self.allocator);
-        self.store_seen.deinit(self.allocator);
+        self.store_by_term.deinit(self.allocator);
+        self.const_by_term.deinit(self.allocator);
         self.select_seen.deinit(self.allocator);
         self.row_emitted.deinit(self.allocator);
+        self.const_emitted.deinit(self.allocator);
         self.ext_emitted.deinit(self.allocator);
     }
 
@@ -103,7 +123,7 @@ pub const ArraySolver = struct {
     }
 
     /// Interns an `(Array Index Elem)` sort and returns its `ArraySortId` (allocating fresh
-    /// EUF function IDs for `select` and `store` via `next_func_id` if newly created).
+    /// EUF function IDs for `select`, `store`, and `const_arr` via `next_func_id` if newly created).
     pub fn internSort(self: *ArraySolver, spec: ArraySortSpec, next_func_id: *u32) Allocator.Error!ArraySortId {
         for (self.sorts.items, 0..) |info, idx| {
             if (info.spec.eql(spec)) return @intCast(idx);
@@ -113,10 +133,13 @@ pub const ArraySolver = struct {
         next_func_id.* += 1;
         const sto_fid = next_func_id.*;
         next_func_id.* += 1;
+        const cst_fid = next_func_id.*;
+        next_func_id.* += 1;
         try self.sorts.append(self.allocator, .{
             .spec = spec,
             .select_func_id = sel_fid,
             .store_func_id = sto_fid,
+            .const_arr_func_id = cst_fid,
         });
         return id;
     }
@@ -132,10 +155,21 @@ pub const ArraySolver = struct {
     pub fn recordStore(self: *ArraySolver, rec: StoreRecord) Allocator.Error!void {
         try self.term_sort.put(self.allocator, rec.term, rec.sort_id);
         try self.term_sort.put(self.allocator, rec.base, rec.sort_id);
-        const gop = try self.store_seen.getOrPut(self.allocator, rec.term);
+        const gop = try self.store_by_term.getOrPut(self.allocator, rec.term);
         if (!gop.found_existing) {
-            errdefer _ = self.store_seen.remove(rec.term);
+            gop.value_ptr.* = rec;
+            errdefer _ = self.store_by_term.remove(rec.term);
             try self.stores.append(self.allocator, rec);
+        }
+    }
+
+    pub fn recordConstArray(self: *ArraySolver, rec: ConstArrayRecord) Allocator.Error!void {
+        try self.term_sort.put(self.allocator, rec.term, rec.sort_id);
+        const gop = try self.const_by_term.getOrPut(self.allocator, rec.term);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = rec.default_val;
+            errdefer _ = self.const_by_term.remove(rec.term);
+            try self.const_arrays.append(self.allocator, rec);
         }
     }
 
@@ -159,16 +193,14 @@ pub const ArraySolver = struct {
     }
 
     /// Scans active EUF congruence classes and disequalities to collect all missing
-    /// Read-Over-Write (`select(store(a, i, v), j)`) and Extensionality (`a != b`) lemmas.
+    /// Read-Over-Write (`select(store(a, i, v), j)`), Constant-Array (`select(const(v), j) == v`),
+    /// and Extensionality (`a != b`) lemmas.
     pub fn collectPendingActions(
         self: *ArraySolver,
         euf: *euf_mod.EufSolver,
         out: *std.ArrayList(PendingArrayAction),
     ) Allocator.Error!void {
-        // 1. Read-Over-Write modulo EUF congruence:
-        //    Whenever `sel = select(arr, j)` and `st = store(base, i, v)` have `arr == st` in EUF!
-        //    Also handle upward propagation across `arr == base` when `st` is equal to another array
-        //    that participates in a disequality (handled cleanly once extensionality creates `select(st, k)`).
+        // 1. Read-Over-Write & Constant-Array Reads modulo EUF congruence:
         for (self.selects.items) |sel| {
             const sel_arr_rep = euf.find(sel.arr);
             for (self.stores.items) |st| {
@@ -183,6 +215,22 @@ pub const ArraySolver = struct {
                     .sort_id = sel.sort_id,
                     .store_rec = st,
                     .select_rec = sel,
+                } });
+                self.row_lemmas_emitted += 1;
+            }
+            for (self.const_arrays.items) |ca| {
+                if (sel.sort_id != ca.sort_id) continue;
+                if (euf.find(ca.term) != sel_arr_rep) continue;
+
+                const key = pairKey(ca.term, sel.term);
+                if (self.const_emitted.contains(key)) continue;
+                try self.const_emitted.put(self.allocator, key, {});
+                errdefer _ = self.const_emitted.remove(key);
+                try out.append(self.allocator, .{ .const_read = .{
+                    .arr_term = ca.term,
+                    .select_arr = sel.arr,
+                    .select_term = sel.term,
+                    .default_val = ca.default_val,
                 } });
                 self.row_lemmas_emitted += 1;
             }

@@ -43,9 +43,21 @@ pub const RmVal = union(enum) {
     symbolic: BvVal, // 3-bit BvVal in 0..4
 };
 
+/// Hardware overflow policy for low-precision TensorCore conversions (`FP8` / `FP4` / `BF16` / `F16`).
+pub const OverflowPolicy = enum(u8) {
+    /// Standard IEEE-754 / OCP non-saturating behavior (`Inf` if `has_inf`, `NaN` if `has_nan`, else `max_norm`).
+    ieee_or_nan = 0,
+    /// NVIDIA Hopper/Blackwell PTX `.satfinite`: clamps finite overflow and `±Inf` to `±max_finite`.
+    satfinite = 1,
+};
+
 pub const FpFormat = enum {
-    /// OCP FP8 E4M3FN: 1 sign, 4 exp (bias 7), 3 frac. No Inf; NaN is exp=15, frac=7 (0x7F/0xFF).
+    /// OCP MXFP4 / Blackwell NVFP4 E2M1: 1 sign, 2 exp (bias 1), 1 frac. All 16 encodings finite (`±0..±6.0`).
+    fp4_e2m1,
+    /// OCP FP8 E4M3FN: 1 sign, 4 exp (bias 7), 3 frac. No Inf; NaN is exp=15, frac=7 (0x7F/0xFF), max finite = 448.0.
     fp8_e4m3fn,
+    /// OCP / IEEE FP8 E5M2: 1 sign, 5 exp (bias 15), 2 frac. Has Inf (0x7C/0xFC) and NaN (0x7E), max finite = 57344.0.
+    fp8_e5m2,
     /// Brain Float 16: 1 sign, 8 exp (bias 127), 7 frac. Canonical qNaN = 0x7FC0.
     bf16,
     /// IEEE-754 binary16: 1 sign, 5 exp (bias 15), 10 frac. Canonical qNaN = 0x7E00.
@@ -64,6 +76,7 @@ pub const FpFormat = enum {
         exp_all_ones: u64,
         frac_all_ones: u64,
         has_inf: bool,
+        has_nan: bool = true,
         canonical_qnan: u64,
         pos_zero: u64,
         neg_zero: u64,
@@ -74,6 +87,23 @@ pub const FpFormat = enum {
 
     pub fn info(self: FpFormat) Info {
         return switch (self) {
+            .fp4_e2m1 => .{
+                .width = 4,
+                .exp_bits = 2,
+                .frac_bits = 1,
+                .sig_bits = 2,
+                .bias = 1,
+                .exp_all_ones = 0x3,
+                .frac_all_ones = 0x1,
+                .has_inf = false,
+                .has_nan = false,
+                .canonical_qnan = 0x0, // OCP MX E2M1 maps NaN -> +0.0
+                .pos_zero = 0x0,
+                .neg_zero = 0x8,
+                .pos_one = 0x2, // 0b0_01_0 = +1.0
+                .pos_inf = 0x7, // +6.0 (max finite)
+                .neg_inf = 0xF, // -6.0 (min finite)
+            },
             .fp8_e4m3fn => .{
                 .width = 8,
                 .exp_bits = 4,
@@ -83,12 +113,30 @@ pub const FpFormat = enum {
                 .exp_all_ones = 0xF,
                 .frac_all_ones = 0x7,
                 .has_inf = false,
+                .has_nan = true,
                 .canonical_qnan = 0x7F,
                 .pos_zero = 0x00,
                 .neg_zero = 0x80,
                 .pos_one = 0x38,
                 .pos_inf = 0x7F, // no Inf in E4M3FN
                 .neg_inf = 0xFF,
+            },
+            .fp8_e5m2 => .{
+                .width = 8,
+                .exp_bits = 5,
+                .frac_bits = 2,
+                .sig_bits = 3,
+                .bias = 15,
+                .exp_all_ones = 0x1F,
+                .frac_all_ones = 0x3,
+                .has_inf = true,
+                .has_nan = true,
+                .canonical_qnan = 0x7E,
+                .pos_zero = 0x00,
+                .neg_zero = 0x80,
+                .pos_one = 0x3C,
+                .pos_inf = 0x7C,
+                .neg_inf = 0xFC,
             },
             .bf16 => .{
                 .width = 16,
@@ -99,6 +147,7 @@ pub const FpFormat = enum {
                 .exp_all_ones = 0xFF,
                 .frac_all_ones = 0x7F,
                 .has_inf = true,
+                .has_nan = true,
                 .canonical_qnan = 0x7FC0,
                 .pos_zero = 0x0000,
                 .neg_zero = 0x8000,
@@ -115,6 +164,7 @@ pub const FpFormat = enum {
                 .exp_all_ones = 0x1F,
                 .frac_all_ones = 0x3FF,
                 .has_inf = true,
+                .has_nan = true,
                 .canonical_qnan = 0x7E00,
                 .pos_zero = 0x0000,
                 .neg_zero = 0x8000,
@@ -131,6 +181,7 @@ pub const FpFormat = enum {
                 .exp_all_ones = 0xFF,
                 .frac_all_ones = 0x7F_FFFF,
                 .has_inf = true,
+                .has_nan = true,
                 .canonical_qnan = 0x7FC0_0000,
                 .pos_zero = 0x0000_0000,
                 .neg_zero = 0x8000_0000,
@@ -147,6 +198,7 @@ pub const FpFormat = enum {
                 .exp_all_ones = 0x7FF,
                 .frac_all_ones = 0x000F_FFFF_FFFF_FFFF,
                 .has_inf = true,
+                .has_nan = true,
                 .canonical_qnan = 0x7FF8_0000_0000_0000,
                 .pos_zero = 0x0000_0000_0000_0000,
                 .neg_zero = 0x8000_0000_0000_0000,
@@ -157,10 +209,20 @@ pub const FpFormat = enum {
         };
     }
 
-    /// Maps SMT-LIB2 `(_ FloatingPoint eb sb)` indices (`Float16`=(5,11), `Float32`=(8,24),
-    /// `Float64`=(11,53), `BF16`=(8,8), `FP8 E4M3FN`=(4,4)) to `FpFormat`.
+    /// Returns raw positive max-normal bit-pattern for `self` (`6.0` for `FP4 E2M1`, `448.0` for `FP8 E4M3FN`, etc.).
+    pub fn maxFiniteBits(self: FpFormat) u64 {
+        const fi = self.info();
+        if (fi.has_inf) return ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones;
+        if (fi.has_nan) return (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        return (fi.exp_all_ones << @intCast(fi.frac_bits)) | fi.frac_all_ones;
+    }
+
+    /// Maps SMT-LIB2 `(_ FloatingPoint eb sb)` indices (`FP4 E2M1`=(2,2), `FP8 E4M3FN`=(4,4),
+    /// `FP8 E5M2`=(5,3), `Float16`=(5,11), `BF16`=(8,8), `Float32`=(8,24), `Float64`=(11,53)) to `FpFormat`.
     pub fn fromEbSb(eb: u32, sb: u32) ?FpFormat {
+        if (eb == 2 and sb == 2) return .fp4_e2m1;
         if (eb == 4 and sb == 4) return .fp8_e4m3fn;
+        if (eb == 5 and sb == 3) return .fp8_e5m2;
         if (eb == 5 and sb == 11) return .f16;
         if (eb == 8 and sb == 8) return .bf16;
         if (eb == 8 and sb == 24) return .f32;
@@ -305,6 +367,7 @@ pub const FpBuilder = struct {
 
     pub fn fpIsNaN(self: *FpBuilder, x: FpVal) BvError!AigLit {
         const fi = x.fmt.info();
+        if (!fi.has_nan) return bv.aig_false;
         const e_max = try self.bvb.bvEq(try fpExp(x), try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones));
         if (!fi.has_inf) {
             // FP8 E4M3FN: only exp==0xF && frac==0x7 is NaN.
@@ -357,6 +420,48 @@ pub const FpBuilder = struct {
         const neither_nan = bv.aigNot(try self.bvb.aig.mkOr(na, nb));
         const bit_eq = try self.bvb.bvEq(a.bits, b.bits);
         return self.bvb.aig.mkOr(both_nan, try self.bvb.aig.mkAnd(neither_nan, bit_eq));
+    }
+
+    /// Exact bit-level IEEE/OCP lattice ULP bound check `ulpDistance(a, b) <= max_ulps`
+    /// across all 7 formats (`FP4 E2M1` .. `Float64`).
+    pub fn fpUlpLe(self: *FpBuilder, a: FpVal, b: FpVal, max_ulps: u64) BvError!AigLit {
+        if (a.fmt != b.fmt) return error.WidthMismatch;
+        const fi = a.fmt.info();
+        const w = fi.width;
+        const nan_a = try self.fpIsNaN(a);
+        const nan_b = try self.fpIsNaN(b);
+        const both_nan = try self.bvb.aig.mkAnd(nan_a, nan_b);
+
+        const inf_a = try self.fpIsInf(a);
+        const inf_b = try self.fpIsInf(b);
+        const sa = fpSign(a);
+        const sb = fpSign(b);
+        const same_sign = try self.bvb.aig.mkEq(sa, sb);
+        const both_same_inf = try self.bvb.aig.mkAnd(try self.bvb.aig.mkAnd(inf_a, inf_b), same_sign);
+
+        const any_special = try self.bvb.aig.mkOr(
+            try self.bvb.aig.mkOr(nan_a, nan_b),
+            try self.bvb.aig.mkOr(inf_a, inf_b),
+        );
+        const both_finite = bv.aigNot(any_special);
+
+        const mag_a = try BvBuilder.bvZeroExt(try BvBuilder.bvExtract(a.bits, w - 2, 0), 1);
+        const mag_b = try BvBuilder.bvZeroExt(try BvBuilder.bvExtract(b.bits, w - 2, 0), 1);
+        const a_ge_b = try self.bvb.bvUge(mag_a, mag_b);
+        const diff_ab = try self.bvb.bvSub(mag_a, mag_b);
+        const diff_ba = try self.bvb.bvSub(mag_b, mag_a);
+        const same_dist = try self.bvb.bvIte(a_ge_b, diff_ab, diff_ba);
+        const opp_dist = try self.bvb.bvAdd(mag_a, mag_b);
+        const dist = try self.bvb.bvIte(same_sign, same_dist, opp_dist);
+
+        const max_cap: u64 = bv.widthMask(w);
+        const dist_ok = if (max_ulps >= max_cap)
+            bv.aig_true
+        else
+            try self.bvb.bvUle(dist, try BvBuilder.bvConst(w, max_ulps));
+
+        const fin_ok = try self.bvb.aig.mkAnd(both_finite, dist_ok);
+        return self.bvb.aig.mkOr(both_nan, try self.bvb.aig.mkOr(both_same_inf, fin_ok));
     }
 
     /// IEEE-754 `==`: `-0.0 == +0.0`, `NaN != NaN`.
@@ -690,7 +795,7 @@ pub const FpBuilder = struct {
             const ovf_target = try self.fpIte(clamp_max, max_norm_res, inf_res);
             const with_ovf = try self.fpIte(ovf, ovf_target, normal_res);
             return self.fpIte(is_exact_zero, zero_res, with_ovf);
-        } else {
+        } else if (fi.has_nan) {
             const gt_max = try self.bvb.bvSgt(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
             const eq_max = try self.bvb.bvEq(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
             const frac_max = try self.bvb.bvEq(final_frac, try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones));
@@ -702,6 +807,18 @@ pub const FpBuilder = struct {
                 try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
             );
             const with_ovf = try self.fpIte(ovf, nan_res, normal_res);
+            return self.fpIte(is_exact_zero, zero_res, with_ovf);
+        } else {
+            // `FP4 E2M1` (`!has_inf && !has_nan`): `exp_all_ones | frac_all_ones` (`±6.0`) IS a valid finite number;
+            // only `final_exp16 > exp_all_ones` overflows, saturating to `±max_finite` (`±6.0`)!
+            const ovf = try self.bvb.bvSgt(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
+            const sat_res = try pack(
+                fmt,
+                res_sign,
+                try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
+                try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
+            );
+            const with_ovf = try self.fpIte(ovf, sat_res, normal_res);
             return self.fpIte(is_exact_zero, zero_res, with_ovf);
         }
     }
@@ -1170,8 +1287,8 @@ pub const FpBuilder = struct {
 
         const p = fi.sig_bits;
         if (2 * @as(u16, p) + 4 > 64) {
-            // `Float64` fallback circuit when bit-blasted:
-            return self.fpAddRm(rm, try self.fpMulRm(rm, a, b), c);
+            // Exact 0-ULP single-rounded 128-bit 2-limb `(hi64, lo64)` `Float64` FMA circuit (`p == 53`)!
+            return self.fpFma64TwoLimbRm(rm, a, b, c);
         }
         const acc_w: u8 = 2 * p + 4;
 
@@ -1261,10 +1378,260 @@ pub const FpBuilder = struct {
         const both_zero = try self.bvb.aig.mkAnd(prod_zero, zero_c);
         const zz_neg = try self.bvb.aig.mkIte(is_rtn, try self.bvb.aig.mkOr(prod_sign, sc), try self.bvb.aig.mkAnd(prod_sign, sc));
         const zz_res = try self.fpIte(zz_neg, try fpNegZero(fmt), try fpPosZero(fmt));
-        const signed_prod_inf = if (fi.has_inf)
-            try pack(fmt, prod_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, 0))
+        const signed_prod_inf = if (fi.has_inf or !fi.has_nan)
+            try pack(fmt, prod_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, if (fi.has_inf) 0 else fi.frac_all_ones))
         else
             try fpCanonicalNaN(fmt);
+
+        var res = finite_fma;
+        res = try self.fpIte(zero_c, prod_only, res);
+        res = try self.fpIte(prod_zero, c, res);
+        res = try self.fpIte(both_zero, zz_res, res);
+        res = try self.fpIte(inf_c, c, res);
+        res = try self.fpIte(prod_inf, signed_prod_inf, res);
+        res = try self.fpIte(try self.bvb.aig.mkOr(any_nan, try self.bvb.aig.mkOr(prod_nan_inf_zero, inf_cancel)), try fpCanonicalNaN(fmt), res);
+        return res;
+    }
+
+    const Limb128 = struct {
+        hi: BvVal, // 64-bit
+        lo: BvVal, // 64-bit
+    };
+
+    fn shl128(self: *FpBuilder, v: Limb128, sh: BvVal) BvError!Limb128 {
+        var cur = v;
+        var step: u8 = 1;
+        var stage: u8 = 0;
+        while (stage < 7) : (stage += 1) {
+            const cond = sh.bits[stage];
+            var next_lo: BvVal = .{ .width = 64 };
+            var next_hi: BvVal = .{ .width = 64 };
+            for (0..64) |bit| {
+                const idx = bit;
+                const src_lo = if (idx >= step) cur.lo.bits[idx - step] else bv.aig_false;
+                next_lo.bits[bit] = src_lo;
+
+                const global_idx = 64 + bit;
+                const src_hi = if (global_idx >= step)
+                    (if (global_idx - step >= 64) cur.hi.bits[global_idx - step - 64] else cur.lo.bits[global_idx - step])
+                else
+                    bv.aig_false;
+                next_hi.bits[bit] = src_hi;
+            }
+            cur.lo = try self.bvb.bvIte(cond, next_lo, cur.lo);
+            cur.hi = try self.bvb.bvIte(cond, next_hi, cur.hi);
+            step = if (step <= 32) step * 2 else 64;
+        }
+        return cur;
+    }
+
+    fn shrSticky128(self: *FpBuilder, v: Limb128, shift16: BvVal) BvError!struct { val: Limb128, sticky: AigLit } {
+        var cur = v;
+        var sticky: AigLit = bv.aig_false;
+        var step: u8 = 1;
+        var stage: u8 = 0;
+        while (stage < 7) : (stage += 1) {
+            const cond = shift16.bits[stage];
+            var dropped: AigLit = bv.aig_false;
+            for (0..step) |bit| {
+                const b = if (bit < 64) cur.lo.bits[bit] else cur.hi.bits[bit - 64];
+                dropped = try self.bvb.aig.mkOr(dropped, b);
+            }
+            sticky = try self.bvb.aig.mkOr(sticky, try self.bvb.aig.mkAnd(cond, dropped));
+
+            var next_lo: BvVal = .{ .width = 64 };
+            var next_hi: BvVal = .{ .width = 64 };
+            for (0..64) |bit| {
+                const src_lo_idx = bit + step;
+                next_lo.bits[bit] = if (src_lo_idx < 64)
+                    cur.lo.bits[src_lo_idx]
+                else if (src_lo_idx < 128)
+                    cur.hi.bits[src_lo_idx - 64]
+                else
+                    bv.aig_false;
+
+                const src_hi_idx = bit + step;
+                next_hi.bits[bit] = if (src_hi_idx < 64) cur.hi.bits[src_hi_idx] else bv.aig_false;
+            }
+            cur.lo = try self.bvb.bvIte(cond, next_lo, cur.lo);
+            cur.hi = try self.bvb.bvIte(cond, next_hi, cur.hi);
+            step = if (step <= 32) step * 2 else 64;
+        }
+
+        const is_over = try self.bvb.bvUge(shift16, try BvBuilder.bvConst(16, 128));
+        const nz_lo = try self.bvb.bvNe(cur.lo, try BvBuilder.bvConst(64, 0));
+        const nz_hi = try self.bvb.bvNe(cur.hi, try BvBuilder.bvConst(64, 0));
+        const any_cur = try self.bvb.aig.mkOr(nz_lo, nz_hi);
+        sticky = try self.bvb.aig.mkOr(sticky, try self.bvb.aig.mkAnd(is_over, any_cur));
+        cur.lo = try self.bvb.bvIte(is_over, try BvBuilder.bvConst(64, 0), cur.lo);
+        cur.hi = try self.bvb.bvIte(is_over, try BvBuilder.bvConst(64, 0), cur.hi);
+        return .{ .val = cur, .sticky = sticky };
+    }
+
+    fn clz128(self: *FpBuilder, v: Limb128) BvError!BvVal {
+        const hi_zero = try self.bvb.bvEq(v.hi, try BvBuilder.bvConst(64, 0));
+        const lz_hi = try self.countLeadingZeros16(v.hi);
+        const lz_lo = try self.bvb.bvAdd(try BvBuilder.bvConst(16, 64), try self.countLeadingZeros16(v.lo));
+        return self.bvb.bvIte(hi_zero, lz_lo, lz_hi);
+    }
+
+    fn add128(self: *FpBuilder, a: Limb128, b: Limb128) BvError!Limb128 {
+        const lo_sum = try self.bvb.bvAdd(a.lo, b.lo);
+        const carry = try self.bvb.bvUlt(lo_sum, a.lo);
+        var c_bv = try BvBuilder.bvConst(64, 0);
+        c_bv.bits[0] = carry;
+        const hi_sum = try self.bvb.bvAdd(try self.bvb.bvAdd(a.hi, b.hi), c_bv);
+        return .{ .hi = hi_sum, .lo = lo_sum };
+    }
+
+    fn sub128Borrow(self: *FpBuilder, a: Limb128, b: Limb128, borrow_in: AigLit) BvError!Limb128 {
+        const diff1 = try self.bvb.bvSub(a.lo, b.lo);
+        const bor1 = try self.bvb.bvUlt(a.lo, b.lo);
+        var bin_bv = try BvBuilder.bvConst(64, 0);
+        bin_bv.bits[0] = borrow_in;
+        const lo_out = try self.bvb.bvSub(diff1, bin_bv);
+        const bor2 = try self.bvb.bvUlt(diff1, bin_bv);
+        const total_bor = try self.bvb.aig.mkOr(bor1, bor2);
+        var bor_hi = try BvBuilder.bvConst(64, 0);
+        bor_hi.bits[0] = total_bor;
+        const hi_out = try self.bvb.bvSub(try self.bvb.bvSub(a.hi, b.hi), bor_hi);
+        return .{ .hi = hi_out, .lo = lo_out };
+    }
+
+    fn uge128(self: *FpBuilder, a: Limb128, b: Limb128) BvError!AigLit {
+        const hi_gt = try self.bvb.bvUgt(a.hi, b.hi);
+        const hi_eq = try self.bvb.bvEq(a.hi, b.hi);
+        const lo_ge = try self.bvb.bvUge(a.lo, b.lo);
+        return self.bvb.aig.mkOr(hi_gt, try self.bvb.aig.mkAnd(hi_eq, lo_ge));
+    }
+
+    /// Exact 0-ULP single-rounded `Float64` `fma(rm, a, b, c)` over 128-bit two-limb AIG arithmetic!
+    fn fpFma64TwoLimbRm(self: *FpBuilder, rm: RmVal, a: FpVal, b: FpVal, c: FpVal) FpError!FpVal {
+        const fmt: FpFormat = .f64;
+        const fi = fmt.info();
+        const nan_a = try self.fpIsNaN(a);
+        const nan_b = try self.fpIsNaN(b);
+        const nan_c = try self.fpIsNaN(c);
+        const inf_a = try self.fpIsInf(a);
+        const inf_b = try self.fpIsInf(b);
+        const inf_c = try self.fpIsInf(c);
+        const zero_a = try self.fpIsZero(a);
+        const zero_b = try self.fpIsZero(b);
+        const zero_c = try self.fpIsZero(c);
+
+        const prod_sign = try self.bvb.aig.mkXor(fpSign(a), fpSign(b));
+        const sc = fpSign(c);
+        const is_rtn = try self.rmIsMode(rm, .rtn);
+
+        const ua = try self.unpackFiniteNonZero(a);
+        const ub = try self.unpackFiniteNonZero(b);
+        const uc = try self.unpackFiniteNonZero(c);
+
+        // Exact 53x53 -> 106-bit product in `Limb128`:
+        const a_lo = try BvBuilder.bvExtract(ua.sig, 25, 0); // 26b
+        const a_hi = try BvBuilder.bvExtract(ua.sig, 52, 26); // 27b
+        const b_lo = try BvBuilder.bvExtract(ub.sig, 25, 0); // 26b
+        const b_hi = try BvBuilder.bvExtract(ub.sig, 52, 26); // 27b
+
+        const p00 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_lo, 38), try BvBuilder.bvZeroExt(b_lo, 38)); // <= 52b in 64b
+        const p01 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_lo, 38), try BvBuilder.bvZeroExt(b_hi, 37)); // <= 53b in 64b
+        const p10 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_hi, 37), try BvBuilder.bvZeroExt(b_lo, 38)); // <= 53b in 64b
+        const p11 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_hi, 37), try BvBuilder.bvZeroExt(b_hi, 37)); // <= 54b in 64b
+
+        const mid = try self.bvb.bvAdd(p01, p10); // <= 54b in 64b (no 64b overflow!)
+        const mid_lo = try self.bvb.bvShl(mid, try BvBuilder.bvConst(64, 26));
+        const mid_hi = try self.bvb.bvLshr(mid, try BvBuilder.bvConst(64, 38));
+        const p11_lo = try self.bvb.bvShl(p11, try BvBuilder.bvConst(64, 52));
+        const p11_hi = try self.bvb.bvLshr(p11, try BvBuilder.bvConst(64, 12));
+
+        const sum01 = try self.add128(.{ .hi = try BvBuilder.bvConst(64, 0), .lo = p00 }, .{ .hi = mid_hi, .lo = mid_lo });
+        const prod128 = try self.add128(sum01, .{ .hi = p11_hi, .lo = p11_lo });
+
+        const p_lz16 = try self.clz128(prod128);
+        const p_sh16 = try self.bvb.bvSub(p_lz16, try BvBuilder.bvConst(16, 1));
+        const prod_ext = try self.shl128(prod128, p_sh16);
+        const prod_raw_lsb = try self.bvb.bvSub(try self.bvb.bvAdd(ua.exp, ub.exp), try BvBuilder.bvConst(16, 104));
+        const prod_lsb_exp = try self.bvb.bvSub(prod_raw_lsb, p_sh16);
+
+        const c_hi_raw = try BvBuilder.bvZeroExt(uc.sig, 11); // 64b, bit 0 has weight `uc.exp - 52`
+        const c_lz16 = try self.countLeadingZeros16(c_hi_raw);
+        const c_sh16 = try self.bvb.bvSub(c_lz16, try BvBuilder.bvConst(16, 1));
+        const c_ext: Limb128 = .{
+            .hi = try self.bvb.bvShl(c_hi_raw, try BvBuilder.bvZeroExt(c_sh16, 48)),
+            .lo = try BvBuilder.bvConst(64, 0),
+        };
+        const c_raw_lsb = try self.bvb.bvSub(uc.exp, try BvBuilder.bvConst(16, 116));
+        const c_lsb_exp = try self.bvb.bvSub(c_raw_lsb, c_sh16);
+
+        const p_ge_c = try self.bvb.bvSge(prod_lsb_exp, c_lsb_exp);
+        const big_lsb_exp = try self.bvb.bvIte(p_ge_c, prod_lsb_exp, c_lsb_exp);
+        const small_lsb_exp = try self.bvb.bvIte(p_ge_c, c_lsb_exp, prod_lsb_exp);
+        const big_ext: Limb128 = .{
+            .hi = try self.bvb.bvIte(p_ge_c, prod_ext.hi, c_ext.hi),
+            .lo = try self.bvb.bvIte(p_ge_c, prod_ext.lo, c_ext.lo),
+        };
+        const small_ext: Limb128 = .{
+            .hi = try self.bvb.bvIte(p_ge_c, c_ext.hi, prod_ext.hi),
+            .lo = try self.bvb.bvIte(p_ge_c, c_ext.lo, prod_ext.lo),
+        };
+        const big_sign = try self.bvb.aig.mkIte(p_ge_c, prod_sign, sc);
+        const small_sign = try self.bvb.aig.mkIte(p_ge_c, sc, prod_sign);
+
+        const delta = try self.bvb.bvSub(big_lsb_exp, small_lsb_exp);
+        const shifted = try self.shrSticky128(small_ext, delta);
+        const small_al = shifted.val;
+        const align_sticky = shifted.sticky;
+
+        const same_sign = try self.bvb.aig.mkEq(big_sign, small_sign);
+        const sum_mag = try self.add128(big_ext, small_al);
+        const big_ge_small = try self.uge128(big_ext, small_al);
+        const diff_bs = try self.sub128Borrow(big_ext, small_al, align_sticky);
+        const diff_sb = try self.sub128Borrow(small_al, big_ext, bv.aig_false);
+        const diff_mag: Limb128 = .{
+            .hi = try self.bvb.bvIte(big_ge_small, diff_bs.hi, diff_sb.hi),
+            .lo = try self.bvb.bvIte(big_ge_small, diff_bs.lo, diff_sb.lo),
+        };
+        const diff_sign_raw = try self.bvb.aig.mkIte(big_ge_small, big_sign, small_sign);
+
+        const diff_is_z = try self.bvb.aig.mkAnd(
+            try self.bvb.bvEq(diff_mag.hi, try BvBuilder.bvConst(64, 0)),
+            try self.bvb.bvEq(diff_mag.lo, try BvBuilder.bvConst(64, 0)),
+        );
+        const diff_zero = try self.bvb.aig.mkAnd(diff_is_z, bv.aigNot(align_sticky));
+        const diff_sign = try self.bvb.aig.mkIte(diff_zero, is_rtn, diff_sign_raw);
+
+        const mag: Limb128 = .{
+            .hi = try self.bvb.bvIte(same_sign, sum_mag.hi, diff_mag.hi),
+            .lo = try self.bvb.bvIte(same_sign, sum_mag.lo, diff_mag.lo),
+        };
+        const fin_sign = try self.bvb.aig.mkIte(same_sign, big_sign, diff_sign);
+
+        const m_lz16 = try self.clz128(mag);
+        const mag_norm = try self.shl128(mag, m_lz16);
+        const top58 = try BvBuilder.bvExtract(mag_norm.hi, 63, 6);
+        const rem_hi6_nz = try self.bvb.bvNe(try BvBuilder.bvExtract(mag_norm.hi, 5, 0), try BvBuilder.bvConst(6, 0));
+        const rem_lo_nz = try self.bvb.bvNe(mag_norm.lo, try BvBuilder.bvConst(64, 0));
+        const total_sticky = try self.bvb.aig.mkOr(align_sticky, try self.bvb.aig.mkOr(rem_hi6_nz, rem_lo_nz));
+        const final_lsb_exp = try self.bvb.bvAdd(try self.bvb.bvSub(big_lsb_exp, m_lz16), try BvBuilder.bvConst(16, 70));
+
+        const finite_fma_raw = try self.normalizeAndRoundRm(rm, fmt, fin_sign, top58, final_lsb_exp, total_sticky);
+        const exact_cancel_zero = try self.fpIte(is_rtn, try fpNegZero(fmt), try fpPosZero(fmt));
+        const finite_fma = try self.fpIte(try self.bvb.aig.mkAnd(bv.aigNot(same_sign), diff_zero), exact_cancel_zero, finite_fma_raw);
+
+        const any_nan = try self.bvb.aig.mkOr(nan_a, try self.bvb.aig.mkOr(nan_b, nan_c));
+        const prod_nan_inf_zero = try self.bvb.aig.mkOr(
+            try self.bvb.aig.mkAnd(inf_a, zero_b),
+            try self.bvb.aig.mkAnd(zero_a, inf_b),
+        );
+        const prod_inf = try self.bvb.aig.mkAnd(try self.bvb.aig.mkOr(inf_a, inf_b), bv.aigNot(prod_nan_inf_zero));
+        const prod_zero = try self.bvb.aig.mkAnd(try self.bvb.aig.mkOr(zero_a, zero_b), bv.aigNot(prod_nan_inf_zero));
+        const inf_cancel = try self.bvb.aig.mkAnd(try self.bvb.aig.mkAnd(prod_inf, inf_c), try self.bvb.aig.mkXor(prod_sign, sc));
+
+        const prod_only = try self.fpMulRm(rm, a, b);
+        const both_zero = try self.bvb.aig.mkAnd(prod_zero, zero_c);
+        const zz_neg = try self.bvb.aig.mkIte(is_rtn, try self.bvb.aig.mkOr(prod_sign, sc), try self.bvb.aig.mkAnd(prod_sign, sc));
+        const zz_res = try self.fpIte(zz_neg, try fpNegZero(fmt), try fpPosZero(fmt));
+        const signed_prod_inf = try pack(fmt, prod_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, 0));
 
         var res = finite_fma;
         res = try self.fpIte(zero_c, prod_only, res);
@@ -1349,13 +1716,13 @@ pub const FpBuilder = struct {
         return res;
     }
 
-    /// Exact IEEE-754 format cast across all 5 formats (`FP8`, `BF16`, `F16`, `F32`, `F64`) & 5 rounding modes.
-    pub fn fpCastRm(self: *FpBuilder, rm: RmVal, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
+    /// Exact IEEE-754 / OCP / TensorCore `.satfinite` format cast across all 7 formats & 5 rounding modes.
+    pub fn fpCastRmPolicy(self: *FpBuilder, rm: RmVal, x: FpVal, dst_fmt: FpFormat, policy: OverflowPolicy) FpError!FpVal {
         if (x.fmt == dst_fmt) {
             return self.fpIte(try self.fpIsNaN(x), try fpCanonicalNaN(dst_fmt), x);
         }
         if (rm == .concrete) {
-            if (x.isConst()) |cx| return fpConst(dst_fmt, SoftFloat.castRm(rm.concrete, x.fmt, cx, dst_fmt));
+            if (x.isConst()) |cx| return fpConst(dst_fmt, SoftFloat.castRmPolicy(rm.concrete, x.fmt, cx, dst_fmt, policy));
         }
         const src_fi = x.fmt.info();
         const dst_fi = dst_fmt.info();
@@ -1370,10 +1737,25 @@ pub const FpBuilder = struct {
         const ux = try self.unpackFiniteNonZero(x);
         const sig_ext = try BvBuilder.bvZeroExt(ux.sig, raw_w - src_fi.sig_bits);
         const lsb_exp = try self.bvb.bvSub(ux.exp, try BvBuilder.bvConst(16, src_fi.frac_bits));
-        const fin_res = try self.normalizeAndRoundRm(rm, dst_fmt, sx, sig_ext, lsb_exp, bv.aig_false);
+        var fin_res = try self.normalizeAndRoundRm(rm, dst_fmt, sx, sig_ext, lsb_exp, bv.aig_false);
+
+        const max_bits = dst_fmt.maxFiniteBits();
+        const signed_max_fin = try self.fpIte(
+            sx,
+            try fpConst(dst_fmt, max_bits | (@as(u64, 1) << @intCast(dst_fi.width - 1))),
+            try fpConst(dst_fmt, max_bits),
+        );
+
+        if (policy == .satfinite) {
+            // Clamp any non-input-NaN overflow (`fin_res` became Inf or NaN) to `±max_finite`!
+            const fin_ovf = try self.bvb.aig.mkOr(try self.fpIsInf(fin_res), try self.fpIsNaN(fin_res));
+            fin_res = try self.fpIte(fin_ovf, signed_max_fin, fin_res);
+        }
 
         const signed_zero = try self.fpIte(sx, try fpNegZero(dst_fmt), try fpPosZero(dst_fmt));
-        const inf_dst = if (dst_fi.has_inf)
+        const inf_dst = if (policy == .satfinite or !dst_fi.has_nan)
+            signed_max_fin
+        else if (dst_fi.has_inf)
             try pack(dst_fmt, sx, try BvBuilder.bvConst(dst_fi.exp_bits, dst_fi.exp_all_ones), try BvBuilder.bvConst(dst_fi.frac_bits, 0))
         else
             try fpCanonicalNaN(dst_fmt);
@@ -1383,6 +1765,10 @@ pub const FpBuilder = struct {
         res = try self.fpIte(is_inf, inf_dst, res);
         res = try self.fpIte(is_nan, try fpCanonicalNaN(dst_fmt), res);
         return res;
+    }
+
+    pub fn fpCastRm(self: *FpBuilder, rm: RmVal, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
+        return self.fpCastRmPolicy(rm, x, dst_fmt, .ieee_or_nan);
     }
 
     pub fn fpCast(self: *FpBuilder, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
@@ -1467,6 +1853,7 @@ pub const SoftFloat = struct {
 
     pub fn isNaN(fmt: FpFormat, raw: u64) bool {
         const fi = fmt.info();
+        if (!fi.has_nan) return false;
         const e = rawExp(fmt, raw);
         const f = rawFrac(fmt, raw);
         if (!fi.has_inf) return e == fi.exp_all_ones and f == fi.frac_all_ones;
@@ -1620,10 +2007,15 @@ pub const SoftFloat = struct {
                 }
                 return if (sign == 1) fi.neg_inf else fi.pos_inf;
             }
-        } else {
+        } else if (fi.has_nan) {
             if (biased_exp > @as(i32, @intCast(fi.exp_all_ones)) or
                 (biased_exp == @as(i32, @intCast(fi.exp_all_ones)) and frac_out == fi.frac_all_ones))
             {
+                return packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
+            }
+        } else {
+            // `FP4 E2M1` (`!has_inf && !has_nan`): saturate strictly above `exp_all_ones` (`±6.0`)!
+            if (biased_exp > @as(i32, @intCast(fi.exp_all_ones))) {
                 return packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
             }
         }
@@ -1746,7 +2138,7 @@ pub const SoftFloat = struct {
         if ((ia and zb) or (za and ib)) return fi.canonical_qnan;
         const rsign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
         if (ia or ib) {
-            if (!fi.has_inf) return fi.canonical_qnan;
+            if (!fi.has_inf) return if (!fi.has_nan) (if (rsign == 1) fi.neg_inf else fi.pos_inf) else fi.canonical_qnan;
             return if (rsign == 1) fi.neg_inf else fi.pos_inf;
         }
         if (za or zb) return if (rsign == 1) fi.neg_zero else fi.pos_zero;
@@ -1772,7 +2164,7 @@ pub const SoftFloat = struct {
         if ((ia and ib) or (za and zb)) return fi.canonical_qnan;
         const rsign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
         if (ia or zb) {
-            if (!fi.has_inf) return fi.canonical_qnan;
+            if (!fi.has_inf) return if (!fi.has_nan) (if (rsign == 1) fi.neg_inf else fi.pos_inf) else fi.canonical_qnan;
             return if (rsign == 1) fi.neg_inf else fi.pos_inf;
         }
         if (za or ib) return if (rsign == 1) fi.neg_zero else fi.pos_zero;
@@ -1955,18 +2347,29 @@ pub const SoftFloat = struct {
         return fmaRm(.rne, fmt, a, b, c);
     }
 
-    pub fn castRm(rm: RoundingMode, src_fmt: FpFormat, raw: u64, dst_fmt: FpFormat) u64 {
+    pub fn castRmPolicy(rm: RoundingMode, src_fmt: FpFormat, raw: u64, dst_fmt: FpFormat, policy: OverflowPolicy) u64 {
         const dst_fi = dst_fmt.info();
         if (isNaN(src_fmt, raw)) return dst_fi.canonical_qnan;
         if (src_fmt == dst_fmt) return raw & maskOf(dst_fmt);
         const s = signBit(src_fmt, raw);
+        const max_fin = dst_fmt.maxFiniteBits();
+        const signed_max_fin = if (s == 1) (max_fin | (@as(u64, 1) << @intCast(dst_fi.width - 1))) else max_fin;
         if (isInf(src_fmt, raw)) {
+            if (policy == .satfinite or !dst_fi.has_nan) return signed_max_fin;
             if (!dst_fi.has_inf) return dst_fi.canonical_qnan;
             return if (s == 1) dst_fi.neg_inf else dst_fi.pos_inf;
         }
         if (isZero(src_fmt, raw)) return if (s == 1) dst_fi.neg_zero else dst_fi.pos_zero;
         const u = unpackFinite(src_fmt, raw);
-        return roundPackRm(rm, dst_fmt, s, u.sig, u.exp - @as(i32, src_fmt.info().frac_bits), false);
+        const res = roundPackRm(rm, dst_fmt, s, u.sig, u.exp - @as(i32, src_fmt.info().frac_bits), false);
+        if (policy == .satfinite and (isInf(dst_fmt, res) or isNaN(dst_fmt, res))) {
+            return signed_max_fin;
+        }
+        return res;
+    }
+
+    pub fn castRm(rm: RoundingMode, src_fmt: FpFormat, raw: u64, dst_fmt: FpFormat) u64 {
+        return castRmPolicy(rm, src_fmt, raw, dst_fmt, .ieee_or_nan);
     }
 
     pub fn fromSignedIntRm(rm: RoundingMode, fmt: FpFormat, val: i128) u64 {
@@ -2005,6 +2408,33 @@ pub const SoftFloat = struct {
         const rem: u128 = num_hi % den_al;
         const lsb_exp: i32 = sh_d - sh_n;
         return roundPackRm(rm, fmt, sign, quot, lsb_exp, sticky_n or (rem != 0));
+    }
+
+    /// Exact monotonic IEEE/OCP lattice ULP distance between two bit-patterns of `fmt`.
+    /// - Both `NaN` -> `0`; one `NaN` and one non-`NaN` -> `maxInt(u64)`.
+    /// - Both same-sign `Inf` -> `0`; mismatched `Inf` vs finite/opposite-`Inf` -> `maxInt(u64)`.
+    /// - Finite values (`±0.0` unified at origin `0`): `|signed_rank(a) - signed_rank(b)|`.
+    pub fn ulpDistance(fmt: FpFormat, a_raw: u64, b_raw: u64) u64 {
+        const a = a_raw & maskOf(fmt);
+        const b = b_raw & maskOf(fmt);
+        const na = isNaN(fmt, a);
+        const nb = isNaN(fmt, b);
+        if (na and nb) return 0;
+        if (na or nb) return std.math.maxInt(u64);
+        const ia = isInf(fmt, a);
+        const ib = isInf(fmt, b);
+        const sa = signBit(fmt, a);
+        const sb = signBit(fmt, b);
+        if (ia and ib) return if (sa == sb) 0 else std.math.maxInt(u64);
+        if (ia or ib) return std.math.maxInt(u64);
+
+        const mag_mask = (@as(u64, 1) << @intCast(fmt.info().width - 1)) - 1;
+        const ma = a & mag_mask;
+        const mb = b & mag_mask;
+        if (sa == sb) {
+            return if (ma >= mb) ma - mb else mb - ma;
+        }
+        return ma + mb;
     }
 
     pub fn smtEq(fmt: FpFormat, a: u64, b: u64) bool {
@@ -2114,13 +2544,15 @@ pub const SoftFloat = struct {
         const neg_min_sub: u64 = 1 | sign_bit;
         const max_sub: u64 = fi.frac_all_ones;
         const min_norm: u64 = @as(u64, 1) << @intCast(fi.frac_bits);
-        const max_norm: u64 = if (fi.has_inf)
-            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
-        else
-            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        const max_norm: u64 = fmt.maxFiniteBits();
         const neg_max_norm = max_norm | sign_bit;
-        const alt_qnan: u64 = (fi.exp_all_ones << @intCast(fi.frac_bits)) | fi.frac_all_ones;
-        const snan_or_neg_nan: u64 = if (fi.has_inf and fi.frac_bits >= 2)
+        const alt_qnan: u64 = if (fi.has_nan)
+            (fi.exp_all_ones << @intCast(fi.frac_bits)) | fi.frac_all_ones
+        else
+            fromF64Rne(fmt, 1.5);
+        const snan_or_neg_nan: u64 = if (!fi.has_nan)
+            fromF64Rne(fmt, -1.5)
+        else if (fi.has_inf and fi.frac_bits >= 2)
             (fi.exp_all_ones << @intCast(fi.frac_bits)) | 1
         else
             alt_qnan | sign_bit;
@@ -2162,10 +2594,7 @@ pub const FpAbsVal = struct {
 
     pub fn top(fmt: FpFormat) FpAbsVal {
         const fi = fmt.info();
-        const max_norm: u64 = if (fi.has_inf)
-            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
-        else
-            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
+        const max_norm: u64 = fmt.maxFiniteBits();
         const mf = SoftFloat.toF64(fmt, max_norm);
         return .{
             .fmt = fmt,
@@ -2175,7 +2604,7 @@ pub const FpAbsVal = struct {
             .may_pos_zero = true,
             .may_neg_inf = fi.has_inf,
             .may_pos_inf = fi.has_inf,
-            .may_nan = true,
+            .may_nan = fi.has_nan,
         };
     }
 
@@ -2224,21 +2653,22 @@ pub const FpAbsVal = struct {
     }
 
     fn formatMaxFinite(fmt: FpFormat) f64 {
-        const fi = fmt.info();
-        const max_norm: u64 = if (fi.has_inf)
-            ((fi.exp_all_ones - 1) << @intCast(fi.frac_bits)) | fi.frac_all_ones
-        else
-            (fi.exp_all_ones << @intCast(fi.frac_bits)) | (fi.frac_all_ones - 1);
-        return SoftFloat.toF64(fmt, max_norm);
+        return SoftFloat.toF64(fmt, fmt.maxFiniteBits());
     }
 
     /// Conservative outward 1-ULP rounding in target `fmt` so RNE result is guaranteed inside `[out_lo, out_hi]`!
     fn widenRneBounds(fmt: FpFormat, raw_lo: f64, raw_hi: f64) FpAbsVal {
         const fi = fmt.info();
+        const max_mag = fmt.maxFiniteBits();
+        const mag_mask = (@as(u64, 1) << @intCast(fi.width - 1)) - 1;
         const mf = formatMaxFinite(fmt);
         var out: FpAbsVal = .{ .fmt = fmt };
         if (std.math.isNan(raw_lo) or std.math.isNan(raw_hi)) {
-            out.may_nan = true;
+            if (fi.has_nan) out.may_nan = true else {
+                out.lo = 0.0;
+                out.hi = 0.0;
+                out.may_pos_zero = true;
+            }
             return out;
         }
         // Step 1 ULP outward in `f64`, then round to `fmt` and step 1 `fmt`-ULP outward if needed.
@@ -2246,10 +2676,10 @@ pub const FpAbsVal = struct {
         const hi_step = std.math.nextAfter(f64, raw_hi, std.math.inf(f64));
 
         if (lo_step < -mf) {
-            if (fi.has_inf) out.may_neg_inf = true else out.may_nan = true;
+            if (fi.has_inf) out.may_neg_inf = true else if (fi.has_nan) out.may_nan = true;
         }
         if (hi_step > mf) {
-            if (fi.has_inf) out.may_pos_inf = true else out.may_nan = true;
+            if (fi.has_inf) out.may_pos_inf = true else if (fi.has_nan) out.may_nan = true;
         }
         const clamped_lo = @max(-mf, lo_step);
         const clamped_hi = @min(mf, hi_step);
@@ -2258,9 +2688,12 @@ pub const FpAbsVal = struct {
             if (fmt_lo > clamped_lo) {
                 const bits = SoftFloat.fromF64Rne(fmt, clamped_lo);
                 if (!SoftFloat.isZero(fmt, bits)) {
-                    const prev_b = if (SoftFloat.signBit(fmt, bits) == 0) bits - 1 else bits + 1;
-                    const pv = SoftFloat.toF64(fmt, prev_b);
-                    if (!std.math.isNan(pv) and !std.math.isInf(pv)) fmt_lo = pv;
+                    const s = SoftFloat.signBit(fmt, bits);
+                    if (s == 0 or (bits & mag_mask) < max_mag) {
+                        const prev_b = if (s == 0) bits - 1 else bits + 1;
+                        const pv = SoftFloat.toF64(fmt, prev_b);
+                        if (!std.math.isNan(pv) and !std.math.isInf(pv)) fmt_lo = pv;
+                    }
                 } else {
                     fmt_lo = -SoftFloat.toF64(fmt, 1);
                 }
@@ -2269,9 +2702,12 @@ pub const FpAbsVal = struct {
             if (fmt_hi < clamped_hi) {
                 const bits = SoftFloat.fromF64Rne(fmt, clamped_hi);
                 if (!SoftFloat.isZero(fmt, bits)) {
-                    const next_b = if (SoftFloat.signBit(fmt, bits) == 0) bits + 1 else bits - 1;
-                    const nv = SoftFloat.toF64(fmt, next_b);
-                    if (!std.math.isNan(nv) and !std.math.isInf(nv)) fmt_hi = nv;
+                    const s = SoftFloat.signBit(fmt, bits);
+                    if (s == 1 or (bits & mag_mask) < max_mag) {
+                        const next_b = if (s == 0) bits + 1 else bits - 1;
+                        const nv = SoftFloat.toF64(fmt, next_b);
+                        if (!std.math.isNan(nv) and !std.math.isInf(nv)) fmt_hi = nv;
+                    }
                 } else {
                     fmt_hi = SoftFloat.toF64(fmt, 1);
                 }
@@ -2567,11 +3003,12 @@ pub const FpAbsVal = struct {
     pub fn cast(self: FpAbsVal, dst_fmt: FpFormat) FpAbsVal {
         if (self.fmt == dst_fmt) return self;
         const dst_fi = dst_fmt.info();
+        const mf = formatMaxFinite(dst_fmt);
         var out: FpAbsVal = .{ .fmt = dst_fmt };
-        out.may_nan = self.may_nan or (!dst_fi.has_inf and (self.may_pos_inf or self.may_neg_inf));
+        out.may_nan = dst_fi.has_nan and (self.may_nan or (!dst_fi.has_inf and (self.may_pos_inf or self.may_neg_inf)));
         out.may_pos_inf = dst_fi.has_inf and self.may_pos_inf;
         out.may_neg_inf = dst_fi.has_inf and self.may_neg_inf;
-        out.may_pos_zero = self.may_pos_zero;
+        out.may_pos_zero = self.may_pos_zero or (!dst_fi.has_nan and self.may_nan);
         out.may_neg_zero = self.may_neg_zero;
         if (self.hasFinite()) {
             const fin = widenRneBounds(dst_fmt, self.lo, self.hi);
@@ -2583,6 +3020,34 @@ pub const FpAbsVal = struct {
             out.may_neg_inf = out.may_neg_inf or fin.may_neg_inf;
             out.may_nan = out.may_nan or fin.may_nan;
         }
+        if (!dst_fi.has_nan) {
+            if (self.may_pos_inf) {
+                out.lo = if (out.hasFinite()) @min(out.lo, mf) else mf;
+                out.hi = if (out.hasFinite()) @max(out.hi, mf) else mf;
+            }
+            if (self.may_neg_inf) {
+                out.lo = if (out.hasFinite()) @min(out.lo, -mf) else -mf;
+                out.hi = if (out.hasFinite()) @max(out.hi, -mf) else -mf;
+            }
+        }
+        return out;
+    }
+
+    pub fn castSatfinite(self: FpAbsVal, dst_fmt: FpFormat) FpAbsVal {
+        var out = self.cast(dst_fmt);
+        const dst_fi = dst_fmt.info();
+        const mf = formatMaxFinite(dst_fmt);
+        if (out.may_pos_inf or (!dst_fi.has_inf and dst_fi.has_nan and !self.may_nan and out.may_nan)) {
+            out.lo = if (out.hasFinite()) @min(out.lo, -mf) else -mf;
+            out.hi = if (out.hasFinite()) @max(out.hi, mf) else mf;
+        }
+        if (out.may_neg_inf) {
+            out.lo = if (out.hasFinite()) @min(out.lo, -mf) else -mf;
+            out.hi = if (out.hasFinite()) @max(out.hi, -mf) else -mf;
+        }
+        out.may_pos_inf = false;
+        out.may_neg_inf = false;
+        out.may_nan = dst_fi.has_nan and self.may_nan;
         return out;
     }
 };
@@ -2607,6 +3072,7 @@ pub const FpTheoryEngine = struct {
     pub const RmBinPayload = struct { rm: FpRmId, a: FpNodeId, b: FpNodeId };
     pub const RmTernaryPayload = struct { rm: FpRmId, a: FpNodeId, b: FpNodeId, c: FpNodeId };
     pub const BinPayload = struct { a: FpNodeId, b: FpNodeId };
+    pub const CastPayload = struct { rm: FpRmId, src: FpNodeId };
 
     pub const NodeOp = union(enum) {
         const_: u64,
@@ -2622,7 +3088,8 @@ pub const FpTheoryEngine = struct {
         round_to_integral: RmUnaryPayload,
         min_num: BinPayload,
         max_num: BinPayload,
-        cast: struct { rm: FpRmId, src: FpNodeId },
+        cast: CastPayload,
+        cast_satfinite: CastPayload,
         bv_bits: BvVal,
         bv_conv: struct { rm: FpRmId, src_bv: BvVal, is_signed: bool },
     };
@@ -2638,6 +3105,7 @@ pub const FpTheoryEngine = struct {
         fp_eq, // (fp.eq a b)
         fp_lt, // (fp.lt a b)
         fp_le, // (fp.leq a b)
+        ulp_le, // ulpDistance(a, b) <= imm_ulps
         is_nan,
         is_inf,
         is_zero,
@@ -2652,6 +3120,7 @@ pub const FpTheoryEngine = struct {
         kind: AtomKind,
         a: FpNodeId,
         b: FpNodeId = 0,
+        imm_ulps: u64 = 0,
         blasted: bool = false,
     };
 
@@ -2738,7 +3207,7 @@ pub const FpTheoryEngine = struct {
 
     pub fn addAtom(self: *FpTheoryEngine, pos_lit_raw: u32, kind: AtomKind, a: FpNodeId, b: FpNodeId) std.mem.Allocator.Error!usize {
         for (self.atoms.items, 0..) |at, idx| {
-            if (at.kind == kind and at.a == a and at.b == b) return idx;
+            if (at.kind == kind and at.a == a and at.b == b and at.imm_ulps == 0) return idx;
         }
         const idx = self.atoms.items.len;
         try self.atoms.append(self.allocator, .{
@@ -2746,6 +3215,21 @@ pub const FpTheoryEngine = struct {
             .kind = kind,
             .a = a,
             .b = b,
+        });
+        return idx;
+    }
+
+    pub fn addUlpAtom(self: *FpTheoryEngine, pos_lit_raw: u32, a: FpNodeId, b: FpNodeId, max_ulps: u64) std.mem.Allocator.Error!usize {
+        for (self.atoms.items, 0..) |at, idx| {
+            if (at.kind == .ulp_le and at.a == a and at.b == b and at.imm_ulps == max_ulps) return idx;
+        }
+        const idx = self.atoms.items.len;
+        try self.atoms.append(self.allocator, .{
+            .pos_lit_raw = pos_lit_raw,
+            .kind = .ulp_le,
+            .a = a,
+            .b = b,
+            .imm_ulps = max_ulps,
         });
         return idx;
     }
@@ -2851,6 +3335,7 @@ pub const FpTheoryEngine = struct {
             .min_num => |p| FpAbsVal.minNum(doms[p.a], doms[p.b]),
             .max_num => |p| FpAbsVal.maxNum(doms[p.a], doms[p.b]),
             .cast => |p| doms[p.src].cast(nd.fmt),
+            .cast_satfinite => |p| doms[p.src].castSatfinite(nd.fmt),
         };
     }
 
@@ -3045,6 +3530,30 @@ pub const FpTheoryEngine = struct {
                             }
                         }
                     },
+                    .ulp_le => {
+                        const db = &out_doms[at.b];
+                        if (!sign) {
+                            // Asserting `ulpDistance(a, b) > max_ulps`:
+                            if (at.a == at.b) return true;
+                            if (da.canProveFinite() and db.canProveFinite() and da.hasFinite() and db.hasFinite()) {
+                                const fmt = da.fmt;
+                                const min_ab = @min(da.lo, db.lo);
+                                const max_ab = @max(da.hi, db.hi);
+                                const lo_b = SoftFloat.fromF64Rne(fmt, min_ab);
+                                const hi_b = SoftFloat.fromF64Rne(fmt, max_ab);
+                                if (SoftFloat.ulpDistance(fmt, lo_b, hi_b) <= at.imm_ulps) {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            if (!da.may_nan) db.may_nan = false;
+                            if (!db.may_nan) da.may_nan = false;
+                            if (!da.may_pos_inf) db.may_pos_inf = false;
+                            if (!db.may_pos_inf) da.may_pos_inf = false;
+                            if (!da.may_neg_inf) db.may_neg_inf = false;
+                            if (!db.may_neg_inf) da.may_neg_inf = false;
+                        }
+                    },
                 }
                 if (out_doms[at.a].isEmpty()) return true;
                 if (at.b < out_doms.len and out_doms[at.b].isEmpty()) return true;
@@ -3107,12 +3616,18 @@ pub const FpTheoryEngine = struct {
                         }
                     },
                     .cast => |p| {
-                        if (!dout.may_nan) {
+                        if (!dout.may_nan and nd.fmt.info().has_nan) {
                             out_doms[p.src].may_nan = false;
                             if (!nd.fmt.info().has_inf) {
                                 out_doms[p.src].may_pos_inf = false;
                                 out_doms[p.src].may_neg_inf = false;
                             }
+                            if (out_doms[p.src].isEmpty()) return true;
+                        }
+                    },
+                    .cast_satfinite => |p| {
+                        if (!dout.may_nan and nd.fmt.info().has_nan) {
+                            out_doms[p.src].may_nan = false;
                             if (out_doms[p.src].isEmpty()) return true;
                         }
                     },
@@ -3145,6 +3660,7 @@ pub const FpTheoryEngine = struct {
                 .min_num => |p| SoftFloat.minNum(nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
                 .max_num => |p| SoftFloat.maxNum(nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
                 .cast => |p| SoftFloat.castRm(self.resolveRm(p.rm, rm_var_vals), self.nodes.items[p.src].fmt, out_node_vals[p.src], nd.fmt),
+                .cast_satfinite => |p| SoftFloat.castRmPolicy(self.resolveRm(p.rm, rm_var_vals), self.nodes.items[p.src].fmt, out_node_vals[p.src], nd.fmt, .satfinite),
                 .bv_bits, .bv_conv => 0,
             };
         }
@@ -3166,6 +3682,7 @@ pub const FpTheoryEngine = struct {
             .fp_eq => SoftFloat.ieeeEq(fmt, va, vb),
             .fp_lt => SoftFloat.lt(fmt, va, vb),
             .fp_le => SoftFloat.le(fmt, va, vb),
+            .ulp_le => SoftFloat.ulpDistance(fmt, va, vb) <= at.imm_ulps,
             .is_nan => SoftFloat.isNaN(fmt, va),
             .is_inf => SoftFloat.isInf(fmt, va),
             .is_zero => SoftFloat.isZero(fmt, va),
@@ -3186,7 +3703,7 @@ pub const FpTheoryEngine = struct {
             .var_ => |v| v == target_vidx,
             .neg, .abs => |a| self.nodeDependsOnVar(a, target_vidx),
             .sqrt, .round_to_integral => |p| self.nodeDependsOnVar(p.a, target_vidx),
-            .cast => |p| self.nodeDependsOnVar(p.src, target_vidx),
+            .cast, .cast_satfinite => |p| self.nodeDependsOnVar(p.src, target_vidx),
             .min_num, .max_num => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx),
             .add, .sub, .mul, .div => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx),
             .fma => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx) or self.nodeDependsOnVar(p.c, target_vidx),
@@ -3335,6 +3852,7 @@ pub const FpTheoryEngine = struct {
             .min_num => |p| try fp_b.fpMinNum(try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
             .max_num => |p| try fp_b.fpMaxNum(try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
             .cast => |p| try fp_b.fpCastRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.src), nd.fmt),
+            .cast_satfinite => |p| try fp_b.fpCastRmPolicy(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.src), nd.fmt, .satfinite),
             .bv_bits => |b| try FpBuilder.fpFromBits(nd.fmt, b),
             .bv_conv => |p| try fp_b.fpFromBvIntRm(try self.ensureRmLowered(fp_b, p.rm), p.src_bv, p.is_signed, nd.fmt),
         };
@@ -3350,6 +3868,7 @@ pub const FpTheoryEngine = struct {
             .fp_eq => fp_b.fpEq(va, try self.ensureNodeLowered(fp_b, at.b)),
             .fp_lt => fp_b.fpLt(va, try self.ensureNodeLowered(fp_b, at.b)),
             .fp_le => fp_b.fpLe(va, try self.ensureNodeLowered(fp_b, at.b)),
+            .ulp_le => fp_b.fpUlpLe(va, try self.ensureNodeLowered(fp_b, at.b), at.imm_ulps),
             .is_nan => fp_b.fpIsNaN(va),
             .is_inf => fp_b.fpIsInf(va),
             .is_zero => fp_b.fpIsZero(va),

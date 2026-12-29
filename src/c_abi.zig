@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.4.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.5.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.4.0";
+pub const version_cstr: [:0]const u8 = "1.5.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -549,4 +549,85 @@ pub export fn lemma_solver_unsat_core(
         oc.* = ctx.runner.unsatCoreCount();
     }
     return core_cstr;
+}
+
+pub export fn lemma_qe_lia(
+    ctx_opt: ?*LemmaContext,
+    formula_ptr: ?[*:0]const u8,
+) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    const fptr = formula_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullFormulaPointer");
+        return null;
+    };
+    const formula = std.mem.span(fptr);
+    const qf_str = ctx.runner.eliminateQuantifiersToString(formula) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return null;
+    };
+    defer ctx.allocator.free(qf_str);
+
+    ctx.output_buf.clearRetainingCapacity();
+    ctx.output_buf.ensureTotalCapacity(ctx.allocator, qf_str.len + 1) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return null;
+    };
+    ctx.output_buf.appendSliceAssumeCapacity(qf_str);
+    ctx.output_buf.appendAssumeCapacity(0);
+    ctx.clearError();
+    ctx.status = LEMMA_OK;
+    return @ptrCast(ctx.output_buf.items[0..qf_str.len :0].ptr);
+}
+
+pub export fn lemma_fp_check_mixed_ulp(
+    ctx_opt: ?*LemmaContext,
+    lhs_ptr: ?[*:0]const u8,
+    rhs_ptr: ?[*:0]const u8,
+    max_ulps: u64,
+    out_worst_ulp: ?*u64,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const lptr = lhs_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullLhsExprPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const rptr = rhs_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullRhsExprPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const ok = ctx.runner.checkMixedUlp(std.mem.span(lptr), std.mem.span(rptr), max_ulps, out_worst_ulp) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.clearError();
+    ctx.status = if (ok) LEMMA_UNSAT else LEMMA_SAT;
+    return if (ok) 1 else 0;
+}
+
+pub export fn lemma_abv_check_disjoint(
+    ctx_opt: ?*LemmaContext,
+    base_a_ptr: ?[*:0]const u8,
+    len_a: u64,
+    base_b_ptr: ?[*:0]const u8,
+    len_b: u64,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const aptr = base_a_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullBaseAPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const bptr = base_b_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullBaseBPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const ok = ctx.runner.checkAbvDisjoint(std.mem.span(aptr), len_a, std.mem.span(bptr), len_b) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.clearError();
+    ctx.status = if (ok) LEMMA_UNSAT else LEMMA_SAT;
+    return if (ok) 1 else 0;
 }

@@ -12,6 +12,7 @@ const proof_io = @import("proof_io.zig");
 const quant_mod = @import("quant.zig");
 const mbqi_mod = @import("mbqi.zig");
 const arrays_mod = @import("arrays.zig");
+const abv_memory = @import("abv_memory.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
 const bv_prop_mod = @import("bv_prop.zig");
@@ -129,6 +130,7 @@ pub const SmtSolver = struct {
     lia_trail: std.ArrayList(LiaTrailEntry) = .empty,
     lia_var_count: u32 = 0,
     enable_inc_simplex: bool = true,
+    enable_abv_memory: bool = true,
     inc_lia_tab: ?simplex_mod.SparseTableau = null,
     inc_tab_level0_count: usize = 0,
     lia_atom_slacks: std.ArrayList(?u32) = .empty,
@@ -868,30 +870,70 @@ pub const SmtSolver = struct {
         return term;
     }
 
-    /// Pure tautological syntactic distinctness check for array indices (`QF_ABV` `p + c1 != p + c2`
-    /// via exact AIG bit-complementarity, `BvPropSolver` canonical disequality, & `QF_AUFLIA` distinct constants).
+    /// Checks whether two array indices are algebraically identical (`(base + 16) + 48 == base + 64`)!
+    fn areSyntacticallyIdenticalArrayIndices(self: *const SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
+        if (idx_a == idx_b) return true;
+        switch (spec.idx_kind) {
+            .bv => {
+                const ba = self.getSharedBvVal(idx_a) orelse return false;
+                const bb = self.getSharedBvVal(idx_b) orelse return false;
+                const ra = abv_memory.regionFromBvVal(&self.bv, ba, 1);
+                const rb = abv_memory.regionFromBvVal(&self.bv, bb, 1);
+                return abv_memory.areScalarAddressesIdentical(&ra, &rb);
+            },
+            .bv_prop => {
+                const pa = self.getSharedBvPropNode(idx_a) orelse return false;
+                const pb = self.getSharedBvPropNode(idx_b) orelse return false;
+                const ra = abv_memory.regionFromBvProp(&self.bv_prop, pa.node, 1);
+                const rb = abv_memory.regionFromBvProp(&self.bv_prop, pb.node, 1);
+                return abv_memory.areScalarAddressesIdentical(&ra, &rb);
+            },
+            .int => {
+                const ca = self.euf_to_int_const.get(idx_a) orelse return false;
+                const cb = self.euf_to_int_const.get(idx_b) orelse return false;
+                return ca == cb;
+            },
+            .uf => return false,
+        }
+    }
+
+    /// Root-valid distinctness check powered by `AbvMemorySolver` (`AffinePoly16` modular difference,
+    /// 2-adic `ModResidue` stride/bank congruence, `BvBuilder` `SymEntry` DAG, & root `BvProp` domains).
     fn areSyntacticallyDistinctArrayIndices(self: *SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
         if (idx_a == idx_b) return false;
+        if (!self.enable_abv_memory) {
+            return switch (spec.idx_kind) {
+                .int => blk: {
+                    const ca = self.euf_to_int_const.get(idx_a) orelse break :blk false;
+                    const cb = self.euf_to_int_const.get(idx_b) orelse break :blk false;
+                    break :blk ca != cb;
+                },
+                else => false,
+            };
+        }
         switch (spec.idx_kind) {
             .bv => {
                 const ba = self.getSharedBvVal(idx_a) orelse return false;
                 const bb = self.getSharedBvVal(idx_b) orelse return false;
                 if (ba.width != bb.width) return false;
-                if (ba.affine_base_id != 0 and ba.affine_base_id == bb.affine_base_id and ba.affine_offset != bb.affine_offset) {
-                    return true;
-                }
-                for (0..ba.width) |k| {
-                    if (ba.bits[k] == bv_mod.aigNot(bb.bits[k])) return true;
-                }
-                return false;
+                const ra = abv_memory.regionFromBvVal(&self.bv, ba, 1);
+                const rb = abv_memory.regionFromBvVal(&self.bv, bb, 1);
+                return abv_memory.areRegionsDisjoint(null, &ra, &rb);
             },
             .bv_prop => {
                 const pa = self.getSharedBvPropNode(idx_a) orelse return false;
                 const pb = self.getSharedBvPropNode(idx_b) orelse return false;
                 if (pa.width != pb.width) return false;
-                const da = self.bv_prop.getAbsVal(pa.node);
-                const db = self.bv_prop.getAbsVal(pb.node);
-                if (BvAbsVal.meet(da, db).empty) return true;
+                const use_doms = (self.bv_prop.scopeDepth() == 0);
+                var ra = abv_memory.regionFromBvProp(&self.bv_prop, pa.node, 1);
+                var rb = abv_memory.regionFromBvProp(&self.bv_prop, pb.node, 1);
+                if (!use_doms) {
+                    ra.abs_base = BvAbsVal.top(pa.width);
+                    rb.abs_base = BvAbsVal.top(pb.width);
+                    ra.res_base = word_bv_opt.ModResidue.top(pa.width);
+                    rb.res_base = word_bv_opt.ModResidue.top(pb.width);
+                }
+                if (abv_memory.areRegionsDisjoint(if (use_doms) &self.bv_prop else null, &ra, &rb)) return true;
                 const eq_n = self.bv_prop.bvEq(pa.node, pb.node) catch return false;
                 return self.bv_prop.nodes.items[eq_n].op == .const_ and (self.bv_prop.nodes.items[eq_n].imm & 1) == 0;
             },
@@ -902,6 +944,17 @@ pub const SmtSolver = struct {
             },
             .uf => return false,
         }
+    }
+
+    fn findStoreInEufClass(self: *SmtSolver, sort_id: ArraySortId, arr_term: TermId) ?arrays_mod.StoreRecord {
+        if (self.arrays.store_by_term.get(arr_term)) |st| {
+            if (st.sort_id == sort_id) return st;
+        }
+        const rep = self.euf.find(arr_term);
+        for (self.arrays.stores.items) |st| {
+            if (st.sort_id == sort_id and self.euf.find(st.term) == rep) return st;
+        }
+        return null;
     }
 
     fn ensureArrayElemShared(self: *SmtSolver, elem_kind: arrays_mod.ArrayElemKind, elem_param: u32, term: TermId) Error!void {
@@ -1034,12 +1087,12 @@ pub const SmtSolver = struct {
     pub fn mkSelect(self: *SmtSolver, sort_id: ArraySortId, arr: TermId, idx: TermId) Error!TermId {
         const info = self.arrays.sortInfo(sort_id);
 
-        // Word-level store-chain RoW1 / RoW2, constant-array, & map-array forwarding!
+        // Word-level store-chain RoW1 / RoW2, constant-array, & map-array forwarding (`v1.5` up to 4096 hops)!
         var cur_arr = arr;
         var hops: usize = 0;
-        while (hops < 256) : (hops += 1) {
+        while (hops < 4096) : (hops += 1) {
             if (self.arrays.store_by_term.get(cur_arr)) |st| {
-                if (st.idx == idx) {
+                if (self.areSyntacticallyIdenticalArrayIndices(info.spec, st.idx, idx)) {
                     try self.ensureArrayElemShared(info.spec.elem_kind, info.spec.elem_param, st.val);
                     return st.val;
                 }
@@ -2047,6 +2100,14 @@ pub const SmtSolver = struct {
     };
 
     fn trySolveWarmSimplex(self: *SmtSolver, sat_solver: *SatSolver) Error!WarmSimplexOutcome {
+        if (self.inc_lia_tab) |*existing_tab| {
+            if (self.lia_var_count > existing_tab.num_orig_vars and existing_tab.total_vars > existing_tab.num_orig_vars) {
+                existing_tab.deinit();
+                self.inc_lia_tab = null;
+                self.inc_tab_level0_count = 0;
+                self.lia_atom_slacks.clearRetainingCapacity();
+            }
+        }
         if (self.inc_lia_tab == null) {
             self.inc_lia_tab = try simplex_mod.SparseTableau.init(self.allocator, self.lia_var_count);
         }
@@ -2408,33 +2469,61 @@ pub const SmtSolver = struct {
                 for (actions.items) |act| {
                     switch (act) {
                         .row => |r| {
-                            const st = r.store_rec;
+                            const sort_spec = self.arrays.sortInfo(r.sort_id).spec;
                             const sel = r.select_rec;
-                            const eq_arr: ?sat.Lit = if (sel.arr == st.term) null else try self.mkEufEq(sel.arr, st.term);
-                            const eq_val = try self.mkEufEq(sel.term, st.val);
-                            if (st.idx == sel.idx) {
-                                // RoW1 (syntactically identical index): (sel.arr == st.term) => (sel.term == st.val)
-                                if (eq_arr) |ea| {
-                                    try sat_solver.addBinary(sat.neg(ea), eq_val);
-                                } else {
-                                    try sat_solver.addUnit(eq_val);
+                            // `v1.5` `AbvMemorySolver` EUF Store-Chain Fast-Forwarding:
+                            // Walk across arbitrarily deep store chains (`64+` buffers!) in ONE pass,
+                            // skipping bit-blasted `st.idx == sel.idx` comparators for every store proven
+                            // root-disjoint from `sel.idx`!
+                            var premises: std.ArrayList(sat.Lit) = .empty;
+                            defer premises.deinit(self.allocator);
+
+                            var cur_st = r.store_rec;
+                            if (sel.arr != cur_st.term) {
+                                try premises.append(self.allocator, sat.neg(try self.mkEufEq(sel.arr, cur_st.term)));
+                            }
+
+                            var chain_hops: usize = 0;
+                            while (chain_hops < 4096) : (chain_hops += 1) {
+                                if (self.areSyntacticallyIdenticalArrayIndices(sort_spec, cur_st.idx, sel.idx)) {
+                                    const eq_val = try self.mkEufEq(sel.term, cur_st.val);
+                                    try premises.append(self.allocator, eq_val);
+                                    try sat_solver.addClause(premises.items);
+                                    break;
                                 }
-                            } else {
-                                const eq_idx = try self.mkEufEq(st.idx, sel.idx);
-                                // RoW1: (sel.arr == st.term) & (st.idx == sel.idx) => (sel.term == st.val)
-                                if (eq_arr) |ea| {
-                                    try sat_solver.addTernary(sat.neg(ea), sat.neg(eq_idx), eq_val);
-                                } else {
-                                    try sat_solver.addBinary(sat.neg(eq_idx), eq_val);
+                                if (self.areSyntacticallyDistinctArrayIndices(sort_spec, cur_st.idx, sel.idx)) {
+                                    if (self.findStoreInEufClass(r.sort_id, cur_st.base)) |prev_st| {
+                                        if (cur_st.base != prev_st.term) {
+                                            try premises.append(self.allocator, sat.neg(try self.mkEufEq(cur_st.base, prev_st.term)));
+                                        }
+                                        const skip_key = (@as(u64, prev_st.term) << 32) | @as(u64, sel.term);
+                                        try self.arrays.row_emitted.put(self.allocator, skip_key, {});
+                                        cur_st = prev_st;
+                                        continue;
+                                    }
+                                    // Reached root base array without a single aliasing store!
+                                    const base_sel = try self.mkSelect(r.sort_id, cur_st.base, sel.idx);
+                                    const eq_base = try self.mkEufEq(sel.term, base_sel);
+                                    try premises.append(self.allocator, eq_base);
+                                    try sat_solver.addClause(premises.items);
+                                    break;
                                 }
-                                // RoW2: (sel.arr == st.term) & (st.idx != sel.idx) => (sel.term == select(st.base, sel.idx))
-                                const base_sel = try self.mkSelect(r.sort_id, st.base, sel.idx);
+
+                                // Potential alias at `cur_st`: emit McCarthy RoW1 + RoW2 from `cur_st`!
+                                const eq_idx = try self.mkEufEq(cur_st.idx, sel.idx);
+                                const eq_val = try self.mkEufEq(sel.term, cur_st.val);
+                                const mark_len = premises.items.len;
+                                try premises.append(self.allocator, sat.neg(eq_idx));
+                                try premises.append(self.allocator, eq_val);
+                                try sat_solver.addClause(premises.items);
+
+                                premises.shrinkRetainingCapacity(mark_len);
+                                const base_sel = try self.mkSelect(r.sort_id, cur_st.base, sel.idx);
                                 const eq_base = try self.mkEufEq(sel.term, base_sel);
-                                if (eq_arr) |ea| {
-                                    try sat_solver.addTernary(sat.neg(ea), eq_idx, eq_base);
-                                } else {
-                                    try sat_solver.addBinary(eq_idx, eq_base);
-                                }
+                                try premises.append(self.allocator, eq_idx);
+                                try premises.append(self.allocator, eq_base);
+                                try sat_solver.addClause(premises.items);
+                                break;
                             }
                         },
                         .const_read => |cr| {

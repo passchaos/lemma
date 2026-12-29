@@ -4241,7 +4241,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.4.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.5.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4710,7 +4710,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.4.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.5.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5643,7 +5643,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
 
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
     const smt_content =
@@ -6041,7 +6041,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
 
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
     const proof_path = ".zig-cache/v1_3_cli_core.alethe";
@@ -6441,7 +6441,7 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
 
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
     const lmprf_path = ".zig-cache/v1_4_cli_inc.lmprf";
@@ -6497,4 +6497,398 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_chk_al.stdout);
     defer gpa.free(r_chk_al.stderr);
     try testing.expectEqualStrings("valid\n", r_chk_al.stdout);
+}
+
+// ============================================================================
+// Phase 15 (`v1.5.0`): Hardware Mixed-Precision `QF_FP` (`FP4 E2M1`/`FP8`/`BF16`/`F16`/`F32`/`F64`),
+// Interval-Indexed `QF_ABV` Memory-Region Solver, & Exact `LIA`/`LRA` Quantifier Elimination + Proofs
+// ============================================================================
+
+test "v1.5 fp_mixed: FP4 E2M1 / FP8 E4M3 / BF16 / F16 / F32 / F64 TensorCore FMA, .satfinite & exact ULP bounds" {
+    const gpa = testing.allocator;
+    const fp_mod = root.fp;
+    const fp_mixed = root.fp_mixed;
+
+    // 1. Exhaustive `FP4 E2M1` (16 encodings: +/- {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}, no Inf/NaN!)
+    const e2m1 = fp_mod.FpFormat.fp4_e2m1;
+    const e2m1_info = e2m1.info();
+    try testing.expectEqual(@as(u8, 4), e2m1_info.width);
+    try testing.expect(!e2m1_info.has_inf and !e2m1_info.has_nan);
+    try testing.expectEqual(@as(u64, 0x7), e2m1.maxFiniteBits()); // +6.0
+
+    const expected_f32 = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    for (0..8) |mag_bits| {
+        const as_f32_raw = fp_mod.SoftFloat.castRm(.rne, e2m1, @intCast(mag_bits), .f32);
+        const as_f32: f32 = @bitCast(@as(u32, @truncate(as_f32_raw)));
+        try testing.expectEqual(expected_f32[mag_bits], as_f32);
+
+        const neg_f32_raw = fp_mod.SoftFloat.castRm(.rne, e2m1, @as(u64, 8) | @as(u64, @intCast(mag_bits)), .f32);
+        const neg_f32: f32 = @bitCast(@as(u32, @truncate(neg_f32_raw)));
+        try testing.expectEqual(-expected_f32[mag_bits], neg_f32);
+    }
+
+    // 2. Lossless roundtrip `FP4 E2M1 -> BF16 -> FP4 E2M1 (.satfinite)` = 0 ULP!
+    {
+        const rt_res = try fp_mixed.verifyMixedCastRoundtrip(gpa, .fp4_e2m1, .bf16, .rne, .rne, .satfinite, 0);
+        try testing.expect(rt_res == .proved);
+    }
+
+    // 3. TensorCore `FP4 E2M1 x FP4 E2M1 -> F32` (`K=2` 0-ULP exact, and `K=4` `NVFP4 UE4M3` `<= 1` ULP)!
+    {
+        const tc_k2 = try fp_mixed.verifyTensorCoreDotUlp(gpa, .{
+            .k_lanes = 2,
+            .elem_fmt = .fp4_e2m1,
+            .acc_fmt = .f32,
+            .out_fmt = .f32,
+        }, 0);
+        try testing.expect(tc_k2 == .proved);
+
+        const tc_nvfp4_k4 = try fp_mixed.verifyTensorCoreDotUlp(gpa, .{
+            .k_lanes = 4,
+            .elem_fmt = .fp4_e2m1,
+            .acc_fmt = .f32,
+            .out_fmt = .fp4_e2m1,
+            .out_policy = .satfinite,
+            .scale_kind = .nvfp4_ue4m3,
+            .max_abs_elem = 6.0,
+        }, 1);
+        try testing.expect(tc_nvfp4_k4 == .proved);
+    }
+
+    // 4. Mixed `FP8 E4M3FN -> F32` (`0 ULP` exact upcast product!) vs `F16 -> F16` (`>= 1 ULP` double rounding!):
+    {
+        const fp8_f32 = try fp_mixed.verifyMixedFmaVsMulAdd(gpa, .fp8_e4m3fn, .f32, .rne, null, 0);
+        try testing.expect(fp8_f32 == .proved);
+
+        const f16_f16 = try fp_mixed.verifyMixedFmaVsMulAdd(gpa, .f16, .f16, .rne, 4.0, 0);
+        try testing.expect(f16_f16 == .counterexample);
+        try testing.expect(f16_f16.counterexample.ulp_distance >= 1);
+    }
+
+    // 5. Bit-exact two-limb 106-bit `Float64` `fp.fma` in SMT-LIB2:
+    //    For `x = 1 + 2^-52`, `x * x = 1 + 2^-51 + 2^-104`, so `fma(RNE, x, x, -(1 + 2^-51)) == +2^-104`!
+    {
+        const out = try root.Solver.runToString(gpa,
+            \\(set-logic QF_FP)
+            \\(declare-const x Float64)
+            \\(assert (= x (fp #b0 #b01111111111 #b0000000000000000000000000000000000000000000000000001)))
+            \\(assert (not (= (fp.fma RNE x x (fp #b1 #b01111111111 #b0000000000000000000000000000000000000000000000000010))
+            \\                (fp #b0 #b01110010111 #b0000000000000000000000000000000000000000000000000000))))
+            \\(check-sat)
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "v1.5 abv_memory: 64-buffer symbolic TMA / CUDA-Graph slice disjointness, 2-adic ModResidue & O(N) store forwarding" {
+    const gpa = testing.allocator;
+    const abv_mem = root.abv_memory;
+
+    // 1. 64 symbolic TMA shared-memory / TMEM buffers in `AbvMemoryArena`:
+    {
+        var bvp = root.bv_prop.BvPropSolver.init(gpa);
+        defer bvp.deinit();
+        var arena = abv_mem.AbvMemoryArena.init(gpa);
+        defer arena.deinit();
+
+        const base = try bvp.bvVar(64);
+        const idx = try bvp.bvVar(64);
+        const c_lim = try bvp.bvConst(1024, 64);
+        try bvp.assertTrue(try bvp.bvUlt(idx, c_lim));
+        const sh16 = try bvp.bvConst(16, 64);
+        const row_base = try bvp.bvAdd(base, try bvp.bvShl(idx, sh16));
+
+        for (0..64) |slot| {
+            const off_c = try bvp.bvConst(@as(u128, slot) * 128, 64);
+            const ptr = try bvp.bvAdd(row_base, off_c);
+            _ = try arena.addRegion(abv_mem.regionFromBvProp(&bvp, ptr, 128));
+        }
+        try testing.expect(try bvp.propagateFixpoint(8));
+        const ov = try arena.findPotentialOverlap(&bvp);
+        try testing.expect(ov == null);
+    }
+
+    // 2. 64-store `QF_ABV` chain in SMT-LIB2: forwarding `select(store(...store(mem, base + 16*k, vk)...), base + 8)`
+    //    directly to `select(mem, base + 8)` in microseconds without O(N^2) RoW2 blowup!
+    {
+        var smt_src: std.ArrayList(u8) = .empty;
+        defer smt_src.deinit(gpa);
+        try smt_src.appendSlice(gpa,
+            \\(set-logic QF_ABV)
+            \\(set-option :bv-word-prop true)
+            \\(declare-const mem (Array (_ BitVec 64) (_ BitVec 32)))
+            \\(declare-const base (_ BitVec 64))
+            \\(declare-const idx (_ BitVec 64))
+            \\(assert (= (bvand base #x000000000000000f) #x0000000000000000))
+            \\(assert (bvult idx #x0000000000001000))
+        );
+        for (0..64) |k| {
+            var prev_buf: [16]u8 = undefined;
+            const prev_name = if (k == 0) "mem" else (std.fmt.bufPrint(&prev_buf, "m{d}", .{k}) catch unreachable);
+            const line = try std.fmt.allocPrint(
+                gpa,
+                "\n(define-fun m{d} () (Array (_ BitVec 64) (_ BitVec 32)) (store {s} (bvadd base (bvadd (bvshl idx #x0000000000000004) #x{x:0>16})) #x{x:0>8}))",
+                .{ k + 1, prev_name, k * 16, @as(u32, @intCast(k + 100)) },
+            );
+            defer gpa.free(line);
+            try smt_src.appendSlice(gpa, line);
+        }
+        try smt_src.appendSlice(gpa,
+            \\
+            \\(assert (not (= (select m64 (bvadd base #x0000000000000008)) (select mem (bvadd base #x0000000000000008)))))
+            \\(check-sat)
+        );
+
+        const out = try root.Solver.runToString(gpa, smt_src.items);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "v1.5 qe: Cooper & Gauss-Presburger LIA QE, Loos-Weispfenning LRA QE, MBP & LMPRF005/Alethe proof export" {
+    const gpa = testing.allocator;
+
+    // 1. Frobenius Coin / Presburger Stamp Theorem (`exists a>=0, b>=0. 3a + 5b = n` for all `n >= 8`!
+    //    Largest impossible integer is `3*5 - 3 - 5 = 7`!):
+    {
+        var runner = try root.Solver.initWithProofLog(gpa);
+        defer runner.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const Lw = struct {
+            a: std.mem.Allocator,
+            l: *std.ArrayList(u8),
+            pub fn print(s: *@This(), comptime f: []const u8, args: anytype) !void {
+                const str = try std.fmt.allocPrint(s.a, f, args);
+                defer s.a.free(str);
+                try s.l.appendSlice(s.a, str);
+            }
+            pub fn writeAll(s: *@This(), b: []const u8) !void {
+                try s.l.appendSlice(s.a, b);
+            }
+        };
+        var w: Lw = .{ .a = gpa, .l = &out };
+
+        // Query 1: Is there any `n >= 8` NOT representable as `3a + 5b` (`a, b >= 0`)? -> UNSAT with verified proof!
+        try runner.run(
+            \\(declare-const n Int)
+            \\(push 1)
+            \\(assert (>= n 8))
+            \\(assert (not (exists ((a Int) (b Int)) (and (>= a 0) (>= b 0) (= n (+ (* 3 a) (* 5 b)))))))
+            \\(check-sat)
+        , &w);
+        try testing.expectEqualStrings("unsat\n", out.items);
+
+        var bundle = try runner.buildProof(gpa);
+        defer bundle.deinit();
+        try testing.expect(try bundle.verifyChecked());
+        const alethe = try root.proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
+        defer gpa.free(alethe);
+        try testing.expectEqual(@as(c_int, 1), c_abi.checkProofWithAllocator(gpa, alethe.ptr, alethe.len));
+
+        // Query 2: Pop & allow `n >= 7` -> SAT with exact Frobenius witness `n = 7`!
+        out.clearRetainingCapacity();
+        try runner.run(
+            \\(pop 1)
+            \\(assert (>= n 7))
+            \\(assert (not (exists ((a Int) (b Int)) (and (>= a 0) (>= b 0) (= n (+ (* 3 a) (* 5 b)))))))
+            \\(check-sat)
+            \\(get-value (n))
+        , &w);
+        try testing.expect(std.mem.startsWith(u8, out.items, "sat\n((n 7))"));
+    }
+
+    // 2. Gauss–Presburger large-stride equation (`exists k. n = 4096*k + r /\ 0 <= r < 128`) in O(1) without 4096x blowup:
+    {
+        var runner = try root.Solver.init(gpa);
+        defer runner.deinit();
+        const qf = try runner.eliminateQuantifiersToString(
+            "(exists ((k Int) (r Int)) (and (= n (+ (* 4096 k) r)) (>= r 0) (< r 128) (>= k 0)))",
+        );
+        defer gpa.free(qf);
+        try testing.expect(std.mem.indexOf(u8, qf, "exists") == null);
+    }
+
+    // 3. Loos–Weispfenning Real `LRA` QE (`exists x. l < 2*x /\ 2*x < u` <=> `l < u`):
+    {
+        var runner = try root.Solver.init(gpa);
+        defer runner.deinit();
+        const qf_real = try runner.eliminateQuantifiersToString(
+            "(exists ((x Real)) (and (< l (* 2.0 x)) (< (* 2.0 x) u)))",
+        );
+        defer gpa.free(qf_real);
+        try testing.expect(std.mem.indexOf(u8, qf_real, "exists") == null);
+        try testing.expect(std.mem.indexOf(u8, qf_real, "< ") != null);
+    }
+
+    // 4. Single-cube Model-Based Projection (`QeArena.projectLiaCube`):
+    {
+        var qa = try root.QeArena.init(gpa);
+        defer qa.deinit();
+        var vx = try root.qe.LinearExpr.singleVar(gpa, 0, -1, 0);
+        defer vx.deinit(gpa);
+        var vy = try root.qe.LinearExpr.singleVar(gpa, 1, 1, 0);
+        defer vy.deinit(gpa);
+        var vz = try root.qe.LinearExpr.singleVar(gpa, 2, 1, 0);
+        defer vz.deinit(gpa);
+
+        const c_x_ge_y = try qa.mkLiaLeOwned(try root.qe.LinearExpr.combine(gpa, vx, 1, vy, 1, 0));
+        const c_x_ge_z = try qa.mkLiaLeOwned(try root.qe.LinearExpr.combine(gpa, vx, 1, vz, 1, 0));
+        const c_x_le_20 = try qa.mkLiaLeOwned(try root.qe.LinearExpr.singleVar(gpa, 0, 1, -20));
+        const cube = try qa.mkAnd(&.{ c_x_ge_y, c_x_ge_z, c_x_le_20 });
+
+        const model = [_]i128{ 12, 10, 4 };
+        const mbp = try qa.projectLiaCube(0, cube, &model);
+        try testing.expect(!qa.mentionsVar(mbp, 0));
+        try testing.expect(mbp != root.QeArena.id_false);
+    }
+}
+
+test "v1.5 cli & c_abi: lemma 1.5.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alethe proof roundtrip & C99 FFI" {
+    const gpa = testing.allocator;
+
+    // 1. CLI `lemma 1.5.0` + quantified Presburger LIA Alethe proof roundtrip
+    const r_ver = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--version" },
+    });
+    defer gpa.free(r_ver.stdout);
+    defer gpa.free(r_ver.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
+
+    const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
+    const alethe_path = ".zig-cache/v1_5_cli_qe.alethe";
+    const smt_content =
+        \\(declare-const n Int)
+        \\(assert (>= n 8))
+        \\(assert (not (exists ((a Int) (b Int)) (and (>= a 0) (>= b 0) (= n (+ (* 3 a) (* 5 b)))))))
+        \\(check-sat)
+    ;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+    defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(testing.io, alethe_path) catch {};
+
+    const r_run = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--proof-format=alethe", "--emit-proof=" ++ alethe_path, smt_path },
+    });
+    defer gpa.free(r_run.stdout);
+    defer gpa.free(r_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_run.term);
+    try testing.expectEqualStrings("unsat\n", r_run.stdout);
+
+    const r_chk = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ alethe_path },
+    });
+    defer gpa.free(r_chk.stdout);
+    defer gpa.free(r_chk.stderr);
+    try testing.expectEqualStrings("valid\n", r_chk.stdout);
+
+    // 2. Direct Zig-side check of C99 `lemma_qe_lia`, `lemma_fp_check_mixed_ulp`, `lemma_abv_check_disjoint`
+    const ctx = c_abi.newWithAllocator(gpa, true).?;
+    defer c_abi.lemma_free(ctx);
+
+    const qe_res = c_abi.lemma_qe_lia(ctx, "(forall ((k Int)) (=> (and (>= k 0) (< k 4)) (< (+ base (* 16 k)) limit)))");
+    try testing.expect(qe_res != null);
+    try testing.expect(std.mem.indexOf(u8, std.mem.span(qe_res.?), "forall") == null);
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x Float4E2M1)"));
+    var w_ulp: u64 = 99;
+    try testing.expectEqual(
+        @as(c_int, 1),
+        c_abi.lemma_fp_check_mixed_ulp(ctx, "(fp.add RNE x (_ -zero 2 2))", "x", 0, &w_ulp),
+    );
+    try testing.expectEqual(@as(u64, 0), w_ulp);
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_bv_word_prop(ctx, 1));
+    try testing.expectEqual(
+        c_abi.LEMMA_OK,
+        c_abi.lemma_assert_smtlib(ctx, "(declare-const p (_ BitVec 64)) (bvult p #x00007fff00000000)"),
+    );
+    try testing.expectEqual(
+        @as(c_int, 1),
+        c_abi.lemma_abv_check_disjoint(ctx, "p", 128, "(bvadd p #x0000000000000080)", 128),
+    );
+}
+
+test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memory, qe & C99 v1.5 FFI" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            // 1. `QeArena` Cooper + Gauss-Presburger + Loos-Weispfenning + SMT-LIB2 formatter under OOM
+            {
+                var qa = try root.QeArena.init(alloc);
+                defer qa.deinit();
+
+                var vx = try root.qe.LinearExpr.singleVar(alloc, 0, 2, 0);
+                defer vx.deinit(alloc);
+                var vn = try root.qe.LinearExpr.singleVar(alloc, 1, -1, 0);
+                defer vn.deinit(alloc);
+                var diff = try root.qe.LinearExpr.combine(alloc, vx, 1, vn, 1, 0);
+                defer diff.deinit(alloc);
+
+                const eq_fid = try qa.mkLiaEq(diff);
+                const x_ge0 = try qa.mkLiaLeOwned(try root.qe.LinearExpr.singleVar(alloc, 0, -1, 0));
+                const body = try qa.mkAnd(&.{ eq_fid, x_ge0 });
+                const ex = try qa.mkExists(.int, &.{0}, body);
+                const qf = try qa.eliminateAll(ex);
+                const s = try qa.formatSmtLib(alloc, qf, &.{ "k", "n" });
+                alloc.free(s);
+            }
+
+            // 2. `fp_mixed` Tier-3 bit-blasted `FP4 E2M1 -> FP8 E4M3FN -> FP4 E2M1 (.satfinite)` check under OOM
+            {
+                const res = try root.fp_mixed.verifyTensorCoreDotUlp(alloc, .{
+                    .k_lanes = 2,
+                    .elem_fmt = .fp4_e2m1,
+                    .acc_fmt = .fp8_e4m3fn,
+                    .out_fmt = .fp4_e2m1,
+                    .out_policy = .satfinite,
+                }, 2);
+                _ = res;
+            }
+
+            // 3. `AbvMemoryArena` symbolic slice registration & 2-adic disjointness under OOM
+            {
+                var bvp = root.bv_prop.BvPropSolver.init(alloc);
+                defer bvp.deinit();
+                var arena = root.abv_memory.AbvMemoryArena.init(alloc);
+                defer arena.deinit();
+
+                const base = try bvp.bvVar(64);
+                const idx = try bvp.bvVar(64);
+                const sh6 = try bvp.bvConst(6, 64);
+                const off_a = try bvp.bvShl(idx, sh6);
+                const ptr_a = try bvp.bvAdd(base, off_a);
+                const c32 = try bvp.bvConst(32, 64);
+                const ptr_b = try bvp.bvAdd(ptr_a, c32);
+                _ = try arena.addRegion(root.abv_memory.regionFromBvProp(&bvp, ptr_a, 32));
+                _ = try arena.addRegion(root.abv_memory.regionFromBvProp(&bvp, ptr_b, 32));
+                _ = try bvp.propagateFixpoint(4);
+                const ov = try arena.findPotentialOverlap(&bvp);
+                try testing.expect(ov == null);
+            }
+
+            // 4. C99 `lemma_qe_lia` + `lemma_abv_check_disjoint` + `lemma_fp_check_mixed_ulp` under OOM
+            {
+                const ctx = c_abi.newWithAllocator(alloc, true) orelse return error.OutOfMemory;
+                defer c_abi.lemma_free(ctx);
+
+                const qf_c = c_abi.lemma_qe_lia(ctx, "(exists ((k Int)) (and (= n (* 2 k)) (>= k 0)))") orelse {
+                    if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+                    return error.TestUnexpectedResult;
+                };
+                try testing.expect(std.mem.indexOf(u8, std.mem.span(qf_c), "exists") == null);
+
+                const st1 = c_abi.lemma_assert_smtlib(ctx, "(declare-const p (_ BitVec 64))");
+                if (st1 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+                try testing.expectEqual(c_abi.LEMMA_OK, st1);
+
+                const dj = c_abi.lemma_abv_check_disjoint(ctx, "p", 64, "(bvadd p #x0000000000000040)", 64);
+                if (dj == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+                try testing.expectEqual(@as(c_int, 1), dj);
+            }
+        }
+    }.run, .{});
 }

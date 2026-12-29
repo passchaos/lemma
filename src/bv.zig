@@ -385,7 +385,7 @@ fn powerOfTwoShift(val: u64) ?u8 {
 /// Fixed-Width Bit-Vector (`QF_BV`) Builder & Algebraic Simplifier backed by a structural AIG.
 /// Supports widths `1..64` (including `u8`, `u16`, `u32`, `u64`, FP16/BF16/FP8/NVFP4 bit-packing).
 pub const BvBuilder = struct {
-    const SymEntry = struct {
+    pub const SymEntry = struct {
         op: BvSymOp,
         lhs: u32,
         rhs: u32,
@@ -437,7 +437,7 @@ pub const BvBuilder = struct {
         try self.sym_table.append(self.allocator, .{ .op = op, .lhs = lhs, .rhs = rhs, .val = v.* });
     }
 
-    fn getSym(self: *const BvBuilder, id: u32) ?SymEntry {
+    pub fn getSym(self: *const BvBuilder, id: u32) ?SymEntry {
         if (id == 0 or id > self.sym_table.items.len) return null;
         return self.sym_table.items[id - 1];
     }

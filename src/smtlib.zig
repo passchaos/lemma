@@ -6,10 +6,12 @@ const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const bv_prop_mod = @import("bv_prop.zig");
 const fp_mod = @import("fp.zig");
+const fp_mixed_mod = @import("fp_mixed.zig");
 const smt_mod = @import("smt.zig");
 const expr = @import("expr.zig");
 const quant_mod = @import("quant.zig");
 const arrays_mod = @import("arrays.zig");
+const abv_memory_mod = @import("abv_memory.zig");
 const omt_mod = @import("omt.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
@@ -19,6 +21,7 @@ const nlsat_mod = @import("nlsat.zig");
 const proof_mod = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 const portfolio_mod = @import("portfolio.zig");
+const qe_mod = @import("qe.zig");
 
 pub const SmtLibError = smt_mod.Error || fp_mod.FpError || error{
     ParseError,
@@ -758,6 +761,1017 @@ pub const SmtLibRunner = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
+    /// Encodes `(divisor | li)` (`divisor >= 1`) as a polarity-safe, proof-producing Euclidean
+    /// division witness `li - divisor*q - r == 0 /\ 0 <= r <= divisor - 1`, returning `(r <= 0)`.
+    fn mkLiaDivisibleLit(self: *SmtLibRunner, li: *const LinearInt, divisor: i128) SmtLibError!sat.Lit {
+        if (divisor <= 1) return self.true_lit;
+        if (li.terms.items.len == 0) {
+            return if (@mod(li.constant, divisor) == 0) self.true_lit else sat.neg(self.true_lit);
+        }
+
+        self.smt.backtrackToRoot();
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+        self.smt.sat.scope_lits.items.len = 0;
+        defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+        const q_lv = try self.smt.newIntVar();
+        const r_lv = try self.smt.newIntVar();
+        const neg_d = expr.checkedSub(0, divisor) orelse return error.Overflow;
+        const rhs = expr.checkedSub(0, li.constant) orelse return error.Overflow;
+
+        var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+        defer eq_terms.deinit(self.allocator);
+        try eq_terms.appendSlice(self.allocator, li.terms.items);
+        try eq_terms.append(self.allocator, .{ .var_id = q_lv, .coeff = neg_d });
+        try eq_terms.append(self.allocator, .{ .var_id = r_lv, .coeff = -1 });
+
+        const eq_lit = try self.smt.mkLiaEq(eq_terms.items, rhs);
+        try self.smt.assertLit(eq_lit);
+
+        const r_ge0 = try self.smt.mkLiaGe(&.{.{ .var_id = r_lv, .coeff = 1 }}, 0);
+        try self.smt.assertLit(r_ge0);
+        const r_lt_d = try self.smt.mkLiaLe(&.{.{ .var_id = r_lv, .coeff = 1 }}, divisor - 1);
+        try self.smt.assertLit(r_lt_d);
+
+        return self.smt.mkLiaLe(&.{.{ .var_id = r_lv, .coeff = 1 }}, 0);
+    }
+
+    const QeRatTerm = struct {
+        expr: qe_mod.LinearExpr,
+        den: i128 = 1, // `> 0`
+
+        fn deinit(self: *QeRatTerm, allocator: Allocator) void {
+            self.expr.deinit(allocator);
+        }
+    };
+
+    const QeVarBinding = union(enum) {
+        bound_var: struct { qe_var: u32, domain: qe_mod.Domain },
+        free_int: struct { qe_var: u32, lia_var: ?u32, name: []const u8 },
+        free_real: struct { qe_var: u32, real_var: ?u32, name: []const u8 },
+        let_bool: qe_mod.QeFormulaId,
+        let_arith: struct {
+            domain: qe_mod.Domain,
+            expr: qe_mod.LinearExpr,
+            den: i128,
+        },
+    };
+
+    const QeBuilderCtx = struct {
+        runner: *SmtLibRunner,
+        arena: qe_mod.QeArena,
+        allow_auto_free_vars: bool,
+        inferred_domain: ?qe_mod.Domain = null,
+        var_names: std.ArrayList([]u8) = .empty,
+        free_lia_vars: std.ArrayList(?u32) = .empty,
+        free_real_vars: std.ArrayList(?u32) = .empty,
+        env_names: std.ArrayList([]const u8) = .empty,
+        env_vals: std.ArrayList(QeVarBinding) = .empty,
+        aux_vars: std.ArrayList(u32) = .empty,
+        aux_conds: std.ArrayList(qe_mod.QeFormulaId) = .empty,
+
+        fn init(runner: *SmtLibRunner, allow_auto_free_vars: bool) Allocator.Error!QeBuilderCtx {
+            return .{
+                .runner = runner,
+                .arena = try qe_mod.QeArena.init(runner.allocator),
+                .allow_auto_free_vars = allow_auto_free_vars,
+            };
+        }
+
+        fn deinit(self: *QeBuilderCtx) void {
+            const alloc = self.runner.allocator;
+            for (self.var_names.items) |n| alloc.free(n);
+            self.var_names.deinit(alloc);
+            self.free_lia_vars.deinit(alloc);
+            self.free_real_vars.deinit(alloc);
+            for (self.env_vals.items) |*b| {
+                if (b.* == .let_arith) b.let_arith.expr.deinit(alloc);
+            }
+            self.env_names.deinit(alloc);
+            self.env_vals.deinit(alloc);
+            self.aux_vars.deinit(alloc);
+            self.aux_conds.deinit(alloc);
+            self.arena.deinit();
+        }
+
+        fn allocQeVar(self: *QeBuilderCtx, name: []const u8, lia_v: ?u32, real_v: ?u32) Allocator.Error!u32 {
+            const alloc = self.runner.allocator;
+            const id: u32 = @intCast(self.var_names.items.len);
+            const nc = try alloc.dupe(u8, name);
+            errdefer alloc.free(nc);
+            try self.var_names.append(alloc, nc);
+            errdefer _ = self.var_names.pop();
+            try self.free_lia_vars.append(alloc, lia_v);
+            errdefer _ = self.free_lia_vars.pop();
+            try self.free_real_vars.append(alloc, real_v);
+            return id;
+        }
+
+        fn pushEnv(self: *QeBuilderCtx, name: []const u8, val: QeVarBinding) Allocator.Error!void {
+            const alloc = self.runner.allocator;
+            try self.env_names.append(alloc, name);
+            errdefer _ = self.env_names.pop();
+            try self.env_vals.append(alloc, val);
+        }
+
+        fn popEnvTo(self: *QeBuilderCtx, mark: usize) void {
+            const alloc = self.runner.allocator;
+            while (self.env_vals.items.len > mark) {
+                var v = self.env_vals.pop().?;
+                _ = self.env_names.pop();
+                if (v == .let_arith) v.let_arith.expr.deinit(alloc);
+            }
+        }
+
+        fn setDomain(self: *QeBuilderCtx, dom: qe_mod.Domain) qe_mod.QeError!void {
+            if (self.inferred_domain) |cur| {
+                if (cur != dom) return error.UnsupportedQuantifierDomain;
+            } else {
+                self.inferred_domain = dom;
+            }
+        }
+
+        fn resolveVar(self: *QeBuilderCtx, name: []const u8) (SmtLibError || qe_mod.QeError)!QeVarBinding {
+            var i = self.env_names.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, self.env_names.items[i], name)) {
+                    return self.env_vals.items[i];
+                }
+            }
+            // Check outer `SmtLibRunner.let_env`:
+            var li = self.runner.let_env.items.len;
+            while (li > 0) {
+                li -= 1;
+                const entry = self.runner.let_env.items[li];
+                if (std.mem.eql(u8, entry.name, name)) {
+                    switch (entry.val) {
+                        .int => |*lin| {
+                            try self.setDomain(.int);
+                            const lv = try self.runner.linearIntToLiaVar(lin);
+                            const qv = try self.allocQeVar(name, lv, null);
+                            const bnd: QeVarBinding = .{ .free_int = .{ .qe_var = qv, .lia_var = lv, .name = name } };
+                            try self.pushEnv(name, bnd);
+                            return bnd;
+                        },
+                        .real => |*lr| {
+                            if (lr.terms.items.len == 1 and lr.terms.items[0].coeff == 1.0 and lr.constant == 0.0) {
+                                try self.setDomain(.real);
+                                const rv = lr.terms.items[0].var_id;
+                                const qv = try self.allocQeVar(name, null, rv);
+                                const bnd: QeVarBinding = .{ .free_real = .{ .qe_var = qv, .real_var = rv, .name = name } };
+                                try self.pushEnv(name, bnd);
+                                return bnd;
+                            }
+                            return error.UnsupportedQuantifierDomain;
+                        },
+                        else => return error.UnsupportedQuantifierDomain,
+                    }
+                }
+            }
+            // Check declared 0-arity constants on `runner`:
+            if (self.runner.funs.get(name)) |fidx| {
+                const decl = self.runner.fun_list.items[fidx];
+                if (decl.arg_sorts.len != 0) return error.UnsupportedQuantifierDomain;
+                switch (decl.ret_sort) {
+                    .int => {
+                        try self.setDomain(.int);
+                        const lv = decl.const_int_var.?;
+                        const qv = try self.allocQeVar(name, lv, null);
+                        const bnd: QeVarBinding = .{ .free_int = .{ .qe_var = qv, .lia_var = lv, .name = name } };
+                        try self.pushEnv(name, bnd);
+                        return bnd;
+                    },
+                    .real => {
+                        try self.setDomain(.real);
+                        const rv = decl.const_real_var.?;
+                        const qv = try self.allocQeVar(name, null, rv);
+                        const bnd: QeVarBinding = .{ .free_real = .{ .qe_var = qv, .real_var = rv, .name = name } };
+                        try self.pushEnv(name, bnd);
+                        return bnd;
+                    },
+                    else => return error.UnsupportedQuantifierDomain,
+                }
+            }
+            if (self.allow_auto_free_vars) {
+                const dom = self.inferred_domain orelse .int;
+                try self.setDomain(dom);
+                const qv = try self.allocQeVar(name, null, null);
+                const bnd: QeVarBinding = if (dom == .int)
+                    .{ .free_int = .{ .qe_var = qv, .lia_var = null, .name = name } }
+                else
+                    .{ .free_real = .{ .qe_var = qv, .real_var = null, .name = name } };
+                try self.pushEnv(name, bnd);
+                return bnd;
+            }
+            return error.UnknownSymbol;
+        }
+
+        fn parseDecimalOrIntAtom(atom: []const u8) ?struct { num: i128, den: i128, is_real: bool } {
+            if (atom.len == 0) return null;
+            if (std.mem.indexOfScalar(u8, atom, '.')) |dot| {
+                const int_part = atom[0..dot];
+                const frac_part = atom[dot + 1 ..];
+                if (int_part.len == 0 and frac_part.len == 0) return null;
+                const ip = if (int_part.len == 0) @as(i128, 0) else (std.fmt.parseInt(i128, int_part, 10) catch return null);
+                var den: i128 = 1;
+                var fp: i128 = 0;
+                for (frac_part) |ch| {
+                    if (ch < '0' or ch > '9') return null;
+                    den = expr.checkedMul(den, 10) orelse return null;
+                    fp = expr.checkedAdd(expr.checkedMul(fp, 10) orelse return null, ch - '0') orelse return null;
+                }
+                const scaled = expr.checkedMul(ip, den) orelse return null;
+                const tot = if (atom[0] == '-') (expr.checkedSub(scaled, fp) orelse return null) else (expr.checkedAdd(scaled, fp) orelse return null);
+                return .{ .num = tot, .den = den, .is_real = true };
+            }
+            const iv = std.fmt.parseInt(i128, atom, 10) catch return null;
+            return .{ .num = iv, .den = 1, .is_real = false };
+        }
+
+        fn buildArith(self: *QeBuilderCtx, s: SExpr) (SmtLibError || qe_mod.QeError)!QeRatTerm {
+            const alloc = self.runner.allocator;
+            switch (s) {
+                .str_lit => return error.TypeMismatch,
+                .atom => |a| {
+                    if (parseDecimalOrIntAtom(a)) |lit| {
+                        if (lit.is_real) try self.setDomain(.real);
+                        return .{ .expr = qe_mod.LinearExpr.constantOnly(lit.num), .den = lit.den };
+                    }
+                    const bnd = try self.resolveVar(a);
+                    return switch (bnd) {
+                        .bound_var => |bv| .{ .expr = try qe_mod.LinearExpr.singleVar(alloc, bv.qe_var, 1, 0), .den = 1 },
+                        .free_int => |fi| .{ .expr = try qe_mod.LinearExpr.singleVar(alloc, fi.qe_var, 1, 0), .den = 1 },
+                        .free_real => |fr| .{ .expr = try qe_mod.LinearExpr.singleVar(alloc, fr.qe_var, 1, 0), .den = 1 },
+                        .let_arith => |la| .{ .expr = try la.expr.clone(alloc), .den = la.den },
+                        .let_bool => error.TypeMismatch,
+                    };
+                },
+                .list => |items| {
+                    if (items.len == 0 or items[0] != .atom) return error.UnsupportedQuantifierDomain;
+                    const op = items[0].atom;
+                    const args = items[1..];
+                    if (std.mem.eql(u8, op, "+")) {
+                        if (args.len == 0) return error.ArityMismatch;
+                        var acc = try self.buildArith(args[0]);
+                        errdefer acc.deinit(alloc);
+                        for (args[1..]) |arg| {
+                            var nxt = try self.buildArith(arg);
+                            defer nxt.deinit(alloc);
+                            const new_den = expr.checkedMul(acc.den, nxt.den) orelse return error.Overflow;
+                            const comb = try qe_mod.LinearExpr.combine(alloc, acc.expr, nxt.den, nxt.expr, acc.den, 0);
+                            acc.expr.deinit(alloc);
+                            acc = .{ .expr = comb, .den = new_den };
+                        }
+                        return acc;
+                    }
+                    if (std.mem.eql(u8, op, "-")) {
+                        if (args.len == 0) return error.ArityMismatch;
+                        if (args.len == 1) {
+                            var sub = try self.buildArith(args[0]);
+                            defer sub.deinit(alloc);
+                            const neg_e = try qe_mod.LinearExpr.combine(alloc, sub.expr, -1, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                            return .{ .expr = neg_e, .den = sub.den };
+                        }
+                        var acc = try self.buildArith(args[0]);
+                        errdefer acc.deinit(alloc);
+                        for (args[1..]) |arg| {
+                            var nxt = try self.buildArith(arg);
+                            defer nxt.deinit(alloc);
+                            const new_den = expr.checkedMul(acc.den, nxt.den) orelse return error.Overflow;
+                            const comb = try qe_mod.LinearExpr.combine(alloc, acc.expr, nxt.den, nxt.expr, -acc.den, 0);
+                            acc.expr.deinit(alloc);
+                            acc = .{ .expr = comb, .den = new_den };
+                        }
+                        return acc;
+                    }
+                    if (std.mem.eql(u8, op, "*")) {
+                        if (args.len < 2) return error.ArityMismatch;
+                        var acc = try self.buildArith(args[0]);
+                        errdefer acc.deinit(alloc);
+                        for (args[1..]) |arg| {
+                            var nxt = try self.buildArith(arg);
+                            defer nxt.deinit(alloc);
+                            const new_den = expr.checkedMul(acc.den, nxt.den) orelse return error.Overflow;
+                            if (acc.expr.terms.len == 0) {
+                                const c = acc.expr.constant;
+                                const comb = try qe_mod.LinearExpr.combine(alloc, nxt.expr, c, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                                acc.expr.deinit(alloc);
+                                acc = .{ .expr = comb, .den = new_den };
+                            } else if (nxt.expr.terms.len == 0) {
+                                const c = nxt.expr.constant;
+                                const comb = try qe_mod.LinearExpr.combine(alloc, acc.expr, c, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                                acc.expr.deinit(alloc);
+                                acc = .{ .expr = comb, .den = new_den };
+                            } else {
+                                return error.NonLinearTerm;
+                            }
+                        }
+                        return acc;
+                    }
+                    if (std.mem.eql(u8, op, "/")) {
+                        if (args.len != 2) return error.ArityMismatch;
+                        try self.setDomain(.real);
+                        var num = try self.buildArith(args[0]);
+                        errdefer num.deinit(alloc);
+                        var den = try self.buildArith(args[1]);
+                        defer den.deinit(alloc);
+                        if (den.expr.terms.len != 0 or den.expr.constant == 0) return error.NonLinearTerm;
+                        const dc = den.expr.constant;
+                        const sign_d: i128 = if (dc < 0) -1 else 1;
+                        const abs_d: i128 = if (dc < 0) -dc else dc;
+                        const new_den = expr.checkedMul(num.den, abs_d) orelse return error.Overflow;
+                        const scaled_num = try qe_mod.LinearExpr.combine(alloc, num.expr, sign_d * den.den, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                        num.expr.deinit(alloc);
+                        return .{ .expr = scaled_num, .den = new_den };
+                    }
+                    if (std.mem.eql(u8, op, "to_real")) {
+                        if (args.len != 1) return error.ArityMismatch;
+                        try self.setDomain(.real);
+                        return self.buildArith(args[0]);
+                    }
+                    if (std.mem.eql(u8, op, "div") or std.mem.eql(u8, op, "mod")) {
+                        if (args.len != 2) return error.ArityMismatch;
+                        try self.setDomain(.int);
+                        var lhs = try self.buildArith(args[0]);
+                        defer lhs.deinit(alloc);
+                        var rhs = try self.buildArith(args[1]);
+                        defer rhs.deinit(alloc);
+                        if (lhs.den != 1 or rhs.den != 1 or rhs.expr.terms.len != 0 or rhs.expr.constant == 0) {
+                            return error.NonLinearTerm;
+                        }
+                        const raw_d = rhs.expr.constant;
+                        const abs_d: i128 = if (raw_d < 0) -raw_d else raw_d;
+                        const sign_d: i128 = if (raw_d < 0) -1 else 1;
+                        if (lhs.expr.terms.len == 0) {
+                            const q_c = sign_d * @divFloor(lhs.expr.constant, abs_d);
+                            const r_c = @mod(lhs.expr.constant, abs_d);
+                            return .{
+                                .expr = qe_mod.LinearExpr.constantOnly(if (std.mem.eql(u8, op, "div")) q_c else r_c),
+                                .den = 1,
+                            };
+                        }
+                        // Introduce auxiliary existential Euclidean `(q_aux, r_aux)` with `lhs == raw_d * q_aux + r_aux /\ 0 <= r_aux < |raw_d|`!
+                        const q_v = try self.allocQeVar("__qe_q", null, null);
+                        const r_v = try self.allocQeVar("__qe_r", null, null);
+                        try self.aux_vars.append(alloc, q_v);
+                        try self.aux_vars.append(alloc, r_v);
+
+                        var q_e = try qe_mod.LinearExpr.singleVar(alloc, q_v, -raw_d, 0);
+                        defer q_e.deinit(alloc);
+                        var r_e = try qe_mod.LinearExpr.singleVar(alloc, r_v, -1, 0);
+                        defer r_e.deinit(alloc);
+                        var lhs_m_dq = try qe_mod.LinearExpr.combine(alloc, lhs.expr, 1, q_e, 1, 0);
+                        defer lhs_m_dq.deinit(alloc);
+                        var eq_zero = try qe_mod.LinearExpr.combine(alloc, lhs_m_dq, 1, r_e, 1, 0);
+                        defer eq_zero.deinit(alloc);
+
+                        try self.aux_conds.append(alloc, try self.arena.mkLiaEq(eq_zero));
+                        const r_ge0 = try qe_mod.LinearExpr.singleVar(alloc, r_v, -1, 0);
+                        try self.aux_conds.append(alloc, try self.arena.mkLiaLeOwned(r_ge0));
+                        const r_lt = try qe_mod.LinearExpr.singleVar(alloc, r_v, 1, -(abs_d - 1));
+                        try self.aux_conds.append(alloc, try self.arena.mkLiaLeOwned(r_lt));
+
+                        const res_v = if (std.mem.eql(u8, op, "div")) q_v else r_v;
+                        return .{ .expr = try qe_mod.LinearExpr.singleVar(alloc, res_v, 1, 0), .den = 1 };
+                    }
+                    return error.UnsupportedQuantifierDomain;
+                },
+            }
+        }
+
+        fn flushAuxIntoAtom(self: *QeBuilderCtx, atom_fid: qe_mod.QeFormulaId) qe_mod.QeError!qe_mod.QeFormulaId {
+            if (self.aux_vars.items.len == 0) return atom_fid;
+            const alloc = self.runner.allocator;
+            defer {
+                self.aux_vars.clearRetainingCapacity();
+                self.aux_conds.clearRetainingCapacity();
+            }
+            try self.aux_conds.append(alloc, atom_fid);
+            const conj = try self.arena.mkAnd(self.aux_conds.items);
+            const ex = try self.arena.mkExists(.int, self.aux_vars.items, conj);
+            return self.arena.eliminateAll(ex);
+        }
+
+        fn tryFastModZeroEq(self: *QeBuilderCtx, lhs_sx: SExpr, rhs_sx: SExpr) (SmtLibError || qe_mod.QeError)!?qe_mod.QeFormulaId {
+            // Pattern `(= (mod expr d) c)` or `(= c (mod expr d))`:
+            const mod_and_rem: ?struct { mod_args: []const SExpr, rem_sx: SExpr } = blk: {
+                if (lhs_sx == .list and lhs_sx.list.len == 3 and lhs_sx.list[0] == .atom and std.mem.eql(u8, lhs_sx.list[0].atom, "mod")) {
+                    break :blk .{ .mod_args = lhs_sx.list[1..], .rem_sx = rhs_sx };
+                }
+                if (rhs_sx == .list and rhs_sx.list.len == 3 and rhs_sx.list[0] == .atom and std.mem.eql(u8, rhs_sx.list[0].atom, "mod")) {
+                    break :blk .{ .mod_args = rhs_sx.list[1..], .rem_sx = lhs_sx };
+                }
+                break :blk null;
+            };
+            const mr = mod_and_rem orelse return null;
+            if (self.aux_vars.items.len != 0) return null;
+
+            const saved_dom = self.inferred_domain;
+            var d_term = self.buildArith(mr.mod_args[1]) catch {
+                self.inferred_domain = saved_dom;
+                return null;
+            };
+            defer d_term.deinit(self.runner.allocator);
+            if (d_term.den != 1 or d_term.expr.terms.len != 0 or d_term.expr.constant == 0 or self.aux_vars.items.len != 0) {
+                return null;
+            }
+            var c_term = self.buildArith(mr.rem_sx) catch return null;
+            defer c_term.deinit(self.runner.allocator);
+            if (c_term.den != 1 or c_term.expr.terms.len != 0 or self.aux_vars.items.len != 0) {
+                return null;
+            }
+
+            try self.setDomain(.int);
+            const abs_d: i128 = if (d_term.expr.constant < 0) -d_term.expr.constant else d_term.expr.constant;
+            const rem_c = c_term.expr.constant;
+            if (rem_c < 0 or rem_c >= abs_d) {
+                // Still evaluate `mod_args[0]` to validate syntax/types:
+                var e_chk = try self.buildArith(mr.mod_args[0]);
+                e_chk.deinit(self.runner.allocator);
+                return try self.flushAuxIntoAtom(qe_mod.QeArena.id_false);
+            }
+            var e_term = try self.buildArith(mr.mod_args[0]);
+            defer e_term.deinit(self.runner.allocator);
+            if (e_term.den != 1) return error.TypeMismatch;
+            const shifted = try qe_mod.LinearExpr.combine(
+                self.runner.allocator,
+                e_term.expr,
+                1,
+                qe_mod.LinearExpr.constantOnly(0),
+                0,
+                -rem_c,
+            );
+            const div_fid = try self.arena.mkLiaDivOwned(abs_d, shifted);
+            return try self.flushAuxIntoAtom(div_fid);
+        }
+
+        fn buildCmp(self: *QeBuilderCtx, op: []const u8, a_sx: SExpr, b_sx: SExpr) (SmtLibError || qe_mod.QeError)!qe_mod.QeFormulaId {
+            const alloc = self.runner.allocator;
+            if (std.mem.eql(u8, op, "=")) {
+                if (try self.tryFastModZeroEq(a_sx, b_sx)) |fast_fid| return fast_fid;
+            }
+            var a = try self.buildArith(a_sx);
+            defer a.deinit(alloc);
+            var b = try self.buildArith(b_sx);
+            defer b.deinit(alloc);
+            if (a.den != 1 or b.den != 1) try self.setDomain(.real);
+            const dom = self.inferred_domain orelse .int;
+
+            // `a - b` scaled by `a.den * b.den > 0`:
+            const diff_ab = try qe_mod.LinearExpr.combine(alloc, a.expr, b.den, b.expr, -a.den, 0);
+            var owned_ab = diff_ab;
+            errdefer owned_ab.deinit(alloc);
+
+            const raw_fid: qe_mod.QeFormulaId = switch (dom) {
+                .int => blk: {
+                    if (std.mem.eql(u8, op, "=")) {
+                        const f = try self.arena.mkLiaEq(owned_ab);
+                        owned_ab.deinit(alloc);
+                        break :blk f;
+                    }
+                    if (std.mem.eql(u8, op, "<=")) {
+                        const xfer = owned_ab;
+                        owned_ab = .{};
+                        break :blk try self.arena.mkLiaLeOwned(xfer);
+                    }
+                    if (std.mem.eql(u8, op, "<")) {
+                        // `a < b` <=> `a - b + 1 <= 0`!
+                        owned_ab.constant = expr.checkedAdd(owned_ab.constant, 1) orelse return error.Overflow;
+                        const xfer = owned_ab;
+                        owned_ab = .{};
+                        break :blk try self.arena.mkLiaLeOwned(xfer);
+                    }
+                    if (std.mem.eql(u8, op, ">=")) {
+                        const neg_e = try qe_mod.LinearExpr.combine(alloc, owned_ab, -1, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                        owned_ab.deinit(alloc);
+                        break :blk try self.arena.mkLiaLeOwned(neg_e);
+                    }
+                    if (std.mem.eql(u8, op, ">")) {
+                        const neg_p1 = try qe_mod.LinearExpr.combine(alloc, owned_ab, -1, qe_mod.LinearExpr.constantOnly(0), 0, 1);
+                        owned_ab.deinit(alloc);
+                        break :blk try self.arena.mkLiaLeOwned(neg_p1);
+                    }
+                    unreachable;
+                },
+                .real => blk: {
+                    if (std.mem.eql(u8, op, "=")) {
+                        const le1 = try self.arena.mkLraLe(false, owned_ab);
+                        const neg_e = try qe_mod.LinearExpr.combine(alloc, owned_ab, -1, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                        owned_ab.deinit(alloc);
+                        const le2 = try self.arena.mkLraLeOwned(false, neg_e);
+                        break :blk try self.arena.mkAnd(&.{ le1, le2 });
+                    }
+                    if (std.mem.eql(u8, op, "<=")) {
+                        const xfer = owned_ab;
+                        owned_ab = .{};
+                        break :blk try self.arena.mkLraLeOwned(false, xfer);
+                    }
+                    if (std.mem.eql(u8, op, "<")) {
+                        const xfer = owned_ab;
+                        owned_ab = .{};
+                        break :blk try self.arena.mkLraLeOwned(true, xfer);
+                    }
+                    if (std.mem.eql(u8, op, ">=")) {
+                        const neg_e = try qe_mod.LinearExpr.combine(alloc, owned_ab, -1, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                        owned_ab.deinit(alloc);
+                        break :blk try self.arena.mkLraLeOwned(false, neg_e);
+                    }
+                    if (std.mem.eql(u8, op, ">")) {
+                        const neg_e = try qe_mod.LinearExpr.combine(alloc, owned_ab, -1, qe_mod.LinearExpr.constantOnly(0), 0, 0);
+                        owned_ab.deinit(alloc);
+                        break :blk try self.arena.mkLraLeOwned(true, neg_e);
+                    }
+                    unreachable;
+                },
+            };
+            return self.flushAuxIntoAtom(raw_fid);
+        }
+
+        fn buildFormula(self: *QeBuilderCtx, s: SExpr) (SmtLibError || qe_mod.QeError)!qe_mod.QeFormulaId {
+            const alloc = self.runner.allocator;
+            switch (s) {
+                .str_lit => return error.TypeMismatch,
+                .atom => |a| {
+                    if (std.mem.eql(u8, a, "true")) return qe_mod.QeArena.id_true;
+                    if (std.mem.eql(u8, a, "false")) return qe_mod.QeArena.id_false;
+                    var i = self.env_names.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        if (std.mem.eql(u8, self.env_names.items[i], a)) {
+                            if (self.env_vals.items[i] == .let_bool) return self.env_vals.items[i].let_bool;
+                            return error.TypeMismatch;
+                        }
+                    }
+                    return error.UnsupportedQuantifierDomain;
+                },
+                .list => |items| {
+                    if (items.len == 0) return error.ParseError;
+                    // Indexed `((_ divisible d) expr)`:
+                    if (items[0] == .list) {
+                        const il = items[0].list;
+                        if (il.len == 3 and il[0] == .atom and std.mem.eql(u8, il[0].atom, "_") and
+                            il[1] == .atom and std.mem.eql(u8, il[1].atom, "divisible") and
+                            il[2] == .atom and items.len == 2)
+                        {
+                            const d_val = std.fmt.parseInt(i128, il[2].atom, 10) catch return error.ParseError;
+                            if (d_val <= 0) return error.ParseError;
+                            try self.setDomain(.int);
+                            var arg_t = try self.buildArith(items[1]);
+                            defer arg_t.deinit(alloc);
+                            if (arg_t.den != 1) return error.TypeMismatch;
+                            const df = try self.arena.mkLiaDiv(d_val, arg_t.expr);
+                            return self.flushAuxIntoAtom(df);
+                        }
+                        return error.UnsupportedQuantifierDomain;
+                    }
+                    if (items[0] != .atom) return error.ParseError;
+                    const op = items[0].atom;
+                    const args = items[1..];
+
+                    if (std.mem.eql(u8, op, "!")) {
+                        if (args.len < 1) return error.ParseError;
+                        return self.buildFormula(args[0]);
+                    }
+                    if (std.mem.eql(u8, op, "not")) {
+                        if (args.len != 1) return error.ArityMismatch;
+                        return self.arena.mkNot(try self.buildFormula(args[0]));
+                    }
+                    if (std.mem.eql(u8, op, "and")) {
+                        var ch = try alloc.alloc(qe_mod.QeFormulaId, args.len);
+                        defer alloc.free(ch);
+                        for (args, 0..) |a, i| ch[i] = try self.buildFormula(a);
+                        return self.arena.mkAnd(ch);
+                    }
+                    if (std.mem.eql(u8, op, "or")) {
+                        var ch = try alloc.alloc(qe_mod.QeFormulaId, args.len);
+                        defer alloc.free(ch);
+                        for (args, 0..) |a, i| ch[i] = try self.buildFormula(a);
+                        return self.arena.mkOr(ch);
+                    }
+                    if (std.mem.eql(u8, op, "=>")) {
+                        if (args.len < 2) return error.ArityMismatch;
+                        var ch = try alloc.alloc(qe_mod.QeFormulaId, args.len);
+                        defer alloc.free(ch);
+                        for (args[0 .. args.len - 1], 0..) |a, i| {
+                            ch[i] = try self.arena.mkNot(try self.buildFormula(a));
+                        }
+                        ch[args.len - 1] = try self.buildFormula(args[args.len - 1]);
+                        return self.arena.mkOr(ch);
+                    }
+                    if (std.mem.eql(u8, op, "ite")) {
+                        if (args.len != 3) return error.ArityMismatch;
+                        const c = try self.buildFormula(args[0]);
+                        const t = try self.buildFormula(args[1]);
+                        const e = try self.buildFormula(args[2]);
+                        const nc = try self.arena.mkNot(c);
+                        const b1 = try self.arena.mkAnd(&.{ c, t });
+                        const b2 = try self.arena.mkAnd(&.{ nc, e });
+                        return self.arena.mkOr(&.{ b1, b2 });
+                    }
+                    if (std.mem.eql(u8, op, "divisible")) {
+                        if (args.len != 2 or args[0] != .atom) return error.ParseError;
+                        const d_val = std.fmt.parseInt(i128, args[0].atom, 10) catch return error.ParseError;
+                        if (d_val <= 0) return error.ParseError;
+                        try self.setDomain(.int);
+                        var arg_t = try self.buildArith(args[1]);
+                        defer arg_t.deinit(alloc);
+                        if (arg_t.den != 1) return error.TypeMismatch;
+                        const df = try self.arena.mkLiaDiv(d_val, arg_t.expr);
+                        return self.flushAuxIntoAtom(df);
+                    }
+                    if (std.mem.eql(u8, op, "let")) {
+                        if (args.len != 2 or args[0] != .list) return error.ParseError;
+                        const mark = self.env_vals.items.len;
+                        defer self.popEnvTo(mark);
+
+                        // Evaluate all parallel `let` bindings in the outer scope before pushing:
+                        const b_list = args[0].list;
+                        var p_names = try alloc.alloc([]const u8, b_list.len);
+                        defer alloc.free(p_names);
+                        var p_vals = try alloc.alloc(QeVarBinding, b_list.len);
+                        var built_p: usize = 0;
+                        errdefer {
+                            for (p_vals[0..built_p]) |*pv| {
+                                if (pv.* == .let_arith) pv.let_arith.expr.deinit(alloc);
+                            }
+                            alloc.free(p_vals);
+                        }
+
+                        for (b_list, 0..) |pair, idx| {
+                            if (pair != .list or pair.list.len != 2 or pair.list[0] != .atom) {
+                                for (p_vals[0..built_p]) |*pv| if (pv.* == .let_arith) pv.let_arith.expr.deinit(alloc);
+                                alloc.free(p_vals);
+                                return error.ParseError;
+                            }
+                            p_names[idx] = pair.list[0].atom;
+                            const saved_dom = self.inferred_domain;
+                            if (self.buildArith(pair.list[1])) |at| {
+                                if (self.aux_vars.items.len != 0) {
+                                    var tmp_at = at;
+                                    tmp_at.deinit(alloc);
+                                    for (p_vals[0..built_p]) |*pv| if (pv.* == .let_arith) pv.let_arith.expr.deinit(alloc);
+                                    alloc.free(p_vals);
+                                    return error.UnsupportedQuantifierDomain;
+                                }
+                                p_vals[idx] = .{ .let_arith = .{
+                                    .domain = self.inferred_domain orelse .int,
+                                    .expr = at.expr,
+                                    .den = at.den,
+                                } };
+                            } else |_| {
+                                self.inferred_domain = saved_dom;
+                                const bf = self.buildFormula(pair.list[1]) catch |err| {
+                                    for (p_vals[0..built_p]) |*pv| if (pv.* == .let_arith) pv.let_arith.expr.deinit(alloc);
+                                    alloc.free(p_vals);
+                                    return err;
+                                };
+                                p_vals[idx] = .{ .let_bool = bf };
+                            }
+                            built_p = idx + 1;
+                        }
+                        for (0..b_list.len) |idx| {
+                            self.pushEnv(p_names[idx], p_vals[idx]) catch |err| {
+                                for (p_vals[idx..b_list.len]) |*pv| if (pv.* == .let_arith) pv.let_arith.expr.deinit(alloc);
+                                alloc.free(p_vals);
+                                return err;
+                            };
+                        }
+                        alloc.free(p_vals);
+                        return self.buildFormula(args[1]);
+                    }
+                    if (std.mem.eql(u8, op, "exists") or std.mem.eql(u8, op, "forall")) {
+                        if (args.len != 2 or args[0] != .list) return error.ParseError;
+                        const is_fa = std.mem.eql(u8, op, "forall");
+                        const mark = self.env_vals.items.len;
+                        defer self.popEnvTo(mark);
+
+                        var qvars: std.ArrayList(u32) = .empty;
+                        defer qvars.deinit(alloc);
+                        var qdom: ?qe_mod.Domain = null;
+
+                        for (args[0].list) |b| {
+                            if (b != .list or b.list.len != 2 or b.list[0] != .atom or b.list[1] != .atom) {
+                                return error.UnsupportedQuantifierDomain;
+                            }
+                            const sname = b.list[1].atom;
+                            const dom: qe_mod.Domain = if (std.mem.eql(u8, sname, "Int"))
+                                .int
+                            else if (std.mem.eql(u8, sname, "Real"))
+                                .real
+                            else
+                                return error.UnsupportedQuantifierDomain;
+                            try self.setDomain(dom);
+                            if (qdom) |qd| {
+                                if (qd != dom) return error.UnsupportedQuantifierDomain;
+                            } else {
+                                qdom = dom;
+                            }
+                            const qv = try self.allocQeVar(b.list[0].atom, null, null);
+                            try qvars.append(alloc, qv);
+                            try self.pushEnv(b.list[0].atom, .{ .bound_var = .{ .qe_var = qv, .domain = dom } });
+                        }
+                        const body_fid = try self.buildFormula(args[1]);
+                        const dom = qdom orelse (self.inferred_domain orelse .int);
+                        return if (is_fa)
+                            self.arena.mkForall(dom, qvars.items, body_fid)
+                        else
+                            self.arena.mkExists(dom, qvars.items, body_fid);
+                    }
+                    if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "<=") or
+                        std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, ">=") or std.mem.eql(u8, op, ">"))
+                    {
+                        if (args.len < 2) return error.ArityMismatch;
+                        var parts = try alloc.alloc(qe_mod.QeFormulaId, args.len - 1);
+                        defer alloc.free(parts);
+                        for (0..args.len - 1) |i| {
+                            parts[i] = try self.buildCmp(op, args[i], args[i + 1]);
+                        }
+                        return self.arena.mkAnd(parts);
+                    }
+                    if (std.mem.eql(u8, op, "distinct")) {
+                        if (args.len < 2) return error.ArityMismatch;
+                        var neqs: std.ArrayList(qe_mod.QeFormulaId) = .empty;
+                        defer neqs.deinit(alloc);
+                        for (0..args.len) |i| {
+                            for ((i + 1)..args.len) |j| {
+                                const eq_ij = try self.buildCmp("=", args[i], args[j]);
+                                try neqs.append(alloc, try self.arena.mkNot(eq_ij));
+                            }
+                        }
+                        return self.arena.mkAnd(neqs.items);
+                    }
+                    return error.UnsupportedQuantifierDomain;
+                },
+            }
+        }
+    };
+
+    fn lowerQeFormulaToLit(
+        self: *SmtLibRunner,
+        ctx: *const QeBuilderCtx,
+        fid: qe_mod.QeFormulaId,
+        memo: *std.AutoHashMapUnmanaged(qe_mod.QeFormulaId, sat.Lit),
+    ) SmtLibError!sat.Lit {
+        if (fid == qe_mod.QeArena.id_true) return self.true_lit;
+        if (fid == qe_mod.QeArena.id_false) return sat.neg(self.true_lit);
+        if (memo.get(fid)) |cached| return cached;
+
+        const lit: sat.Lit = switch (ctx.arena.nodes.items[fid]) {
+            .true_ => self.true_lit,
+            .false_ => sat.neg(self.true_lit),
+            .lia_le => |e| blk: {
+                var terms: std.ArrayList(lia_mod.Term) = .empty;
+                defer terms.deinit(self.allocator);
+                for (e.terms) |t| {
+                    const lv = ctx.free_lia_vars.items[t.var_id] orelse return error.UnsupportedTerm;
+                    try terms.append(self.allocator, .{ .var_id = lv, .coeff = t.coeff });
+                }
+                const rhs = expr.checkedSub(0, e.constant) orelse return error.Overflow;
+                break :blk try self.smt.mkLiaLe(terms.items, rhs);
+            },
+            .lia_div => |d| blk: {
+                var li: LinearInt = .{ .constant = d.expr.constant };
+                defer li.deinit(self.allocator);
+                for (d.expr.terms) |t| {
+                    const lv = ctx.free_lia_vars.items[t.var_id] orelse return error.UnsupportedTerm;
+                    try li.terms.append(self.allocator, .{ .var_id = lv, .coeff = t.coeff });
+                }
+                break :blk try self.mkLiaDivisibleLit(&li, d.divisor);
+            },
+            .lra_le => |r| blk: {
+                var terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
+                defer terms.deinit(self.allocator);
+                for (r.expr.terms) |t| {
+                    const rv = ctx.free_real_vars.items[t.var_id] orelse return error.UnsupportedTerm;
+                    try terms.append(self.allocator, .{ .var_id = rv, .coeff = @floatFromInt(t.coeff) });
+                }
+                const rhs_i = expr.checkedSub(0, r.expr.constant) orelse return error.Overflow;
+                const rhs_f: f64 = @floatFromInt(rhs_i);
+                break :blk try self.mkNraAtom(terms.items, rhs_f, r.strict, !r.strict);
+            },
+            .not => |c| sat.neg(try self.lowerQeFormulaToLit(ctx, c, memo)),
+            .and_ => |ch| blk: {
+                var acc = try self.lowerQeFormulaToLit(ctx, ch[0], memo);
+                for (ch[1..]) |cid| {
+                    const cl = try self.lowerQeFormulaToLit(ctx, cid, memo);
+                    self.smt.backtrackToRoot();
+                    const saved_sc = self.smt.sat.scope_lits.items.len;
+                    self.smt.sat.scope_lits.items.len = 0;
+                    defer self.smt.sat.scope_lits.items.len = saved_sc;
+                    acc = try self.smt.mkAnd(acc, cl);
+                }
+                break :blk acc;
+            },
+            .or_ => |ch| blk: {
+                var acc = try self.lowerQeFormulaToLit(ctx, ch[0], memo);
+                for (ch[1..]) |cid| {
+                    const cl = try self.lowerQeFormulaToLit(ctx, cid, memo);
+                    self.smt.backtrackToRoot();
+                    const saved_sc = self.smt.sat.scope_lits.items.len;
+                    self.smt.sat.scope_lits.items.len = 0;
+                    defer self.smt.sat.scope_lits.items.len = saved_sc;
+                    acc = try self.smt.mkOr(acc, cl);
+                }
+                break :blk acc;
+            },
+            .exists => return error.UnsupportedTerm,
+        };
+        try memo.put(self.allocator, fid, lit);
+        return lit;
+    }
+
+    /// Attempts exact Presburger `LIA` (Cooper) or `LRA` (Loos–Weispfenning) quantifier elimination
+    /// on `(exists ...)` / `(forall ...)`, returning `null` if the body uses UF/Arrays/BV/Strings/NIA.
+    fn tryEvalViaExactQe(self: *SmtLibRunner, is_forall: bool, args: []const SExpr) SmtLibError!?sat.Lit {
+        var ctx = try QeBuilderCtx.init(self, false);
+        defer ctx.deinit();
+
+        const head_atom: SExpr = .{ .atom = if (is_forall) "forall" else "exists" };
+        const q_items = [_]SExpr{ head_atom, args[0], args[1] };
+        const q_sx: SExpr = .{ .list = @constCast(&q_items) };
+
+        const built_fid = ctx.buildFormula(q_sx) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Overflow => return error.Overflow,
+            else => return null,
+        };
+        const qf_fid = ctx.arena.eliminateAll(built_fid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Overflow => return error.Overflow,
+            else => return null,
+        };
+
+        var memo: std.AutoHashMapUnmanaged(qe_mod.QeFormulaId, sat.Lit) = .empty;
+        defer memo.deinit(self.allocator);
+        return try self.lowerQeFormulaToLit(&ctx, qf_fid, &memo);
+    }
+
+    /// Performs exact syntactic Presburger `LIA` / `LRA` quantifier elimination on `formula_src`
+    /// and returns a newly allocated NUL-free SMT-LIB2 quantifier-free formula string!
+    pub fn eliminateQuantifiersToString(self: *SmtLibRunner, formula_src: []const u8) SmtLibError![]u8 {
+        var p: Parser = .{ .src = formula_src };
+        var sx = (try p.parseNext(self.allocator)) orelse return error.ParseError;
+        defer sx.deinit(self.allocator);
+        p.skipWs();
+        if (p.pos != p.src.len) return error.ParseError;
+
+        var ctx = try QeBuilderCtx.init(self, true);
+        defer ctx.deinit();
+
+        const built_fid = ctx.buildFormula(sx) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Overflow => return error.Overflow,
+            error.NonLinearTerm => return error.NonLinearInt,
+            error.ParseError => return error.ParseError,
+            else => return error.UnsupportedTerm,
+        };
+        const qf_fid = ctx.arena.eliminateAll(built_fid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Overflow => return error.Overflow,
+            else => return error.UnsupportedTerm,
+        };
+
+        var name_slices = try self.allocator.alloc([]const u8, ctx.var_names.items.len);
+        defer self.allocator.free(name_slices);
+        for (ctx.var_names.items, 0..) |nm, i| name_slices[i] = nm;
+
+        return ctx.arena.formatSmtLib(self.allocator, qf_fid, name_slices);
+    }
+
+    /// Checks whether two symbolic bit-vector memory slices `[base_a, base_a + len_a)` and
+    /// `[base_b, base_b + len_b)` are guaranteed byte-disjoint in $\mathbb{Z}/2^w\mathbb{Z}$ under
+    /// all assertions currently active in `self` (preserving incremental `push`/`pop` state).
+    /// Returns `true` if proved disjoint (`0` overlap possible), or `false` if an overlapping byte witness exists.
+    pub fn checkAbvDisjoint(
+        self: *SmtLibRunner,
+        base_a_src: []const u8,
+        len_a: u64,
+        base_b_src: []const u8,
+        len_b: u64,
+    ) SmtLibError!bool {
+        var pa: Parser = .{ .src = base_a_src };
+        var sx_a = (try pa.parseNext(self.allocator)) orelse return error.ParseError;
+        defer sx_a.deinit(self.allocator);
+        pa.skipWs();
+        if (pa.pos != pa.src.len) return error.ParseError;
+
+        var pb: Parser = .{ .src = base_b_src };
+        var sx_b = (try pb.parseNext(self.allocator)) orelse return error.ParseError;
+        defer sx_b.deinit(self.allocator);
+        pb.skipWs();
+        if (pb.pos != pb.src.len) return error.ParseError;
+
+        if (len_a == 0 or len_b == 0) {
+            self.last_result = .unsat;
+            return true;
+        }
+
+        self.smt.backtrackToRoot();
+        var va = try self.evalTerm(sx_a);
+        defer va.deinit(self.allocator);
+        var vb = try self.evalTerm(sx_b);
+        defer vb.deinit(self.allocator);
+
+        const wa: u8 = switch (va) {
+            .bv => |b| b.width,
+            .bv_wide => |bw| bw.width,
+            else => return error.TypeMismatch,
+        };
+        const wb: u8 = switch (vb) {
+            .bv => |b| b.width,
+            .bv_wide => |bw| bw.width,
+            else => return error.TypeMismatch,
+        };
+        if (wa != wb) return error.WidthMismatch;
+        const mw = bv_prop_mod.widthMask128(wa);
+
+        // Pigeonhole check: if `len_a + len_b > 2^w`, overlap is guaranteed whenever context is SAT!
+        const la128: u128 = len_a;
+        const lb128: u128 = len_b;
+        const pigeonhole_overlap = (la128 - 1 > mw) or (lb128 - 1 > mw) or ((la128 - 1) > mw - (lb128 - 1));
+
+        // Tier 1: `AbvMemorySolver` O(1) modular-difference / `ModResidue` / interval proof
+        // (skipped only when the caller explicitly requested an UNSAT proof certificate):
+        if (!pigeonhole_overlap) {
+            if (va == .bv and vb == .bv and !self.opt_bv_word_prop) {
+                const reg_a = abv_memory_mod.regionFromBvVal(&self.smt.bv, va.bv, la128);
+                const reg_b = abv_memory_mod.regionFromBvVal(&self.smt.bv, vb.bv, lb128);
+                if (abv_memory_mod.areRegionsDisjoint(null, &reg_a, &reg_b)) {
+                    self.last_result = .unsat;
+                    return true;
+                }
+            } else {
+                const wba = try self.toWideBv(&va);
+                const wbb = try self.toWideBv(&vb);
+                // Sync root + scoped BvProp domains via `queryBvPropAbsVal`:
+                const da = try self.smt.queryBvPropAbsVal(wba.node);
+                const db = try self.smt.queryBvPropAbsVal(wbb.node);
+                if (da.empty or db.empty) {
+                    self.last_result = .unsat;
+                    return true;
+                }
+                var reg_a = abv_memory_mod.regionFromBvProp(&self.smt.bv_prop, wba.node, la128);
+                var reg_b = abv_memory_mod.regionFromBvProp(&self.smt.bv_prop, wbb.node, lb128);
+                reg_a.abs_base = da;
+                reg_b.abs_base = db;
+                if (abv_memory_mod.areRegionsDisjoint(&self.smt.bv_prop, &reg_a, &reg_b)) {
+                    self.last_result = .unsat;
+                    return true;
+                }
+            }
+        }
+
+        // Tier 2: Complete CDCL(T) / `BvProp` overlap check via exact modular range equivalence:
+        // `[a, a + len_a)` overlaps `[b, b + len_b)` in `Z/2^w Z` iff
+        // `((b - a) <u len_a) \/ ((a - b) <u len_b)`!
+        if (pigeonhole_overlap) {
+            const res = try self.runCheckSatOrOptimize(&.{});
+            return res == .unsat;
+        }
+
+        const ov_lit: sat.Lit = if (va == .bv and vb == .bv and !self.opt_bv_word_prop and wa <= 64) blk: {
+            const diff_ba = try self.smt.bv.bvSub(vb.bv, va.bv);
+            const diff_ab = try self.smt.bv.bvSub(va.bv, vb.bv);
+            const c_la = try bv_mod.BvBuilder.bvConst(wa, len_a);
+            const c_lb = try bv_mod.BvBuilder.bvConst(wa, len_b);
+            const hit_a = try self.smt.bv.bvUlt(diff_ba, c_la);
+            const hit_b = try self.smt.bv.bvUlt(diff_ab, c_lb);
+            const any_hit = try self.smt.bv.aig.mkOr(hit_a, hit_b);
+            break :blk try self.smt.blastBvPred(any_hit);
+        } else blk: {
+            const wba = try self.toWideBv(&va);
+            const wbb = try self.toWideBv(&vb);
+            const diff_ba = self.smt.bv_prop.bvSub(wbb.node, wba.node) catch return error.OutOfMemory;
+            const diff_ab = self.smt.bv_prop.bvSub(wba.node, wbb.node) catch return error.OutOfMemory;
+            const c_la = self.smt.bv_prop.bvConst(la128, wa) catch return error.OutOfMemory;
+            const c_lb = self.smt.bv_prop.bvConst(lb128, wa) catch return error.OutOfMemory;
+            const hit_a = self.smt.bv_prop.bvUlt(diff_ba, c_la) catch return error.OutOfMemory;
+            const hit_b = self.smt.bv_prop.bvUlt(diff_ab, c_lb) catch return error.OutOfMemory;
+            const la_lit = try self.smt.mkBvPropPred(hit_a);
+            const lb_lit = try self.smt.mkBvPropPred(hit_b);
+            const disj = try self.smt.newBoolVar();
+            self.smt.backtrackToRoot();
+            self.smt.backtrack(0);
+            const saved_sc = self.smt.sat.scope_lits.items.len;
+            self.smt.sat.scope_lits.items.len = 0;
+            defer self.smt.sat.scope_lits.items.len = saved_sc;
+            // `disj => (la_lit \/ lb_lit)` and `(la_lit => disj)`, `(lb_lit => disj)`:
+            try self.smt.sat.addTernary(sat.neg(disj), la_lit, lb_lit);
+            try self.smt.sat.addBinary(sat.neg(la_lit), disj);
+            try self.smt.sat.addBinary(sat.neg(lb_lit), disj);
+            break :blk disj;
+        };
+
+        const assumps = [_]sat.Lit{ov_lit};
+        const res = try self.runCheckSatOrOptimize(&assumps);
+        return switch (res) {
+            .unsat => true,
+            .sat => false,
+            .unknown => error.UnsupportedTerm,
+        };
+    }
+
     /// Evaluates an SMT-LIB2 bit-vector expression (`1..128`-bit) in the active incremental scope
     /// and returns its reduced-product `BvAbsVal` (`[umin, umax]`, `[smin, smax]`, `known_zero`, `known_one`).
     pub fn queryBvExprAbsVal(self: *SmtLibRunner, expr_src: []const u8) SmtLibError!bv_prop_mod.BvAbsVal {
@@ -875,7 +1889,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.4.0\")\n");
+                    try writer.writeAll("(:version \"1.5.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -1328,6 +2342,10 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, a, "Real")) return .real;
                 if (std.mem.eql(u8, a, "String")) return .string;
                 if (std.mem.eql(u8, a, "RegLan")) return .reglan;
+                if (std.mem.eql(u8, a, "FP4") or std.mem.eql(u8, a, "Float4E2M1")) return .{ .fp = .fp4_e2m1 };
+                if (std.mem.eql(u8, a, "FP8") or std.mem.eql(u8, a, "Float8E4M3") or std.mem.eql(u8, a, "Float8E4M3FN")) return .{ .fp = .fp8_e4m3fn };
+                if (std.mem.eql(u8, a, "Float8E5M2")) return .{ .fp = .fp8_e5m2 };
+                if (std.mem.eql(u8, a, "BF16") or std.mem.eql(u8, a, "BFloat16")) return .{ .fp = .bf16 };
                 if (std.mem.eql(u8, a, "Float16")) return .{ .fp = .f16 };
                 if (std.mem.eql(u8, a, "Float32")) return .{ .fp = .f32 };
                 if (std.mem.eql(u8, a, "Float64")) return .{ .fp = .f64 };
@@ -1843,6 +2861,53 @@ pub const SmtLibRunner = struct {
                     };
                 }
 
+                if (std.mem.eql(u8, op, "divisible")) {
+                    if (args.len != 2 or args[0] != .atom) return error.ParseError;
+                    const d_val = std.fmt.parseInt(i128, args[0].atom, 10) catch return error.ParseError;
+                    if (d_val <= 0) return error.ParseError;
+                    var iv = try self.evalInt(args[1]);
+                    defer iv.deinit(self.allocator);
+                    return .{ .bool_ = try self.mkLiaDivisibleLit(&iv, d_val) };
+                }
+                if (std.mem.eql(u8, op, "div") or std.mem.eql(u8, op, "mod")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    var lhs = try self.evalInt(args[0]);
+                    defer lhs.deinit(self.allocator);
+                    var rhs_i = try self.evalInt(args[1]);
+                    defer rhs_i.deinit(self.allocator);
+                    const raw_d = rhs_i.isConst() orelse return error.NonLinearInt;
+                    if (raw_d == 0) return error.UnsupportedTerm;
+                    const abs_d: i128 = if (raw_d < 0) -raw_d else raw_d;
+                    const sign_d: i128 = if (raw_d < 0) -1 else 1;
+                    if (lhs.isConst()) |lc| {
+                        const q_c = sign_d * @divFloor(lc, abs_d);
+                        const r_c = @mod(lc, abs_d);
+                        return .{ .int = .{ .constant = if (std.mem.eql(u8, op, "div")) q_c else r_c } };
+                    }
+                    self.smt.backtrackToRoot();
+                    const saved_scopes = self.smt.sat.scope_lits.items.len;
+                    self.smt.sat.scope_lits.items.len = 0;
+                    defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+                    const q_lv = try self.smt.newIntVar();
+                    const r_lv = try self.smt.newIntVar();
+                    const neg_d = expr.checkedSub(0, raw_d) orelse return error.Overflow;
+                    const eq_rhs = expr.checkedSub(0, lhs.constant) orelse return error.Overflow;
+                    var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+                    defer eq_terms.deinit(self.allocator);
+                    try eq_terms.appendSlice(self.allocator, lhs.terms.items);
+                    try eq_terms.append(self.allocator, .{ .var_id = q_lv, .coeff = neg_d });
+                    try eq_terms.append(self.allocator, .{ .var_id = r_lv, .coeff = -1 });
+                    try self.smt.assertLit(try self.smt.mkLiaEq(eq_terms.items, eq_rhs));
+                    try self.smt.assertLit(try self.smt.mkLiaGe(&.{.{ .var_id = r_lv, .coeff = 1 }}, 0));
+                    try self.smt.assertLit(try self.smt.mkLiaLe(&.{.{ .var_id = r_lv, .coeff = 1 }}, abs_d - 1));
+
+                    var out_li: LinearInt = .{};
+                    errdefer out_li.deinit(self.allocator);
+                    try out_li.terms.append(self.allocator, .{ .var_id = if (std.mem.eql(u8, op, "div")) q_lv else r_lv, .coeff = 1 });
+                    return .{ .int = out_li };
+                }
+
                 // Polymorphic `=` and `distinct`
                 if (std.mem.eql(u8, op, "=")) {
                     if (args.len < 2) return error.ArityMismatch;
@@ -1980,6 +3045,9 @@ pub const SmtLibRunner = struct {
 
     fn evalExists(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
         if (args.len != 2 or args[0] != .list) return error.ParseError;
+        if (try self.tryEvalViaExactQe(false, args)) |qe_lit| {
+            return .{ .bool_ = qe_lit };
+        }
         const mark = self.let_env.items.len;
         defer {
             while (self.let_env.items.len > mark) {
@@ -2049,6 +3117,9 @@ pub const SmtLibRunner = struct {
 
     fn evalForall(self: *SmtLibRunner, args: []const SExpr) SmtLibError!EvalVal {
         if (args.len != 2 or args[0] != .list) return error.ParseError;
+        if (try self.tryEvalViaExactQe(true, args)) |qe_lit| {
+            return .{ .bool_ = qe_lit };
+        }
         const binders = args[0].list;
         var bvar_names: std.ArrayList([]const u8) = .empty;
         defer bvar_names.deinit(self.allocator);
@@ -2551,6 +3622,14 @@ pub const SmtLibRunner = struct {
         if (std.mem.eql(u8, op, "map")) {
             return self.evalMapArray(idx_list, args);
         }
+        if (std.mem.eql(u8, op, "divisible")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const d_val = std.fmt.parseInt(i128, idx_list[2].atom, 10) catch return error.ParseError;
+            if (d_val <= 0) return error.ParseError;
+            var iv = try self.evalInt(args[0]);
+            defer iv.deinit(self.allocator);
+            return .{ .bool_ = try self.mkLiaDivisibleLit(&iv, d_val) };
+        }
         if (std.mem.eql(u8, op, "int2bv")) {
             if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
             const w_u16 = std.fmt.parseInt(u16, idx_list[2].atom, 10) catch return error.ParseError;
@@ -2622,14 +3701,15 @@ pub const SmtLibRunner = struct {
             if (av != .datatype or av.datatype.sort_id != decl.dt_role.ctor.dt_id) return error.TypeMismatch;
             return .{ .bool_ = try self.smt.mkDtTester(decl.dt_role.ctor.dt_id, decl.dt_role.ctor.ctor_idx, av.datatype.term) };
         }
-        if (std.mem.eql(u8, op, "to_fp") or std.mem.eql(u8, op, "to_fp_unsigned")) {
+        if (std.mem.eql(u8, op, "to_fp") or std.mem.eql(u8, op, "to_fp_unsigned") or std.mem.eql(u8, op, "to_fp_sat")) {
             if (idx_list.len != 4 or idx_list[2] != .atom or idx_list[3] != .atom) return error.ParseError;
             const eb = std.fmt.parseInt(u32, idx_list[2].atom, 10) catch return error.ParseError;
             const sb = std.fmt.parseInt(u32, idx_list[3].atom, 10) catch return error.ParseError;
             const fmt = fp_mod.FpFormat.fromEbSb(eb, sb) orelse return error.UnsupportedTerm;
             const is_unsigned = std.mem.eql(u8, op, "to_fp_unsigned");
+            const is_satfinite = std.mem.eql(u8, op, "to_fp_sat");
 
-            if (!is_unsigned and args.len == 1) {
+            if (!is_unsigned and !is_satfinite and args.len == 1) {
                 // `((_ to_fp eb sb) (_ BitVec m))` IEEE-754 bit-pattern reinterpretation!
                 var av = try self.evalTerm(args[0]);
                 defer av.deinit(self.allocator);
@@ -2661,10 +3741,15 @@ pub const SmtLibRunner = struct {
                     if (is_unsigned) return error.TypeMismatch;
                     const src_nd = self.fp_engine.nodes.items[src_fp.node];
                     if (concrete_rm != null and src_nd.op == .const_) {
-                        const raw = fp_mod.SoftFloat.castRm(concrete_rm.?, src_fp.fmt, src_nd.op.const_, fmt);
+                        const pol: fp_mod.OverflowPolicy = if (is_satfinite) .satfinite else .ieee_or_nan;
+                        const raw = fp_mod.SoftFloat.castRmPolicy(concrete_rm.?, src_fp.fmt, src_nd.op.const_, fmt, pol);
                         return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
                     }
-                    const nid = try self.fp_engine.mkNode(fmt, .{ .cast = .{ .rm = rm_id, .src = src_fp.node } });
+                    const nop: fp_mod.FpTheoryEngine.NodeOp = if (is_satfinite)
+                        .{ .cast_satfinite = .{ .rm = rm_id, .src = src_fp.node } }
+                    else
+                        .{ .cast = .{ .rm = rm_id, .src = src_fp.node } };
+                    const nid = try self.fp_engine.mkNode(fmt, nop);
                     return .{ .fp = .{ .fmt = fmt, .node = nid } };
                 },
                 .bv => |bval| {
@@ -5301,6 +6386,7 @@ pub const SmtLibRunner = struct {
                 .is_subnormal => return if (fp_mod.SoftFloat.isSubnormal(fmt, ca)) self.true_lit else sat.neg(self.true_lit),
                 .is_pos => return if (!fp_mod.SoftFloat.isNaN(fmt, ca) and fp_mod.SoftFloat.signBit(fmt, ca) == 0) self.true_lit else sat.neg(self.true_lit),
                 .is_neg => return if (!fp_mod.SoftFloat.isNaN(fmt, ca) and fp_mod.SoftFloat.signBit(fmt, ca) == 1) self.true_lit else sat.neg(self.true_lit),
+                .ulp_le => {},
                 .smt_eq, .fp_eq, .fp_lt, .fp_le => {
                     const nb = self.fp_engine.nodes.items[b];
                     if (nb.op == .const_) {
@@ -5690,6 +6776,7 @@ pub const SmtLibRunner = struct {
                     .min_num => |p| fp_mod.SoftFloat.minNum(nd.fmt, node_vals[p.a], node_vals[p.b]),
                     .max_num => |p| fp_mod.SoftFloat.maxNum(nd.fmt, node_vals[p.a], node_vals[p.b]),
                     .cast => |p| fp_mod.SoftFloat.castRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), self.fp_engine.nodes.items[p.src].fmt, node_vals[p.src], nd.fmt),
+                    .cast_satfinite => |p| fp_mod.SoftFloat.castRmPolicy(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), self.fp_engine.nodes.items[p.src].fmt, node_vals[p.src], nd.fmt, .satfinite),
                     .bv_bits => |b| self.smt.getBvValue(b),
                     .bv_conv => |p| blk: {
                         const c = self.smt.getBvValue(p.src_bv);
@@ -5752,6 +6839,7 @@ pub const SmtLibRunner = struct {
             .min_num => |p| fp_mod.SoftFloat.minNum(nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
             .max_num => |p| fp_mod.SoftFloat.maxNum(nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
             .cast => |p| fp_mod.SoftFloat.castRm(self.getRmModelVal(p.rm), self.fp_engine.nodes.items[p.src].fmt, self.getFpNodeModelBits(p.src), nd.fmt),
+            .cast_satfinite => |p| fp_mod.SoftFloat.castRmPolicy(self.getRmModelVal(p.rm), self.fp_engine.nodes.items[p.src].fmt, self.getFpNodeModelBits(p.src), nd.fmt, .satfinite),
             .bv_bits => |b| self.smt.getBvValue(b),
             .bv_conv => |p| blk: {
                 const c = self.smt.getBvValue(p.src_bv);
@@ -5763,6 +6851,133 @@ pub const SmtLibRunner = struct {
                 break :blk fp_mod.SoftFloat.fromSignedIntRm(rm, nd.fmt, sv);
             },
         };
+    }
+
+    /// Evaluates two floating-point SMT-LIB2 expressions `lhs_src` and `rhs_src` under all assertions
+    /// currently active in `self` (preserving incremental `push`/`pop` state) and checks whether
+    /// `ulpDistance(lhs, rhs) <= max_ulps` holds for ALL models!
+    /// Returns `true` if proved (`UNSAT` of violation, setting `out_worst_ulp.* = 0`), or `false` if a
+    /// counterexample exists (`SAT` witness stored in `self`, setting `out_worst_ulp.* = ulp_dist`).
+    pub fn checkMixedUlp(
+        self: *SmtLibRunner,
+        lhs_src: []const u8,
+        rhs_src: []const u8,
+        max_ulps: u64,
+        out_worst_ulp: ?*u64,
+    ) SmtLibError!bool {
+        var pl: Parser = .{ .src = lhs_src };
+        var sexpr_l = (try pl.parseNext(self.allocator)) orelse return error.ParseError;
+        defer sexpr_l.deinit(self.allocator);
+        pl.skipWs();
+        if (pl.pos != pl.src.len) return error.ParseError;
+
+        var pr: Parser = .{ .src = rhs_src };
+        var sexpr_r = (try pr.parseNext(self.allocator)) orelse return error.ParseError;
+        defer sexpr_r.deinit(self.allocator);
+        pr.skipWs();
+        if (pr.pos != pr.src.len) return error.ParseError;
+
+        self.smt.backtrackToRoot();
+        const fp_nodes_mark = self.fp_engine.nodes.items.len;
+        const rm_nodes_mark = self.fp_engine.rm_nodes.items.len;
+        const fp_atoms_mark = self.fp_engine.atoms.items.len;
+        var vl = try self.evalTerm(sexpr_l);
+        defer vl.deinit(self.allocator);
+        var vr = try self.evalTerm(sexpr_r);
+        defer vr.deinit(self.allocator);
+
+        if (vl != .fp or vr != .fp or vl.fp.fmt != vr.fp.fmt) return error.TypeMismatch;
+        const fmt = vl.fp.fmt;
+        const nl = vl.fp.node;
+        const nr = vr.fp.node;
+
+        // Tier-1 fast check (`FpAbsVal` + structural mixed-precision exact-product / roundtrip theorem)
+        // when proof emission is not requested:
+        if (self.fp_engine.enable_abs_pruning) {
+            // Collect currently-active unit FP atoms at root/scope:
+            var active_idxs: std.ArrayList(usize) = .empty;
+            defer active_idxs.deinit(self.allocator);
+            var active_signs: std.ArrayList(bool) = .empty;
+            defer active_signs.deinit(self.allocator);
+
+            self.smt.backtrackToRoot();
+            defer self.smt.backtrackToRoot();
+            if (self.smt.sat.scope_lits.items.len > 0) {
+                try self.smt.sat.trail_lim.append(self.allocator, @intCast(self.smt.sat.trail.items.len));
+                for (self.smt.sat.scope_lits.items) |act_lit| {
+                    const av = self.smt.sat.litVal(act_lit);
+                    if (av == .false_) {
+                        self.last_result = .unsat;
+                        if (out_worst_ulp) |ow| ow.* = 0;
+                        return true;
+                    }
+                    if (av == .unassigned) try self.smt.sat.enqueue(act_lit, sat.invalid_clause);
+                }
+                if ((try self.smt.sat.propagate()) != null) {
+                    self.last_result = .unsat;
+                    if (out_worst_ulp) |ow| ow.* = 0;
+                    return true;
+                }
+            }
+            for (self.fp_engine.atoms.items, 0..) |at, idx| {
+                const lv = self.smt.sat.litVal(at.pos_lit_raw);
+                if (lv != .unassigned) {
+                    try active_idxs.append(self.allocator, idx);
+                    try active_signs.append(self.allocator, lv == .true_);
+                }
+            }
+
+            const n_nodes = self.fp_engine.nodes.items.len;
+            const doms = try self.allocator.alloc(fp_mod.FpAbsVal, n_nodes);
+            defer self.allocator.free(doms);
+            if (self.fp_engine.propagateAbstractDomains(active_idxs.items, active_signs.items, doms)) {
+                self.last_result = .unsat;
+                if (out_worst_ulp) |ow| ow.* = 0;
+                return true;
+            }
+            if (fp_mixed_mod.canProveEngineNodesZeroUlp(&self.fp_engine, doms, nl, nr)) {
+                if (self.fp_engine.atoms.items.len == fp_atoms_mark) {
+                    self.fp_engine.nodes.shrinkRetainingCapacity(fp_nodes_mark);
+                    self.fp_engine.rm_nodes.shrinkRetainingCapacity(rm_nodes_mark);
+                }
+                self.fp_engine.stats.abs_pruned_unsat += 1;
+                self.last_result = .unsat;
+                if (out_worst_ulp) |ow| ow.* = 0;
+                return true;
+            }
+        }
+
+        // Tier 2 (`SoftFloat`) + Tier 3 (`FpBuilder` bit-blasting) via incremental assumption `~(ulp_le nl nr max_ulps)`:
+        var ulp_lit: ?sat.Lit = null;
+        for (self.fp_engine.atoms.items) |at| {
+            if (at.kind == .ulp_le and at.a == nl and at.b == nr and at.imm_ulps == max_ulps) {
+                ulp_lit = at.pos_lit_raw;
+                break;
+            }
+        }
+        if (ulp_lit == null) {
+            const fresh = try self.smt.newBoolVar();
+            _ = try self.fp_engine.addUlpAtom(fresh, nl, nr, max_ulps);
+            ulp_lit = fresh;
+        }
+        const violate_lit = sat.neg(ulp_lit.?);
+        const assumps = [_]sat.Lit{violate_lit};
+        const res = try self.runCheckSatOrOptimize(&assumps);
+        switch (res) {
+            .unsat => {
+                if (out_worst_ulp) |ow| ow.* = 0;
+                return true;
+            },
+            .sat => {
+                if (out_worst_ulp) |ow| {
+                    const bl = self.getFpNodeModelBits(nl);
+                    const br = self.getFpNodeModelBits(nr);
+                    ow.* = fp_mod.SoftFloat.ulpDistance(fmt, bl, br);
+                }
+                return false;
+            },
+            .unknown => return error.UnsupportedTerm,
+        }
     }
 
     fn writeFpBitLiteral(writer: anytype, fmt: fp_mod.FpFormat, raw: u64) Allocator.Error!void {

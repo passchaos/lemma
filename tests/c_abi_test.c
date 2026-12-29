@@ -13,9 +13,9 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check (v1.4.0 milestone) */
+    /* 1. Version check (v1.5.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.4.0") == 0, "lemma_version == 1.4.0");
+    require_true(ver != NULL && strcmp(ver, "1.5.0") == 0, "lemma_version == 1.5.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
@@ -407,6 +407,146 @@ int main(void) {
         require_true(lemma_verify_proof_buffer(lm_bytes, lm_len) == 1, "64-bit word-level QF_BV LMPRF005 verified");
         al_proof = lemma_get_proof_alethe(s, &al_len);
         require_true(al_proof != NULL && lemma_verify_proof_buffer((const uint8_t *)al_proof, al_len) == 1, "64-bit word-level QF_BV Alethe verified");
+    }
+
+    /* 10. v1.5.0 Mixed-Precision `QF_FP` (`FP4 E2M1`/`FP8`/`BF16`/`F64`), `QF_ABV` Region Disjointness & `LIA`/`LRA` QE */
+    {
+        require_true(lemma_qe_lia(NULL, "true") == NULL, "null ctx lemma_qe_lia");
+        require_true(lemma_qe_lia(ctx, NULL) == NULL, "null formula lemma_qe_lia");
+        require_true(lemma_fp_check_mixed_ulp(NULL, "x", "x", 0, NULL) == LEMMA_ERR_NULL_ARG, "null ctx fp_check_mixed_ulp");
+        require_true(lemma_abv_check_disjoint(NULL, "a", 8, "b", 8) == LEMMA_ERR_NULL_ARG, "null ctx abv_check_disjoint");
+
+        /* 10a. Exact Cooper + Gauss-Presburger LIA QE & Proof-Carrying Roundtrip */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.5 qe");
+        const char *qe_even = lemma_qe_lia(
+            ctx,
+            "(exists ((k Int)) (and (= n (* 2 k)) (>= k 0)))"
+        );
+        require_true(qe_even != NULL && strlen(qe_even) > 0, "lemma_qe_lia even >= 0");
+        require_true(strstr(qe_even, "exists") == NULL, "qe_even is quantifier-free");
+
+        /* Verify roundtrip equivalence `not((exists k. n=2k /\ k>=0) <=> qe_even)` is UNSAT with verified Alethe & LMPRF005! */
+        require_true(lemma_assert_smtlib(ctx, "(declare-const n Int)") == LEMMA_OK, "declare n Int");
+        {
+            char rt_buf[512];
+            int nw = snprintf(
+                rt_buf,
+                sizeof(rt_buf),
+                "(not (= (exists ((k Int)) (and (= n (* 2 k)) (>= k 0))) %s))",
+                qe_even
+            );
+            require_true(nw > 0 && (size_t)nw < sizeof(rt_buf), "format QE equivalence VC");
+            require_true(lemma_assert_smtlib(ctx, rt_buf) == LEMMA_OK, "assert QE equivalence VC");
+            require_true(lemma_check_sat(ctx) == LEMMA_UNSAT, "QE output is logically equivalent across all Z!");
+
+            size_t al_len = 0;
+            const char *al_pf = lemma_get_proof_alethe(ctx, &al_len);
+            require_true(al_pf != NULL && al_len > 0, "Alethe proof emitted for quantified LIA equivalence");
+            require_true(
+                lemma_verify_proof_buffer((const uint8_t *)al_pf, al_len) == 1,
+                "Quantified LIA Alethe proof verified by untouched 624L ProofChecker"
+            );
+        }
+
+        /* 10b. Hardware `FP4 E2M1` + `BF16` -> `F32` + `F64` FMA ULP Verification */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.5 fp");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const a Float4E2M1) (declare-const b Float4E2M1) "
+                "(fp.geq ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE (_ +zero 2 2)))"
+            ) == LEMMA_OK,
+            "declare FP4 E2M1 inputs"
+        );
+        uint64_t worst_ulp = 999;
+        int fp4_comm = lemma_fp_check_mixed_ulp(
+            ctx,
+            "(fp.mul RNE ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE b))",
+            "(fp.mul RNE ((_ to_fp 8 24) RNE b) ((_ to_fp 8 24) RNE a))",
+            0,
+            &worst_ulp
+        );
+        require_true(fp4_comm == 1 && worst_ulp == 0, "FP4 E2M1 -> F32 mul commutativity proved 0-ULP");
+
+        /* Exact Float64 106-bit single-rounding FMA vs double-rounded mul+add catches >= 1 ULP separation! */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.5 f64 fma");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const x Float64) "
+                "(= x (fp #b0 #b01111111111 #b0000000000000000000000000000000000000000000000000001))"
+            ) == LEMMA_OK,
+            "bind x = 1 + 2^-52 in Float64"
+        );
+        worst_ulp = 0;
+        int f64_fma_zero_ulp = lemma_fp_check_mixed_ulp(
+            ctx,
+            "(fp.fma RNE x x (fp.neg (_ +oo 11 53)))",
+            "(fp.fma RNE x x (fp #b1 #b01111111111 #b0000000000000000000000000000000000000000000000000000))",
+            0,
+            &worst_ulp
+        );
+        require_true(f64_fma_zero_ulp == 0 && worst_ulp > 0, "F64 FMA vs -1.0 detects non-zero difference");
+
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.5 f64 fma vs mul+add");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const x Float64) "
+                "(= x (fp #b0 #b01111111111 #b0000000000000000000000000000000000000000000000000001))"
+            ) == LEMMA_OK,
+            "bind x = 1 + 2^-52 again"
+        );
+        worst_ulp = 0;
+        /* For x = 1 + 2^-52: exact x*x - 1 = 2^-51 + 2^-104 (rounds to > 2^-51? No, rounds to 2^-51, wait:
+         * with c = -(1 + 2^-51), exact fma(x, x, -(1 + 2^-51)) = +2^-104 (non-zero!), whereas mul(RNE, x, x) = 1 + 2^-51
+         * so add(mul(x, x), -(1 + 2^-51)) = +0.0 — millions of ULPs apart!) */
+        int f64_catastrophic = lemma_fp_check_mixed_ulp(
+            ctx,
+            "(fp.fma RNE x x (fp #b1 #b01111111111 #b0000000000000000000000000000000000000000000000000010))",
+            "(fp.add RNE (fp.mul RNE x x) (fp #b1 #b01111111111 #b0000000000000000000000000000000000000000000000000010))",
+            0,
+            &worst_ulp
+        );
+        require_true(f64_catastrophic == 0 && worst_ulp > 1000ULL, "106-bit F64 FMA catches double-rounding cancellation!");
+
+        /* 10c. 64-Bit Symbolic TMA / CUDA-Graph Memory Slice Disjointness (`lemma_abv_check_disjoint`) */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.5 abv");
+        require_true(lemma_set_bv_word_prop(ctx, 1) == LEMMA_OK, "enable word prop for abv");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const smem_base (_ BitVec 64)) "
+                "(declare-const stage_a (_ BitVec 64)) "
+                "(declare-const stage_b (_ BitVec 64)) "
+                "(bvult smem_base #x00007fff00000000) "
+                "(bvult stage_a #x0000000000000004) "
+                "(bvult stage_b #x0000000000000004)"
+            ) == LEMMA_OK,
+            "declare TMA stage buffers"
+        );
+        /* Interleaved 256B banks inside 512B stages: `[base + 512*a, +256)` vs `[base + 512*b + 256, +256)` are ALWAYS disjoint! */
+        require_true(
+            lemma_abv_check_disjoint(
+                ctx,
+                "(bvadd smem_base (bvshl stage_a #x0000000000000009))",
+                256,
+                "(bvadd smem_base (bvadd (bvshl stage_b #x0000000000000009) #x0000000000000100))",
+                256
+            ) == 1,
+            "2-adic ModResidue proves 512B-strided half-stage slices disjoint!"
+        );
+        /* Extending slice A from 256B to 257B introduces a 1-byte overlap when stage_a == stage_b! */
+        require_true(
+            lemma_abv_check_disjoint(
+                ctx,
+                "(bvadd smem_base (bvshl stage_a #x0000000000000009))",
+                257,
+                "(bvadd smem_base (bvadd (bvshl stage_b #x0000000000000009) #x0000000000000100))",
+                256
+            ) == 0,
+            "257B slice overlap witness detected!"
+        );
     }
 
     lemma_free(ctx);

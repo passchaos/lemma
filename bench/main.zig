@@ -4052,6 +4052,288 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 15 (v1.5.0): Mixed-Precision QF_FP, QF_ABV Memory-Region Solver & LIA/LRA QE\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 63. Hardware Mixed-Precision TensorCore `QF_FP` (`NVFP4 E2M1 + UE4M3 -> F32 -> E2M1 .satfinite`, `FP8->F32` & 106b `F64` FMA):
+    {
+        var sink: u64 = 0;
+        // Baseline: Pure Tier-3 AIG bit-blasting of `K=2` `FP4 E2M1 -> F16 -> FP4 E2M1 (.satfinite)` FMA vs Mul+Add:
+        try out.flush();
+        const bb_tc_iters: usize = 2;
+        const t0_bb = Io.Clock.now(.awake, io);
+        for (0..bb_tc_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var fpb = lemma.FpBuilder.init(&bvb);
+            const a0 = try fpb.fpFresh(.fp4_e2m1);
+            const b0 = try fpb.fpFresh(.fp4_e2m1);
+            const a1 = try fpb.fpFresh(.fp4_e2m1);
+            const b1 = try fpb.fpFresh(.fp4_e2m1);
+            const ua0 = try fpb.fpCastRm(.{ .concrete = .rne }, a0, .f16);
+            const ub0 = try fpb.fpCastRm(.{ .concrete = .rne }, b0, .f16);
+            const ua1 = try fpb.fpCastRm(.{ .concrete = .rne }, a1, .f16);
+            const ub1 = try fpb.fpCastRm(.{ .concrete = .rne }, b1, .f16);
+            const zf16 = try lemma.FpBuilder.fpPosZero(.f16);
+            const fma0 = try fpb.fpFmaRm(.{ .concrete = .rne }, ua0, ub0, zf16);
+            const fma1 = try fpb.fpFmaRm(.{ .concrete = .rne }, ua1, ub1, fma0);
+            const p0 = try fpb.fpMulRm(.{ .concrete = .rne }, ua0, ub0);
+            const p1 = try fpb.fpMulRm(.{ .concrete = .rne }, ua1, ub1);
+            const tree = try fpb.fpAddRm(.{ .concrete = .rne }, p0, p1);
+            const out_l = try fpb.fpCastRmPolicy(.{ .concrete = .rne }, fma1, .fp4_e2m1, .satfinite);
+            const out_r = try fpb.fpCastRmPolicy(.{ .concrete = .rne }, tree, .fp4_e2m1, .satfinite);
+            const ok = try fpb.fpUlpLe(out_l, out_r, 0);
+            var sat_s = lemma.SatSolver.init(gpa);
+            defer sat_s.deinit();
+            try bvb.aig.assertTrue(&sat_s, lemma.bv.aigNot(ok));
+            const r = try sat_s.solve();
+            sink +%= @intFromBool(r == .unsat);
+        }
+        const t1_bb = Io.Clock.now(.awake, io);
+        const ns_bb_tc = nsPerOp(t0_bb, t1_bb, bb_tc_iters);
+        try printRow(out, "FP4 E2M1->F16 K=2 Dot 0-ULP (Bit-Blast)", bb_tc_iters, ns_bb_tc);
+
+        // Upgraded (`v1.5.0`): `fp_mixed.verifyTensorCoreDotUlp` (`K=32` `NVFP4 E2M1 + UE4M3 -> F32 -> E2M1 .satfinite`!):
+        const mix_tc_iters: usize = 200_000;
+        const t0_mt = Io.Clock.now(.awake, io);
+        for (0..mix_tc_iters) |it| {
+            const v = try lemma.fp_mixed.verifyTensorCoreDotUlp(gpa, .{
+                .k_lanes = @intCast(16 + (it & 15)),
+                .elem_fmt = .fp4_e2m1,
+                .acc_fmt = .f32,
+                .out_fmt = .fp4_e2m1,
+                .out_policy = .satfinite,
+                .scale_kind = .nvfp4_ue4m3,
+            }, 0);
+            sink +%= @intFromBool(v == .proved);
+        }
+        const t1_mt = Io.Clock.now(.awake, io);
+        const ns_mix_tc = nsPerOp(t0_mt, t1_mt, mix_tc_iters);
+        try printRow(out, "NVFP4 K=32 UE4M3->F32 Dot 0-ULP (v1.5 Mixed)", mix_tc_iters, ns_mix_tc);
+
+        // C99 `lemma_fp_check_mixed_ulp` on `FP8 E4M3FN -> F32` FMA vs Mul+Add (`FpAbsVal` + Lattice Theorem):
+        const ctx_fp = lemma.c_abi.lemma_new().?;
+        defer lemma.c_abi.lemma_free(ctx_fp);
+        _ = lemma.c_abi.lemma_assert_smtlib(
+            ctx_fp,
+            "(declare-const a Float8E4M3) (declare-const b Float8E4M3) (declare-const c Float32)",
+        );
+        const c99_fp_iters: usize = 20_000;
+        var worst_u: u64 = 0;
+        const t0_cf = Io.Clock.now(.awake, io);
+        for (0..c99_fp_iters) |_| {
+            const rc = lemma.c_abi.lemma_fp_check_mixed_ulp(
+                ctx_fp,
+                "(fp.fma RNE ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE b) c)",
+                "(fp.add RNE (fp.mul RNE ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE b)) c)",
+                0,
+                &worst_u,
+            );
+            sink +%= @as(u64, @intCast(rc)) +% worst_u;
+        }
+        const t1_cf = Io.Clock.now(.awake, io);
+        const ns_c99_fp = nsPerOp(t0_cf, t1_cf, c99_fp_iters);
+        try printRow(out, "C99 lemma_fp_check_mixed_ulp (FP8->F32 FMA)", c99_fp_iters, ns_c99_fp);
+
+        try out.print("  -> Mixed-Precision TensorCore Speedup: {d:.1}x (K=32 NVFP4 UE4M3 vs K=2 bit-blast!)\n", .{
+            ns_bb_tc / ns_mix_tc,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 64. `QF_ABV` 64-Buffer Symbolic TMA / CUDA-Graph Memory-Region Disjointness & Store Forwarding:
+    {
+        var sink: usize = 0;
+        var abv_base_body: std.ArrayList(u8) = .empty;
+        defer abv_base_body.deinit(gpa);
+        try abv_base_body.appendSlice(gpa,
+            \\(declare-const mem (Array (_ BitVec 64) (_ BitVec 32)))
+            \\(declare-const base (_ BitVec 64))
+            \\(declare-const idx (_ BitVec 64))
+            \\(assert (= (bvand base #x000000000000000f) #x0000000000000000))
+            \\(assert (bvult idx #x0000000000001000))
+        );
+        for (0..64) |k| {
+            var prev_b: [16]u8 = undefined;
+            const prev_nm = if (k == 0) "mem" else (std.fmt.bufPrint(&prev_b, "m{d}", .{k}) catch unreachable);
+            const ln = try std.fmt.allocPrint(
+                gpa,
+                "\n(declare-const m{d} (Array (_ BitVec 64) (_ BitVec 32)))\n(assert (= m{d} (store {s} (bvadd base (bvadd (bvshl idx #x0000000000000004) #x{x:0>16})) #x{x:0>8})))",
+                .{ k + 1, k + 1, prev_nm, k * 16, @as(u32, @intCast(k + 1)) },
+            );
+            defer gpa.free(ln);
+            try abv_base_body.appendSlice(gpa, ln);
+        }
+        try abv_base_body.appendSlice(gpa,
+            \\
+            \\(assert (not (= (select m64 (bvadd base #x0000000000000008)) (select mem (bvadd base #x0000000000000008)))))
+        );
+
+        var script_abv: std.ArrayList(u8) = .empty;
+        defer script_abv.deinit(gpa);
+        try script_abv.appendSlice(gpa, "(set-logic QF_ABV)\n(set-option :bv-word-prop true)\n");
+        try script_abv.appendSlice(gpa, abv_base_body.items);
+
+        try out.flush();
+        const row2_iters: usize = 30;
+        const t0_r2 = Io.Clock.now(.awake, io);
+        for (0..row2_iters) |_| {
+            var r = try lemma.Solver.init(gpa);
+            defer r.deinit();
+            r.smt.enable_abv_memory = false;
+            try r.assertSmtlib(script_abv.items);
+            const st = try r.checkSat();
+            sink +%= @intFromEnum(st);
+        }
+        const t1_r2 = Io.Clock.now(.awake, io);
+        const ns_row2 = nsPerOp(t0_r2, t1_r2, row2_iters);
+        try printRow(out, "QF_ABV 64-Store Aliasing VC (v1.4 RoW2)", row2_iters, ns_row2);
+
+        const abv15_iters: usize = 300;
+        const t0_a15 = Io.Clock.now(.awake, io);
+        for (0..abv15_iters) |_| {
+            var r = try lemma.Solver.init(gpa);
+            defer r.deinit();
+            r.smt.enable_abv_memory = true;
+            try r.assertSmtlib(script_abv.items);
+            const st = try r.checkSat();
+            sink +%= @intFromEnum(st);
+        }
+        const t1_a15 = Io.Clock.now(.awake, io);
+        const ns_abv15 = nsPerOp(t0_a15, t1_a15, abv15_iters);
+        try printRow(out, "QF_ABV 64-Store Aliasing VC (v1.5 AbvMemory)", abv15_iters, ns_abv15);
+
+        // Direct 64-Buffer `AbvMemoryArena.findPotentialOverlap` (all 2,016 pairs in O(N log N)!):
+        var bvp_m = lemma.BvPropSolver.init(gpa);
+        defer bvp_m.deinit();
+        const base_n = try bvp_m.bvVar(64);
+        const row_n = try bvp_m.bvVar(64);
+        try bvp_m.assertTrue(try bvp_m.bvUlt(row_n, try bvp_m.bvConst(1024, 64)));
+        const row_ptr = try bvp_m.bvAdd(base_n, try bvp_m.bvShl(row_n, try bvp_m.bvConst(14, 64)));
+        var regs64: [64]lemma.abv_memory.MemRegion = undefined;
+        for (0..64) |slot| {
+            const p = try bvp_m.bvAdd(row_ptr, try bvp_m.bvConst(@as(u128, slot) * 128, 64));
+            regs64[slot] = lemma.abv_memory.regionFromBvProp(&bvp_m, p, 128);
+        }
+        _ = try bvp_m.propagateFixpoint(4);
+
+        var mem_arena = lemma.abv_memory.AbvMemoryArena.init(gpa);
+        defer mem_arena.deinit();
+        for (regs64) |rg| _ = try mem_arena.addRegion(rg);
+
+        const arena_iters: usize = 50_000;
+        const t0_ar = Io.Clock.now(.awake, io);
+        for (0..arena_iters) |_| {
+            const ov = try mem_arena.findPotentialOverlap(&bvp_m);
+            sink +%= @intFromBool(ov == null);
+        }
+        const t1_ar = Io.Clock.now(.awake, io);
+        const ns_arena = nsPerOp(t0_ar, t1_ar, arena_iters);
+        try printRow(out, "AbvMemoryArena 64-Buffer (2,016 Pairs) Check", arena_iters, ns_arena);
+
+        try out.print("  -> 64-Store QF_ABV Forwarding Speedup: {d:.1}x (2,016-pair arena sweep: {d:.3} us!)\n", .{
+            ns_row2 / ns_abv15,
+            ns_arena / 1000.0,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 65. Exact Cooper / Gauss-Presburger / Loos-Weispfenning `LIA`/`LRA` Quantifier Elimination + Proofs:
+    {
+        try out.flush();
+        var sink: usize = 0;
+        // A. Pure Cooper (`enable_gauss_eq = false`, 4096-residue LCM projection) vs `v1.5` Gauss-Presburger + Cooper
+        //    on 4096B-strided TMA descriptor schedule `(exists ((k Int)) (and (= n (+ (* 4096 k) 128)) (>= k 0) (< k 256)))`:
+        const buildTmaQe = struct {
+            fn run(alloc: std.mem.Allocator, gauss: bool) !lemma.QeFormulaId {
+                var qa = try lemma.QeArena.init(alloc);
+                defer qa.deinit();
+                qa.enable_gauss_eq = gauss;
+                var vk = try lemma.qe.LinearExpr.singleVar(alloc, 0, 4096, 128);
+                defer vk.deinit(alloc);
+                var vn = try lemma.qe.LinearExpr.singleVar(alloc, 1, -1, 0);
+                defer vn.deinit(alloc);
+                var eq_e = try lemma.qe.LinearExpr.combine(alloc, vk, 1, vn, 1, 0);
+                defer eq_e.deinit(alloc);
+                const eq_f = try qa.mkLiaEq(eq_e);
+                const k_ge0 = try qa.mkLiaLeOwned(try lemma.qe.LinearExpr.singleVar(alloc, 0, -1, 0));
+                const k_lt256 = try qa.mkLiaLeOwned(try lemma.qe.LinearExpr.singleVar(alloc, 0, 1, -255));
+                const body = try qa.mkAnd(&.{ eq_f, k_ge0, k_lt256 });
+                const ex = try qa.mkExists(.int, &.{0}, body);
+                return qa.eliminateAll(ex);
+            }
+        }.run;
+
+        const pure_cooper_iters: usize = 40;
+        const t0_nq = Io.Clock.now(.awake, io);
+        for (0..pure_cooper_iters) |_| {
+            const qf_id = try buildTmaQe(gpa, false);
+            sink +%= qf_id;
+        }
+        const t1_nq = Io.Clock.now(.awake, io);
+        const ns_naive_qe = nsPerOp(t0_nq, t1_nq, pure_cooper_iters);
+        try printRow(out, "LIA 4096B TMA Stride QE (Pure Cooper)", pure_cooper_iters, ns_naive_qe);
+
+        const gauss_qe_iters: usize = 20_000;
+        const t0_vq = Io.Clock.now(.awake, io);
+        for (0..gauss_qe_iters) |_| {
+            const qf_id = try buildTmaQe(gpa, true);
+            sink +%= qf_id;
+        }
+        const t1_vq = Io.Clock.now(.awake, io);
+        const ns_v15_qe = nsPerOp(t0_vq, t1_vq, gauss_qe_iters);
+        try printRow(out, "LIA 4096B TMA Stride QE (v1.5 Gauss+Cooper)", gauss_qe_iters, ns_v15_qe);
+
+        // B. C99 `lemma_qe_lia` end-to-end SMT-LIB2 parse + QE + serialize throughput:
+        const ctx_qe = lemma.c_abi.lemma_new().?;
+        defer lemma.c_abi.lemma_free(ctx_qe);
+        const c99_qe_iters: usize = 10_000;
+        const t0_cq = Io.Clock.now(.awake, io);
+        for (0..c99_qe_iters) |_| {
+            const qf_s = lemma.c_abi.lemma_qe_lia(
+                ctx_qe,
+                "(exists ((k Int)) (and (= n (+ (* 4096 k) 128)) (>= k 0) (< k 256)))",
+            ).?;
+            sink +%= qf_s[0];
+        }
+        const t1_cq = Io.Clock.now(.awake, io);
+        const ns_c99_qe = nsPerOp(t0_cq, t1_cq, c99_qe_iters);
+        try printRow(out, "C99 lemma_qe_lia (4096B TMA Stride SMT-LIB2)", c99_qe_iters, ns_c99_qe);
+
+        // C. Quantified Frobenius `forall n >= 8. exists a,b >= 0. n = 3a + 5b` + `LMPRF005` + `Alethe` + `624L` `ProofChecker`:
+        const frob_pf_iters: usize = 500;
+        const t0_fp = Io.Clock.now(.awake, io);
+        for (0..frob_pf_iters) |_| {
+            var r = try lemma.Solver.initWithProofLog(gpa);
+            defer r.deinit();
+            try r.assertSmtlib(
+                \\(declare-const n Int)
+                \\(assert (>= n 8))
+                \\(assert (not (exists ((a Int) (b Int)) (and (>= a 0) (>= b 0) (= n (+ (* 3 a) (* 5 b)))))))
+            );
+            _ = try r.checkSat();
+            var b = try r.buildProof(gpa);
+            defer b.deinit();
+            const lm = try lemma.proof_io.serializeBinary(gpa, b.asProblem(), b.cert);
+            defer gpa.free(lm);
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(lm.ptr, lm.len));
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+        }
+        const t1_fp = Io.Clock.now(.awake, io);
+        const ns_frob_pf = nsPerOp(t0_fp, t1_fp, frob_pf_iters);
+        try printRow(out, "LIA Frobenius QE + LMPRF + Alethe + Verify", frob_pf_iters, ns_frob_pf);
+
+        try out.print("  -> Gauss-Presburger LIA QE Speedup:    {d:.1}x (C99 lemma_qe_lia: {d:.3} us; Frobenius+Proof: {d:.2} us!)\n", .{
+            ns_naive_qe / ns_v15_qe,
+            ns_c99_qe / 1000.0,
+            ns_frob_pf / 1000.0,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

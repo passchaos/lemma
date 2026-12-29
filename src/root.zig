@@ -17,12 +17,14 @@ pub const smtlib = @import("smtlib.zig");
 
 // Phase 3 QF_FP, Alive2 Rewrite Verifier, Quantifier E-Matching & Parallel Portfolio modules
 pub const fp = @import("fp.zig");
+pub const fp_mixed = @import("fp_mixed.zig");
 pub const alive = @import("alive.zig");
 pub const quant = @import("quant.zig");
 pub const portfolio = @import("portfolio.zig");
 
 // Phase 4 Arrays, Word-Level BV Opt / AIG Sweeping, MaxSMT/OMT & Nonlinear Arithmetic modules
 pub const arrays = @import("arrays.zig");
+pub const abv_memory = @import("abv_memory.zig");
 pub const bv_opt = @import("bv_opt.zig");
 pub const word_bv_opt = @import("word_bv_opt.zig");
 pub const omt = @import("omt.zig");
@@ -53,6 +55,7 @@ pub const c_abi = @import("c_abi.zig");
 
 // Phase 13 Sparse Column-Indexed Rational Simplex (`SparseTableau`)
 pub const simplex = @import("simplex.zig");
+pub const qe = @import("qe.zig");
 
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
@@ -83,6 +86,8 @@ pub const SmtSolver = smt.SmtSolver;
 pub const SmtLibRunner = smtlib.SmtLibRunner;
 pub const Solver = smtlib.SmtLibRunner;
 pub const SparseTableau = simplex.SparseTableau;
+pub const QeArena = qe.QeArena;
+pub const QeFormulaId = qe.QeFormulaId;
 pub const ModResidue = word_bv_opt.ModResidue;
 
 pub const FpFormat = fp.FpFormat;
@@ -94,6 +99,8 @@ pub const PortfolioSolver = portfolio.PortfolioSolver;
 pub const CubeAndConquerSolver = portfolio.CubeAndConquerSolver;
 
 pub const ArraySolver = arrays.ArraySolver;
+pub const AbvMemoryArena = abv_memory.AbvMemoryArena;
+pub const MemRegion = abv_memory.MemRegion;
 pub const WordBvOpt = bv_opt.WordBvOpt;
 pub const WordInfo = bv_opt.WordInfo;
 pub const MaxSmtOptimizer = omt.MaxSmtOptimizer;

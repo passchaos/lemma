@@ -1,5 +1,5 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI (`v1.1.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.2.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
  * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
  * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
@@ -40,7 +40,7 @@ typedef struct LemmaContext LemmaContext;
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string ("1.1.0"). */
+/* Returns static NUL-terminated library version string ("1.2.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */
@@ -57,6 +57,27 @@ int lemma_reset(LemmaContext *ctx);
 
 /* Sets parallel portfolio worker thread count (`threads >= 1`). */
 int lemma_set_threads(LemmaContext *ctx, uint32_t threads);
+
+/*
+ * Enables (`enable != 0`) or disables (`enable == 0`) word-level `BvPropSolver` routing for
+ * `1..64`-bit `QF_BV` / `QF_ABV` variables & arrays (`> 64`-bit up to `128`-bit always uses `BvPropSolver`).
+ */
+int lemma_set_bv_word_prop(LemmaContext *ctx, int enable);
+
+/*
+ * Runs incremental `BvPropSolver` known-bits + interval reduced-product propagation in the active
+ * `lemma_push` / `lemma_pop` scope and queries tight 64-bit bounds & tristate masks for `expr`.
+ * Returns `LEMMA_SAT` (`10`) when `expr` has a non-empty abstract domain (writing non-NULL outputs),
+ * `LEMMA_UNSAT` (`20`) if the active scope is already contradictory (`bottom`), or negative `LEMMA_ERR_*`.
+ */
+int lemma_bv_query_bounds64(
+    LemmaContext *ctx,
+    const char *expr,
+    uint64_t *out_umin,
+    uint64_t *out_umax,
+    uint64_t *out_known_zero,
+    uint64_t *out_known_one
+);
 
 /*
  * Incremental scope management (`O(1)` activation-literal push/pop, zero re-parsing).

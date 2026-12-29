@@ -33,6 +33,7 @@ const cli = @import("cli_runner.zig");
 const bv_prop = @import("bv_prop.zig");
 const nlsat = @import("nlsat.zig");
 const c_abi = @import("c_abi.zig");
+const poly_mod = @import("poly.zig");
 
 const ExprArena = expr.ExprArena;
 const Interval = analyzer_mod.Interval;
@@ -4238,7 +4239,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.1.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.2.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4699,7 +4700,7 @@ test "v1.0 oom: incremental c_abi, hybrid qf_fp & nlsat preprocessing exhaustive
 test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NRA subprocess" {
     const gpa = testing.allocator;
 
-    // 1. Verify `--version` reports `lemma 1.1.0`:
+    // 1. Verify `--version` reports `lemma 1.2.0`:
     {
         const rv = try std.process.run(gpa, testing.io, .{
             .argv = &.{ "./zig-out/bin/lemma", "--version" },
@@ -4707,7 +4708,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.1.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.2.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5217,4 +5218,449 @@ test "v1.1 cli: lemma 1.1.0 trimmed Alethe/LMPRF005 proof roundtrip & QF_SLIA re
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         try testing.expectEqualStrings("unsat\n", r.stdout);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 12 (`v1.2.0`): `QF_BV` Reduced-Product Div/Rem/Signed & TMA XOR Swizzle,
+// Bounded Buchberger/Gröbner Ideal Reduction + Incremental Sub-Box `NLSAT`,
+// and Fingerprint + Compiled Code-Tree E-Matching + Quantified Array Range Proofs
+// ---------------------------------------------------------------------------
+
+test "v1.2 bv_prop: Warren reduced product (&, |, ^, ashr, udiv, urem, sdiv, srem, smod), TMA swizzle XOR & C99 bounds" {
+    const gpa = testing.allocator;
+
+    // 1. Exhaustive soundness check of 4-bit reduced-product transfer functions across ALL `[lo, hi]` + tristate masks:
+    const w: u8 = 4;
+    const mask4: u128 = 0xf;
+    for (0..16) |lo_a| {
+        for (lo_a..16) |hi_a| {
+            var da = bv_prop.BvAbsVal.top(w);
+            da.umin = lo_a;
+            da.umax = hi_a;
+            da = da.normalize();
+            if (da.empty) continue;
+
+            for (0..16) |lo_b| {
+                for (lo_b..16) |hi_b| {
+                    var db = bv_prop.BvAbsVal.top(w);
+                    db.umin = lo_b;
+                    db.umax = hi_b;
+                    db = db.normalize();
+                    if (db.empty) continue;
+
+                    const r_and = bv_prop.BvAbsVal.evalAnd(da, db);
+                    const r_or = bv_prop.BvAbsVal.evalOr(da, db);
+                    const r_xor = bv_prop.BvAbsVal.evalXor(da, db);
+                    const r_udiv = bv_prop.BvAbsVal.evalUdiv(da, db);
+                    const r_urem = bv_prop.BvAbsVal.evalUrem(da, db);
+                    const r_sdiv = bv_prop.BvAbsVal.evalSdiv(da, db);
+                    const r_srem = bv_prop.BvAbsVal.evalSrem(da, db);
+                    const r_ashr = bv_prop.BvAbsVal.evalAshr(da, db);
+
+                    for (lo_a..hi_a + 1) |va| {
+                        for (lo_b..hi_b + 1) |vb| {
+                            try testing.expect(!r_and.meet(bv_prop.BvAbsVal.constant(w, va & vb)).isEmpty());
+                            try testing.expect(!r_or.meet(bv_prop.BvAbsVal.constant(w, va | vb)).isEmpty());
+                            try testing.expect(!r_xor.meet(bv_prop.BvAbsVal.constant(w, va ^ vb)).isEmpty());
+                            const ud: u128 = if (vb == 0) mask4 else (va / vb) & mask4;
+                            const ur: u128 = if (vb == 0) va else (va % vb) & mask4;
+                            try testing.expect(!r_udiv.meet(bv_prop.BvAbsVal.constant(w, ud)).isEmpty());
+                            try testing.expect(!r_urem.meet(bv_prop.BvAbsVal.constant(w, ur)).isEmpty());
+                            try testing.expect(!r_sdiv.meet(bv_prop.BvAbsVal.constant(w, bv_prop.sdivConst128(w, va, vb))).isEmpty());
+                            try testing.expect(!r_srem.meet(bv_prop.BvAbsVal.constant(w, bv_prop.sremConst128(w, va, vb))).isEmpty());
+                            const sa = bv_prop.sext128(va, w);
+                            const ash: u128 = if (vb >= w) (if (sa < 0) mask4 else 0) else bv_prop.fromSigned128(sa >> @intCast(vb), w);
+                            try testing.expect(!r_ashr.meet(bv_prop.BvAbsVal.constant(w, ash)).isEmpty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 128-bit GPU TMA swizzle XOR identity + power-of-2 mod/div + signed `sdiv`/`srem`/`smod` in `BvPropSolver`:
+    {
+        var s = bv_prop.BvPropSolver.init(gpa);
+        defer s.deinit();
+        const row = try s.bvVar(128);
+        const col = try s.bvVar(128);
+        const c16 = try s.bvConst(16, 128);
+        const c128 = try s.bvConst(128, 128);
+        const c3 = try s.bvConst(3, 128);
+
+        try s.assertTrue(try s.bvUlt(row, c16));
+        try s.assertTrue(try s.bvUlt(col, c128));
+
+        // Swizzled bank `(row ^ (col >>u 3))` is strictly `< 16` without bit-blasting!
+        const swiz = try s.bvXor(row, try s.bvLshr(col, c3));
+        try s.push();
+        try s.assertTrue(try s.bvUge(swiz, c16));
+        try testing.expectEqual(bv_prop.BvPropResult.unsat, try s.solve());
+        s.pop();
+
+        // Signed 64-bit `sdiv` / `srem` / `smod` edge-case identity (`-7 sdiv 3 == -2`, `-7 srem 3 == -1`, `-7 smod 3 == 2`):
+        const x64 = try s.bvVar(64);
+        const neg7 = try s.bvConst(@as(u64, @bitCast(@as(i64, -7))), 64);
+        const pos3 = try s.bvConst(3, 64);
+        try s.assertTrue(try s.bvEq(x64, neg7));
+        const q = try s.bvSdiv(x64, pos3);
+        const r = try s.bvSrem(x64, pos3);
+        const m = try s.bvSmod(x64, pos3);
+        _ = try s.propagateFixpoint(16);
+        try testing.expectEqual(@as(?u128, @as(u64, @bitCast(@as(i64, -2)))), s.domains.items[q].isConst());
+        try testing.expectEqual(@as(?u128, @as(u64, @bitCast(@as(i64, -1)))), s.domains.items[r].isConst());
+        try testing.expectEqual(@as(?u128, 2), s.domains.items[m].isConst());
+    }
+
+    // 3. `SmtLibRunner` `:bv-word-prop` + `QF_ABV` `(_ map bvxor)` + C99 `lemma_bv_query_bounds64`:
+    {
+        const script =
+            \\(set-logic QF_ABV)
+            \\(set-option :bv-word-prop true)
+            \\(declare-const a (Array (_ BitVec 64) (_ BitVec 64)))
+            \\(declare-const mask (Array (_ BitVec 64) (_ BitVec 64)))
+            \\(declare-const out (Array (_ BitVec 64) (_ BitVec 64)))
+            \\(declare-const idx (_ BitVec 64))
+            \\(assert (= mask ((as const (Array (_ BitVec 64) (_ BitVec 64))) #x00000000000000ff)))
+            \\(assert (= out ((_ map bvxor) ((_ map bvxor) a mask) mask)))
+            \\(assert (distinct (select out idx) (select a idx)))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+    {
+        const ctx = c_abi.lemma_new() orelse return error.OutOfMemory;
+        defer c_abi.lemma_free(ctx);
+        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_bv_word_prop(ctx, 1));
+        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x (_ BitVec 64))"));
+        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(bvsge x #xfffffffffffffff6)")); // x >= -10
+        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(bvsle x #xfffffffffffffffc)")); // x <= -4
+        var umin: u64 = 0;
+        var umax: u64 = 0;
+        var kz: u64 = 0;
+        var ko: u64 = 0;
+        // `x sdiv -2` for `x in [-10, -4]` lies in `[2, 5]`!
+        try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_bv_query_bounds64(ctx, "(bvsdiv x #xfffffffffffffffe)", &umin, &umax, &kz, &ko));
+        try testing.expect(umin >= 2 and umax <= 5);
+    }
+}
+
+test "v1.2 poly & nlsat: Buchberger Gröbner ideal reduction, 8D robotics kinematics, incremental push/pop & sub-box cache" {
+    const gpa = testing.allocator;
+
+    // 1. Direct `poly_mod.zig` Buchberger S-polynomial reduction:
+    // Circle intersection `x^2 + y^2 - 25 == 0` and `(x - 3)^2 + (y - 4)^2 == x^2 + y^2 - 6x - 8y + 25 == 0`
+    // yields linear radical chord `6x + 8y - 50 == 0` (`x + 4/3 y - 25/3 == 0`)!
+    {
+        var x = try poly_mod.MultiPoly.variable(gpa, 0);
+        defer x.deinit(gpa);
+        var y = try poly_mod.MultiPoly.variable(gpa, 1);
+        defer y.deinit(gpa);
+        var x2 = try poly_mod.MultiPoly.mul(gpa, x, x);
+        defer x2.deinit(gpa);
+        var y2 = try poly_mod.MultiPoly.mul(gpa, y, y);
+        defer y2.deinit(gpa);
+        var r2 = try poly_mod.MultiPoly.add(gpa, x2, y2);
+        defer r2.deinit(gpa);
+        var c25 = try poly_mod.MultiPoly.constant(gpa, -25.0);
+        defer c25.deinit(gpa);
+        var eq1 = try poly_mod.MultiPoly.add(gpa, r2, c25);
+        defer eq1.deinit(gpa);
+
+        var xm3_c = try poly_mod.MultiPoly.constant(gpa, -3.0);
+        defer xm3_c.deinit(gpa);
+        var xm3 = try poly_mod.MultiPoly.add(gpa, x, xm3_c);
+        defer xm3.deinit(gpa);
+        var xm3_sq = try poly_mod.MultiPoly.mul(gpa, xm3, xm3);
+        defer xm3_sq.deinit(gpa);
+
+        var ym4_c = try poly_mod.MultiPoly.constant(gpa, -4.0);
+        defer ym4_c.deinit(gpa);
+        var ym4 = try poly_mod.MultiPoly.add(gpa, y, ym4_c);
+        defer ym4.deinit(gpa);
+        var ym4_sq = try poly_mod.MultiPoly.mul(gpa, ym4, ym4);
+        defer ym4_sq.deinit(gpa);
+
+        var eq2 = try poly_mod.MultiPoly.add(gpa, xm3_sq, ym4_sq);
+        defer eq2.deinit(gpa);
+
+        var gb = try poly_mod.computeBoundedGroebnerBasis(gpa, &.{ eq1, eq2 }, .grlex, .{});
+        defer gb.deinit(gpa);
+        try testing.expect(gb == .basis);
+        var has_linear = false;
+        for (gb.basis.polys) |bp| {
+            if (bp.maxTotalDegree() == 1) {
+                has_linear = true;
+                try testing.expect(@abs(bp.evalFull(&.{ 3.0, 4.0 })) <= 1e-9);
+            }
+        }
+        try testing.expect(has_linear);
+    }
+
+    // 2. 8-variable coupled robotics link kinematics + Coulomb friction cone via `SmtLibRunner` + incremental `NlsatSolver`:
+    {
+        const kin_unsat =
+            \\(set-logic QF_NRA)
+            \\(declare-const x1 Real) (declare-const y1 Real)
+            \\(declare-const x2 Real) (declare-const y2 Real)
+            \\(declare-const fx Real) (declare-const fy Real)
+            \\(declare-const fn_ Real) (declare-const tau Real)
+            \\(assert (= (+ (* x1 x1) (* y1 y1)) 25.0))
+            \\(assert (= x2 (+ x1 2.0)))
+            \\(assert (= y2 (- y1 1.0)))
+            \\(assert (= fx (* 2.0 x1)))
+            \\(assert (= fy (* 2.0 y1)))
+            \\(assert (= fn_ 9.0))
+            \\(assert (= tau (- (* x2 fy) (* y2 fx))))
+            \\(assert (<= (+ (* fx fx) (* fy fy)) (* 1.0 (* fn_ fn_))))
+            \\(check-sat)
+        ;
+        // `fx^2 + fy^2 = 4*(x1^2 + y1^2) = 100 > 81 = fn_^2` -> collapsed by Gröbner ideal reduction to instant UNSAT!
+        const out_u = try smtlib.SmtLibRunner.runToString(gpa, kin_unsat);
+        defer gpa.free(out_u);
+        try testing.expectEqualStrings("unsat\n", out_u);
+    }
+
+    // 3. Incremental `NlsatSolver` `push()` / `pop()` / `solveAssuming()` + `QF_NIA` real-relaxation Gröbner refutation:
+    {
+        var cad = nlsat.NlsatSolver.init(gpa);
+        defer cad.deinit();
+        const vx = try cad.newVar();
+        const vy = try cad.newVar();
+        var px = try poly_mod.MultiPoly.variable(gpa, vx);
+        defer px.deinit(gpa);
+        var py = try poly_mod.MultiPoly.variable(gpa, vy);
+        defer py.deinit(gpa);
+        var px2 = try poly_mod.MultiPoly.mul(gpa, px, px);
+        defer px2.deinit(gpa);
+        var py2 = try poly_mod.MultiPoly.mul(gpa, py, py);
+        defer py2.deinit(gpa);
+        var sum_sq = try poly_mod.MultiPoly.add(gpa, px2, py2);
+        defer sum_sq.deinit(gpa);
+        var neg1 = try poly_mod.MultiPoly.constant(gpa, -1.0);
+        defer neg1.deinit(gpa);
+        var unit_disk = try poly_mod.MultiPoly.add(gpa, sum_sq, neg1);
+        defer unit_disk.deinit(gpa);
+        try cad.assertPoly(unit_disk, .le); // x^2 + y^2 <= 1
+
+        cad.push();
+        var c_two = try poly_mod.MultiPoly.constant(gpa, -2.0);
+        defer c_two.deinit(gpa);
+        var x_ge_2 = try poly_mod.MultiPoly.add(gpa, px, c_two);
+        defer x_ge_2.deinit(gpa);
+        try cad.assertPoly(x_ge_2, .ge); // x >= 2 => UNSAT
+        var r1 = try cad.solve();
+        defer r1.deinit(gpa);
+        try testing.expect(r1 == .unsat);
+        cad.pop(1);
+
+        var r2 = try cad.solve();
+        defer r2.deinit(gpa);
+        try testing.expect(r2 == .sat);
+        try testing.expect(r2.sat[0] * r2.sat[0] + r2.sat[1] * r2.sat[1] <= 1.0 + 1e-6);
+
+        // `QF_NIA` inconsistent quadratic equalities over `[-500, 500]^3`: `x^2 + y^2 == 10`, `y^2 + z^2 == 14`, `x^2 - z^2 == 1` (`10 - 14 == -4 != 1`)!
+        var ns = nia.NiaSolver.init(gpa);
+        defer ns.deinit();
+        const ix = try ns.addVar(-500, 500);
+        const iy = try ns.addVar(-500, 500);
+        const iz = try ns.addVar(-500, 500);
+        const sx = try ns.addProduct(ix, ix);
+        const sy = try ns.addProduct(iy, iy);
+        const sz = try ns.addProduct(iz, iz);
+        try ns.addEq(&.{ .{ .var_id = sx, .coeff = 1 }, .{ .var_id = sy, .coeff = 1 } }, 10);
+        try ns.addEq(&.{ .{ .var_id = sy, .coeff = 1 }, .{ .var_id = sz, .coeff = 1 } }, 14);
+        try ns.addEq(&.{ .{ .var_id = sx, .coeff = 1 }, .{ .var_id = sz, .coeff = -1 } }, 1);
+        var nres = try ns.solve();
+        defer nres.deinit();
+        try testing.expect(nres == .unsat);
+    }
+}
+
+test "v1.2 quant & arrays: Code-Tree + Inverted-Join E-matching equivalence & quantified const-array/map range invariants" {
+    const gpa = testing.allocator;
+
+    // 1. Exact equivalence between `enable_code_tree = true` and `enable_code_tree = false` on 3-way multi-triggers & shared single triggers:
+    for ([_]bool{ false, true }) |use_ct| {
+        var s = try smt.SmtSolver.init(gpa);
+        defer s.deinit();
+        s.quant.enable_code_tree = use_ct;
+
+        const f_sym = s.newFuncSymbol();
+        const g_sym = s.newFuncSymbol();
+        const h_sym = s.newFuncSymbol();
+        const p_sym = s.newFuncSymbol();
+        const t_true = try s.mkEufConst(s.newFuncSymbol());
+
+        // Populate 64 decoy chains + 1 matching 3-hop chain `f(a, b), g(b, c), h(c, d)`:
+        const a = try s.mkEufConst(s.newFuncSymbol());
+        const b = try s.mkEufConst(s.newFuncSymbol());
+        const c = try s.mkEufConst(s.newFuncSymbol());
+        const d = try s.mkEufConst(s.newFuncSymbol());
+        for (0..64) |_| {
+            const u = try s.mkEufConst(s.newFuncSymbol());
+            const v = try s.mkEufConst(s.newFuncSymbol());
+            _ = try s.mkEufApp(f_sym, &.{ u, v });
+            _ = try s.mkEufApp(g_sym, &.{ v, u });
+        }
+        _ = try s.mkEufApp(f_sym, &.{ a, b });
+        _ = try s.mkEufApp(g_sym, &.{ b, c });
+        _ = try s.mkEufApp(h_sym, &.{ c, d });
+
+        // `forall x,y,z,w: (:pattern ((f x y) (g y z) (h z w))) => p(x, w) == t_true`
+        const guard = try s.newBoolVar();
+        try s.assertLit(guard);
+        const bx = try s.quant.mkBVar(0);
+        const by = try s.quant.mkBVar(1);
+        const bz = try s.quant.mkBVar(2);
+        const bw = try s.quant.mkBVar(3);
+        const tf = try s.quant.mkPatApp(f_sym, &.{ bx, by });
+        const tg = try s.quant.mkPatApp(g_sym, &.{ by, bz });
+        const th = try s.quant.mkPatApp(h_sym, &.{ bz, bw });
+        const body_lhs = try s.quant.mkPatApp(p_sym, &.{ bx, bw });
+        const body_eq = try s.quant.mkFEq(body_lhs, try s.quant.mkGround(t_true));
+        try s.quant.addAxiom(guard, 4, &.{ tf, tg, th }, body_eq);
+
+        const pad = try s.mkEufApp(p_sym, &.{ a, d });
+        try s.assertLit(sat.neg(try s.mkEufEq(pad, t_true)));
+        try testing.expectEqual(smt.SolveResult.unsat, try s.checkSat());
+    }
+
+    // 2. Quantified Array Range Invariants (`forall i. lo <= i < hi => a[i] != b[i]`) with `const-array`, `map`, & symbolic `store` at `10^12`:
+    {
+        // 2a. Symbolic write hazard at `k in [0, 10^12)` caught in 1 symbolic range-critical instantiation!
+        const hazard_script =
+            \\(declare-const a (Array Int Int))
+            \\(declare-const b (Array Int Int))
+            \\(declare-const k Int)
+            \\(assert (= a ((_ map +) ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 5))))
+            \\(assert (= b (store ((as const (Array Int Int)) 0) k 15)))
+            \\(assert (and (<= 0 k) (< k 1000000000000)))
+            \\(assert (forall ((i Int)) (=> (and (<= 0 i) (< i 1000000000000)) (not (= (select a i) (select b i))))))
+            \\(check-sat)
+        ;
+        const out_h = try smtlib.SmtLibRunner.runToString(gpa, hazard_script);
+        defer gpa.free(out_h);
+        try testing.expectEqualStrings("unsat\n", out_h);
+
+        // 2b. Zero-aliasing GPU tensor tile schedule (`k >= 10^12` outside `[0, 10^12)`) proved `SAT` via piecewise Array MBQI!
+        const safe_script =
+            \\(declare-const a (Array Int Int))
+            \\(declare-const b (Array Int Int))
+            \\(declare-const k Int)
+            \\(assert (= a ((_ map +) ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 5))))
+            \\(assert (= b (store ((as const (Array Int Int)) 0) k 15)))
+            \\(assert (>= k 1000000000000))
+            \\(assert (forall ((i Int)) (=> (and (<= 0 i) (< i 1000000000000)) (not (= (select a i) (select b i))))))
+            \\(check-sat)
+        ;
+        const out_s = try smtlib.SmtLibRunner.runToString(gpa, safe_script);
+        defer gpa.free(out_s);
+        try testing.expectEqualStrings("sat\n", out_s);
+    }
+}
+
+test "v1.2 oom: BvProp reduced product, Buchberger Gröbner NLSAT, and Code-Tree quantified array range exhaustive OOM safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. `BvPropSolver` sdiv/srem + TMA swizzle XOR + SMT-LIB2 `:bv-word-prop`:
+            {
+                const bv_script =
+                    \\(set-logic QF_BV)
+                    \\(set-option :bv-word-prop true)
+                    \\(declare-const r (_ BitVec 64))
+                    \\(declare-const c (_ BitVec 64))
+                    \\(assert (bvult r #x0000000000000008))
+                    \\(assert (bvult c #x0000000000000040))
+                    \\(assert (bvuge (bvxor r (bvlshr c #x0000000000000003)) #x0000000000000008))
+                    \\(check-sat)
+                ;
+                var runner = try smtlib.SmtLibRunner.init(allocator);
+                defer runner.deinit();
+                const out = try runner.execToString(bv_script);
+                defer allocator.free(out);
+                try testing.expectEqualStrings("unsat\n", out);
+            }
+
+            // 2. `poly_mod.zig` Buchberger Gröbner basis + incremental `NlsatSolver` (`push`/`pop`):
+            {
+                var cad = nlsat.NlsatSolver.init(allocator);
+                defer cad.deinit();
+                const x = try cad.newVar();
+                const y = try cad.newVar();
+                var px = try poly_mod.MultiPoly.variable(allocator, x);
+                defer px.deinit(allocator);
+                var py = try poly_mod.MultiPoly.variable(allocator, y);
+                defer py.deinit(allocator);
+                var xy = try poly_mod.MultiPoly.mul(allocator, px, py);
+                defer xy.deinit(allocator);
+                var neg1 = try poly_mod.MultiPoly.constant(allocator, -1.0);
+                defer neg1.deinit(allocator);
+                var pos1 = try poly_mod.MultiPoly.constant(allocator, 1.0);
+                defer pos1.deinit(allocator);
+                var eq1 = try poly_mod.MultiPoly.add(allocator, xy, neg1);
+                defer eq1.deinit(allocator);
+                var eq2 = try poly_mod.MultiPoly.add(allocator, xy, pos1);
+                defer eq2.deinit(allocator);
+
+                try cad.assertPoly(eq1, .eq);
+                cad.push();
+                try cad.assertPoly(eq2, .eq);
+                var r_u = try cad.solve();
+                defer r_u.deinit(allocator);
+                try testing.expect(r_u == .unsat);
+                cad.pop(1);
+            }
+
+            // 3. Code-Tree E-matching + `(_ map +)` + quantified range invariant:
+            {
+                const q_script =
+                    \\(declare-const a (Array Int Int))
+                    \\(declare-const b (Array Int Int))
+                    \\(assert (= a ((as const (Array Int Int)) 4)))
+                    \\(assert (= b ((_ map +) a ((as const (Array Int Int)) 2))))
+                    \\(assert (forall ((i Int)) (=> (and (<= 0 i) (< i 64)) (not (= (select a i) (select b i))))))
+                    \\(check-sat)
+                ;
+                const out = try smtlib.SmtLibRunner.runToString(allocator, q_script);
+                defer allocator.free(out);
+                try testing.expectEqualStrings("sat\n", out);
+            }
+        }
+    }.run, .{});
+}
+
+test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified array map subprocess" {
+    const gpa = testing.allocator;
+
+    const r_ver = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--version" },
+    });
+    defer gpa.free(r_ver.stdout);
+    defer gpa.free(r_ver.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.2.0"));
+
+    const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
+    const smt_content =
+        \\(set-option :bv-word-prop true)
+        \\(declare-const row (_ BitVec 64))
+        \\(declare-const col (_ BitVec 64))
+        \\(assert (bvult row #x0000000000000010))
+        \\(assert (bvult col #x0000000000000080))
+        \\(assert (bvuge (bvxor row (bvlshr col #x0000000000000003)) #x0000000000000010))
+        \\(check-sat)
+    ;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+    defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+
+    const r_run = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", smt_path },
+    });
+    defer gpa.free(r_run.stdout);
+    defer gpa.free(r_run.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_run.term);
+    try testing.expectEqualStrings("unsat\n", r_run.stdout);
 }

@@ -5,6 +5,7 @@ const euf_mod = @import("euf.zig");
 const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const expr = @import("expr.zig");
+const arrays_mod = @import("arrays.zig");
 
 pub const TermId = euf_mod.TermId;
 pub const MbqiError = sat.Error || bv_mod.BvError || error{ Overflow, UnsupportedExpr, ResourceLimit, InvalidConstraint };
@@ -98,6 +99,13 @@ pub const MbqiTerm = union(enum) {
     bv_ult: struct { lhs: MbqiTermId, rhs: MbqiTermId },
     ite: struct { cond: MbqiTermId, t: MbqiTermId, e: MbqiTermId, sort: MbqiSort },
     uf_app: struct { func_id: u32, ret_sort: MbqiSort, args_offset: u32, args_len: u32 },
+    array_select: struct {
+        sort_id: arrays_mod.ArraySortId,
+        arr_term: TermId,
+        idx: MbqiTermId,
+        idx_sort: MbqiSort,
+        elem_sort: MbqiSort,
+    },
 
     eq: struct { lhs: MbqiTermId, rhs: MbqiTermId, sort: MbqiSort },
     neq: struct { lhs: MbqiTermId, rhs: MbqiTermId, sort: MbqiSort },
@@ -777,6 +785,10 @@ pub const MbqiEngine = struct {
                 }
                 return fi.else_val;
             },
+            .array_select => |asel| {
+                const idx_val = self.evalConcreteTerm(parent_smt, sat_solver, asel.idx, env) orelse return null;
+                return self.evalGroundArrayConcrete(parent_smt, sat_solver, asel.sort_id, asel.arr_term, idx_val, asel.idx_sort, asel.elem_sort, 0);
+            },
             .eq => |e| {
                 const a = self.evalConcreteTerm(parent_smt, sat_solver, e.lhs, env) orelse return null;
                 const b = self.evalConcreteTerm(parent_smt, sat_solver, e.rhs, env) orelse return null;
@@ -1065,6 +1077,11 @@ pub const MbqiEngine = struct {
                     }
                 }
                 return acc;
+            },
+            .array_select => |asel| {
+                var idx_ev = try self.evalInSubSolver(sub, parent_smt, sat_solver, asel.idx, sk_evals);
+                defer idx_ev.deinit(self.allocator);
+                return self.evalGroundArrayInSub(sub, parent_smt, sat_solver, asel.sort_id, asel.arr_term, &idx_ev, asel.idx_sort, asel.elem_sort, 0);
             },
             .eq => |e| return .{ .bool_ = try self.subEvalPairEq(sub, parent_smt, sat_solver, e.lhs, e.rhs, sk_evals) },
             .neq => |e| return .{ .bool_ = sat.neg(try self.subEvalPairEq(sub, parent_smt, sat_solver, e.lhs, e.rhs, sk_evals)) },
@@ -1420,6 +1437,60 @@ pub const MbqiEngine = struct {
                     },
                 };
             },
+            .array_select => |asel| {
+                var idx_ev = try self.instantiateWithParentEvals(parent_smt, asel.idx, ws);
+                defer idx_ev.deinit(self.allocator);
+                const info = parent_smt.arrays.sortInfo(asel.sort_id);
+                const idx_term: TermId = if (info.spec.idx_kind == .bv_prop) blk_bvp: {
+                    if (idx_ev == .bv) {
+                        var cv: ?u64 = 0;
+                        for (0..idx_ev.bv.width) |bi| {
+                            const bit_l = idx_ev.bv.bits[bi];
+                            if (bit_l == bv_mod.aig_true) {
+                                cv.? |= (@as(u64, 1) << @intCast(bi));
+                            } else if (bit_l != bv_mod.aig_false) {
+                                cv = null;
+                                break;
+                            }
+                        }
+                        if (cv) |const_u| {
+                            const pnode = parent_smt.bv_prop.bvConst(const_u, idx_ev.bv.width) catch return error.OutOfMemory;
+                            break :blk_bvp try parent_smt.internSharedBvPropTerm(idx_ev.bv.width, pnode);
+                        }
+                    }
+                    break :blk_bvp try self.parentEvalToEufTerm(parent_smt, &idx_ev, asel.idx_sort);
+                } else try self.parentEvalToEufTerm(parent_smt, &idx_ev, asel.idx_sort);
+
+                const sel_term = try parent_smt.mkSelect(asel.sort_id, asel.arr_term, idx_term);
+                return switch (asel.elem_sort) {
+                    .uninterpreted => |sid| blk: {
+                        try self.registerUfSortTerm(sid, sel_term);
+                        break :blk .{ .uf = .{ .sort_id = sid, .term = sel_term } };
+                    },
+                    .bool_ => blk: {
+                        const v = try parent_smt.newBoolVar();
+                        break :blk .{ .bool_ = v };
+                    },
+                    .int => blk: {
+                        const lv = if (parent_smt.euf_to_lia_var.get(sel_term)) |ex| ex else fresh: {
+                            const nv = try parent_smt.newIntVar();
+                            try parent_smt.registerSharedIntTerm(sel_term, nv);
+                            break :fresh nv;
+                        };
+                        var tl: std.ArrayList(lia_mod.Term) = .empty;
+                        try tl.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                        break :blk .{ .int = .{ .terms = tl, .constant = 0, .euf_term = sel_term } };
+                    },
+                    .bv => |w| blk: {
+                        const bval = if (parent_smt.getSharedBvVal(sel_term)) |ex| ex else fresh: {
+                            const nb = try parent_smt.bv.bvFresh(w);
+                            try parent_smt.registerSharedBvTerm(sel_term, nb);
+                            break :fresh nb;
+                        };
+                        break :blk .{ .bv = bval };
+                    },
+                };
+            },
             .eq => |e| return .{ .bool_ = try self.parentPairEq(parent_smt, e.lhs, e.rhs, e.sort, ws) },
             .neq => |e| return .{ .bool_ = sat.neg(try self.parentPairEq(parent_smt, e.lhs, e.rhs, e.sort, ws)) },
             .int_le => |e| {
@@ -1465,6 +1536,293 @@ pub const MbqiEngine = struct {
                 return .{ .bool_ = try parent_smt.mkOr(sat.neg(a.bool_), b.bool_) };
             },
         }
+    }
+
+    fn elemSpecToMbqiSort(kind: arrays_mod.ArrayElemKind, param: u32) MbqiSort {
+        return switch (kind) {
+            .uf => .{ .uninterpreted = param },
+            .int => .int,
+            .bv, .bv_prop => .{ .bv = @intCast(param) },
+        };
+    }
+
+    fn applyMapOpConcrete(self: *const MbqiEngine, op: arrays_mod.MapArrayOp, elem_sort: MbqiSort, v0: MbqiVal, v1_opt: ?MbqiVal) ?MbqiVal {
+        switch (op) {
+            .int_neg => return .{ .int = expr.checkedSub(0, v0.int) orelse return null },
+            .int_add => return .{ .int = expr.checkedAdd(v0.int, v1_opt.?.int) orelse return null },
+            .int_sub => return .{ .int = expr.checkedSub(v0.int, v1_opt.?.int) orelse return null },
+            .bv_not => {
+                const m = bv_mod.widthMask(v0.bv.width);
+                return .{ .bv = .{ .width = v0.bv.width, .val = (~v0.bv.val) & m } };
+            },
+            .bv_neg => {
+                const m = bv_mod.widthMask(v0.bv.width);
+                return .{ .bv = .{ .width = v0.bv.width, .val = (0 -% v0.bv.val) & m } };
+            },
+            .bv_and => return .{ .bv = .{ .width = v0.bv.width, .val = v0.bv.val & v1_opt.?.bv.val } },
+            .bv_or => return .{ .bv = .{ .width = v0.bv.width, .val = v0.bv.val | v1_opt.?.bv.val } },
+            .bv_xor => return .{ .bv = .{ .width = v0.bv.width, .val = v0.bv.val ^ v1_opt.?.bv.val } },
+            .bv_add => {
+                const m = bv_mod.widthMask(v0.bv.width);
+                return .{ .bv = .{ .width = v0.bv.width, .val = (v0.bv.val +% v1_opt.?.bv.val) & m } };
+            },
+            .bv_sub => {
+                const m = bv_mod.widthMask(v0.bv.width);
+                return .{ .bv = .{ .width = v0.bv.width, .val = (v0.bv.val -% v1_opt.?.bv.val) & m } };
+            },
+            .bv_mul => {
+                const m = bv_mod.widthMask(v0.bv.width);
+                return .{ .bv = .{ .width = v0.bv.width, .val = (v0.bv.val *% v1_opt.?.bv.val) & m } };
+            },
+            .uf_func => |fid| {
+                const fi = self.getFuncInterp(fid) orelse return MbqiVal.defaultForSort(elem_sort);
+                if (v1_opt) |v1| {
+                    const pair = [2]MbqiVal{ v0, v1 };
+                    for (fi.entries) |ent| if (valsEql(ent.args, &pair)) return ent.res;
+                } else {
+                    const single = [1]MbqiVal{v0};
+                    for (fi.entries) |ent| if (valsEql(ent.args, &single)) return ent.res;
+                    if (fi.else_slope != 0 and v0 == .int) {
+                        const prod = expr.checkedMul(fi.else_slope, v0.int) orelse return null;
+                        return .{ .int = expr.checkedAdd(prod, fi.else_val.int) orelse return null };
+                    }
+                }
+                return fi.else_val;
+            },
+        }
+    }
+
+    fn evalGroundArrayConcrete(
+        self: *const MbqiEngine,
+        parent_smt: anytype,
+        sat_solver: *const sat.SatSolver,
+        sort_id: arrays_mod.ArraySortId,
+        arr_term: TermId,
+        idx_val: MbqiVal,
+        idx_sort: MbqiSort,
+        elem_sort: MbqiSort,
+        depth: u32,
+    ) ?MbqiVal {
+        if (depth > 24) return MbqiVal.defaultForSort(elem_sort);
+
+        // 1. Direct or congruence-matched `store`:
+        if (parent_smt.arrays.store_by_term.get(arr_term)) |st| {
+            const w_idx = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.idx), idx_sort, null);
+            if (MbqiVal.eql(idx_val, w_idx)) {
+                return self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.val), elem_sort, null);
+            }
+            return self.evalGroundArrayConcrete(parent_smt, sat_solver, sort_id, st.base, idx_val, idx_sort, elem_sort, depth + 1);
+        }
+        const rep = parent_smt.euf.find(arr_term);
+        for (parent_smt.arrays.stores.items) |st| {
+            if (st.sort_id == sort_id and parent_smt.euf.find(st.term) == rep and st.base != arr_term) {
+                const w_idx = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.idx), idx_sort, null);
+                if (MbqiVal.eql(idx_val, w_idx)) {
+                    return self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.val), elem_sort, null);
+                }
+                return self.evalGroundArrayConcrete(parent_smt, sat_solver, sort_id, st.base, idx_val, idx_sort, elem_sort, depth + 1);
+            }
+        }
+
+        // 2. Constant array `((as const ...) default_val)`:
+        if (parent_smt.arrays.const_by_term.get(arr_term)) |def_t| {
+            return self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(def_t), elem_sort, null);
+        }
+        for (parent_smt.arrays.const_arrays.items) |ca| {
+            if (ca.sort_id == sort_id and parent_smt.euf.find(ca.term) == rep) {
+                return self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(ca.default_val), elem_sort, null);
+            }
+        }
+
+        // 3. Pointwise `((_ map op) arg0 [arg1])`:
+        const mp_opt: ?arrays_mod.MapRecord = parent_smt.arrays.map_by_term.get(arr_term) orelse blk_mp: {
+            for (parent_smt.arrays.map_arrays.items) |mr| {
+                if (mr.res_sort == sort_id and parent_smt.euf.find(mr.term) == rep) break :blk_mp mr;
+            }
+            break :blk_mp null;
+        };
+        if (mp_opt) |mr| {
+            const info0 = parent_smt.arrays.sortInfo(mr.arg0_sort);
+            const es0 = elemSpecToMbqiSort(info0.spec.elem_kind, info0.spec.elem_param);
+            const v0 = self.evalGroundArrayConcrete(parent_smt, sat_solver, mr.arg0_sort, mr.arg0, idx_val, idx_sort, es0, depth + 1) orelse return null;
+            var v1_opt: ?MbqiVal = null;
+            if (mr.arity >= 2) {
+                const info1 = parent_smt.arrays.sortInfo(mr.arg1_sort);
+                const es1 = elemSpecToMbqiSort(info1.spec.elem_kind, info1.spec.elem_param);
+                v1_opt = self.evalGroundArrayConcrete(parent_smt, sat_solver, mr.arg1_sort, mr.arg1, idx_val, idx_sort, es1, depth + 1) orelse return null;
+            }
+            return self.applyMapOpConcrete(mr.op, elem_sort, v0, v1_opt);
+        }
+
+        // 4. Uninterpreted base array: lookup finite ground `select` reads in class `rep`!
+        for (parent_smt.arrays.selects.items) |sr| {
+            if (sr.sort_id == sort_id and parent_smt.euf.find(sr.arr) == rep) {
+                const r_idx = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(sr.idx), idx_sort, null);
+                if (MbqiVal.eql(idx_val, r_idx)) {
+                    return self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(sr.term), elem_sort, null);
+                }
+            }
+        }
+        return MbqiVal.defaultForSort(elem_sort);
+    }
+
+    fn applyMapOpInSub(
+        self: *const MbqiEngine,
+        sub: anytype,
+        op: arrays_mod.MapArrayOp,
+        elem_sort: MbqiSort,
+        a0: *SubEval,
+        a1_opt: ?*SubEval,
+    ) MbqiError!SubEval {
+        switch (op) {
+            .int_neg => return self.scaleSubInt(a0, -1),
+            .int_add => {
+                var out = try a0.clone(self.allocator);
+                errdefer out.deinit(self.allocator);
+                try addScaledTerms(self.allocator, &out.int.terms, &out.int.constant, a1_opt.?.int.terms.items, a1_opt.?.int.constant, 1);
+                return out;
+            },
+            .int_sub => {
+                var out = try a0.clone(self.allocator);
+                errdefer out.deinit(self.allocator);
+                try addScaledTerms(self.allocator, &out.int.terms, &out.int.constant, a1_opt.?.int.terms.items, a1_opt.?.int.constant, -1);
+                return out;
+            },
+            .bv_not => return .{ .bv = sub.bv.bvNot(a0.bv) },
+            .bv_neg => return .{ .bv = try sub.bv.bvNeg(a0.bv) },
+            .bv_and => return .{ .bv = try sub.bv.bvAnd(a0.bv, a1_opt.?.bv) },
+            .bv_or => return .{ .bv = try sub.bv.bvOr(a0.bv, a1_opt.?.bv) },
+            .bv_xor => return .{ .bv = try sub.bv.bvXor(a0.bv, a1_opt.?.bv) },
+            .bv_add => return .{ .bv = try sub.bv.bvAdd(a0.bv, a1_opt.?.bv) },
+            .bv_sub => return .{ .bv = try sub.bv.bvSub(a0.bv, a1_opt.?.bv) },
+            .bv_mul => return .{ .bv = try sub.bv.bvMul(a0.bv, a1_opt.?.bv) },
+            .uf_func => |fid| {
+                const fi_opt = self.getFuncInterp(fid);
+                const else_v = if (fi_opt) |fi| fi.else_val else MbqiVal.defaultForSort(elem_sort);
+                var acc: SubEval = if (fi_opt != null and fi_opt.?.else_slope != 0 and a1_opt == null and a0.* == .int) blk_aff: {
+                    var aff = try self.scaleSubInt(a0, fi_opt.?.else_slope);
+                    aff.int.constant = expr.checkedAdd(aff.int.constant, else_v.int) orelse return error.Overflow;
+                    break :blk_aff aff;
+                } else try self.valToSubEval(sub, else_v);
+                errdefer acc.deinit(self.allocator);
+                if (fi_opt) |fi| {
+                    var idx = fi.entries.len;
+                    while (idx > 0) {
+                        idx -= 1;
+                        const ent = fi.entries[idx];
+                        var match_lit = try self.subEvalEqVal(sub, a0, ent.args[0]);
+                        if (a1_opt) |a1| {
+                            if (ent.args.len >= 2) {
+                                match_lit = try sub.mkAnd(match_lit, try self.subEvalEqVal(sub, a1, ent.args[1]));
+                            }
+                        }
+                        var res_ev = try self.valToSubEval(sub, ent.res);
+                        defer res_ev.deinit(self.allocator);
+                        const next_acc = try self.subIte(sub, match_lit, &res_ev, &acc);
+                        acc.deinit(self.allocator);
+                        acc = next_acc;
+                    }
+                }
+                return acc;
+            },
+        }
+    }
+
+    fn evalGroundArrayInSub(
+        self: *const MbqiEngine,
+        sub: anytype,
+        parent_smt: anytype,
+        sat_solver: *const sat.SatSolver,
+        sort_id: arrays_mod.ArraySortId,
+        arr_term: TermId,
+        idx_ev: *const SubEval,
+        idx_sort: MbqiSort,
+        elem_sort: MbqiSort,
+        depth: u32,
+    ) MbqiError!SubEval {
+        if (depth > 24) return self.valToSubEval(sub, MbqiVal.defaultForSort(elem_sort));
+
+        // 1. Store chain:
+        const st_opt: ?arrays_mod.StoreRecord = parent_smt.arrays.store_by_term.get(arr_term) orelse blk_st: {
+            const rep_s = parent_smt.euf.find(arr_term);
+            for (parent_smt.arrays.stores.items) |st| {
+                if (st.sort_id == sort_id and parent_smt.euf.find(st.term) == rep_s and st.base != arr_term) {
+                    break :blk_st st;
+                }
+            }
+            break :blk_st null;
+        };
+        if (st_opt) |st| {
+            const w_idx = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.idx), idx_sort, null);
+            const w_val = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(st.val), elem_sort, null);
+            const cond = try self.subEvalEqVal(sub, idx_ev, w_idx);
+            var t_ev = try self.valToSubEval(sub, w_val);
+            defer t_ev.deinit(self.allocator);
+            var e_ev = try self.evalGroundArrayInSub(sub, parent_smt, sat_solver, sort_id, st.base, idx_ev, idx_sort, elem_sort, depth + 1);
+            defer e_ev.deinit(self.allocator);
+            return self.subIte(sub, cond, &t_ev, &e_ev);
+        }
+
+        const rep = parent_smt.euf.find(arr_term);
+
+        // 2. Constant array:
+        if (parent_smt.arrays.const_by_term.get(arr_term)) |def_t| {
+            return self.valToSubEval(sub, self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(def_t), elem_sort, null));
+        }
+        for (parent_smt.arrays.const_arrays.items) |ca| {
+            if (ca.sort_id == sort_id and parent_smt.euf.find(ca.term) == rep) {
+                return self.valToSubEval(sub, self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(ca.default_val), elem_sort, null));
+            }
+        }
+
+        // 3. Map array:
+        const mp_opt: ?arrays_mod.MapRecord = parent_smt.arrays.map_by_term.get(arr_term) orelse blk_mp: {
+            for (parent_smt.arrays.map_arrays.items) |mr| {
+                if (mr.res_sort == sort_id and parent_smt.euf.find(mr.term) == rep) break :blk_mp mr;
+            }
+            break :blk_mp null;
+        };
+        if (mp_opt) |mr| {
+            const info0 = parent_smt.arrays.sortInfo(mr.arg0_sort);
+            const es0 = elemSpecToMbqiSort(info0.spec.elem_kind, info0.spec.elem_param);
+            var a0 = try self.evalGroundArrayInSub(sub, parent_smt, sat_solver, mr.arg0_sort, mr.arg0, idx_ev, idx_sort, es0, depth + 1);
+            defer a0.deinit(self.allocator);
+            if (mr.arity >= 2) {
+                const info1 = parent_smt.arrays.sortInfo(mr.arg1_sort);
+                const es1 = elemSpecToMbqiSort(info1.spec.elem_kind, info1.spec.elem_param);
+                var a1 = try self.evalGroundArrayInSub(sub, parent_smt, sat_solver, mr.arg1_sort, mr.arg1, idx_ev, idx_sort, es1, depth + 1);
+                defer a1.deinit(self.allocator);
+                return self.applyMapOpInSub(sub, mr.op, elem_sort, &a0, &a1);
+            }
+            return self.applyMapOpInSub(sub, mr.op, elem_sort, &a0, null);
+        }
+
+        // 4. Uninterpreted base array: finite ITE table over ground `select` reads in class `rep`!
+        var acc = try self.valToSubEval(sub, MbqiVal.defaultForSort(elem_sort));
+        errdefer acc.deinit(self.allocator);
+        var seen_idxs: std.ArrayList(MbqiVal) = .empty;
+        defer seen_idxs.deinit(self.allocator);
+
+        for (parent_smt.arrays.selects.items) |sr| {
+            if (sr.sort_id != sort_id or parent_smt.euf.find(sr.arr) != rep) continue;
+            const r_idx = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(sr.idx), idx_sort, null);
+            var dup = false;
+            for (seen_idxs.items) |prev| if (MbqiVal.eql(prev, r_idx)) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            try seen_idxs.append(self.allocator, r_idx);
+
+            const r_val = self.evalRepAsVal(parent_smt, sat_solver, parent_smt.euf.find(sr.term), elem_sort, null);
+            const cond = try self.subEvalEqVal(sub, idx_ev, r_idx);
+            var t_ev = try self.valToSubEval(sub, r_val);
+            defer t_ev.deinit(self.allocator);
+            const next_acc = try self.subIte(sub, cond, &t_ev, &acc);
+            acc.deinit(self.allocator);
+            acc = next_acc;
+        }
+        return acc;
     }
 
     fn parentPairEq(self: *MbqiEngine, parent_smt: anytype, lhs: MbqiTermId, rhs: MbqiTermId, sort: MbqiSort, ws: []const ParentEval) MbqiError!sat.Lit {

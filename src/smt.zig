@@ -13,15 +13,20 @@ const mbqi_mod = @import("mbqi.zig");
 const arrays_mod = @import("arrays.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
+const bv_prop_mod = @import("bv_prop.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
 pub const MbqiEngine = mbqi_mod.MbqiEngine;
 pub const ArraySolver = arrays_mod.ArraySolver;
 pub const ArraySortId = arrays_mod.ArraySortId;
 pub const ArraySortSpec = arrays_mod.ArraySortSpec;
+pub const MapArrayOp = arrays_mod.MapArrayOp;
 pub const DatatypeSolver = dt_mod.DatatypeSolver;
 pub const DatatypeId = dt_mod.DatatypeId;
 pub const StringSolver = str_mod.StringSolver;
 pub const RegexId = str_mod.RegexId;
+pub const BvPropSolver = bv_prop_mod.BvPropSolver;
+pub const BvPropNodeId = bv_prop_mod.NodeId;
+pub const BvAbsVal = bv_prop_mod.BvAbsVal;
 
 pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
@@ -70,17 +75,33 @@ const SharedBvTerm = struct {
     bv_val: BvVal,
 };
 
+/// Word-level `1..128`-bit `BvPropSolver` predicate linked to a CDCL SAT literal.
+pub const BvPropAtom = struct {
+    pos_lit: sat.Lit,
+    prop_node: BvPropNodeId,
+    neg_prop_node: BvPropNodeId,
+    rooted: bool = false,
+};
+
+/// Shared `1..128`-bit `BvPropSolver` term participating in EUF <-> `QF_ABV` equality sharing.
+pub const SharedBvPropTerm = struct {
+    euf_term: TermId,
+    width: u8,
+    node: BvPropNodeId,
+};
+
 /// Combined CDCL(T) + Nelson-Oppen SMT Solver supporting:
 /// - Pure propositional SAT (`src/sat.zig`)
 /// - `QF_UF`: Incremental EUF congruence closure + O(log N) LCA explanations (`src/euf.zig`)
 /// - `QF_LIA`: Incremental LIA with backtracking assertion trail & Farkas minimal conflict clauses (`src/lia.zig`)
 /// - `QF_UFLIA`: Nelson-Oppen model-based equality sharing & splitting-on-demand between EUF & LIA
-/// - `QF_BV`: Algebraic bit-vector simplification + structural AIG + Tseitin bit-blasting (`src/bv.zig`)
+/// - `QF_BV` & `QF_ABV`: Both AIG bit-blasting (`<= 64`-bit `src/bv.zig`) and incremental `1..128`-bit word-level reduced-product `BvPropSolver` (`src/bv_prop.zig`)
 pub const SmtSolver = struct {
     allocator: Allocator,
     sat: SatSolver,
     euf: EufSolver,
     bv: BvBuilder,
+    bv_prop: BvPropSolver,
     quant: QuantEngine,
     mbqi: MbqiEngine,
     arrays: ArraySolver,
@@ -107,6 +128,14 @@ pub const SmtSolver = struct {
     shared_bv_terms: std.ArrayList(SharedBvTerm) = .empty,
     euf_to_bv_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     bv_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    // Incremental `1..128`-bit word-level `BvPropSolver` atoms & `QF_ABV` shared terms
+    bv_prop_atoms: std.ArrayList(BvPropAtom) = .empty,
+    shared_bv_prop_terms: std.ArrayList(SharedBvPropTerm) = .empty,
+    euf_to_bv_prop_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
+    bv_prop_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    last_bv_prop_model: ?[]u128 = null,
+    bv_prop_incomplete: bool = false,
 
     // Last SAT model from LIA (owned and freed on next solve / deinit)
     last_lia_model: ?lia_mod.Model = null,
@@ -137,6 +166,7 @@ pub const SmtSolver = struct {
             .sat = SatSolver.init(allocator),
             .euf = EufSolver.init(allocator),
             .bv = bv_inst,
+            .bv_prop = BvPropSolver.init(allocator),
             .quant = QuantEngine.init(allocator),
             .mbqi = MbqiEngine.init(allocator),
             .arrays = ArraySolver.init(allocator),
@@ -158,6 +188,9 @@ pub const SmtSolver = struct {
 
     pub fn deinit(self: *SmtSolver) void {
         if (self.last_lia_model) |*m| m.deinit();
+        if (self.last_bv_prop_model) |wm| {
+            if (wm.len > 0) self.allocator.free(wm);
+        }
         for (self.lia_atoms.items) |a| self.allocator.free(a.terms);
         self.lia_atoms.deinit(self.allocator);
         self.euf_atoms.deinit(self.allocator);
@@ -171,6 +204,10 @@ pub const SmtSolver = struct {
         self.shared_bv_terms.deinit(self.allocator);
         self.euf_to_bv_idx.deinit(self.allocator);
         self.bv_eq_linked.deinit(self.allocator);
+        self.bv_prop_atoms.deinit(self.allocator);
+        self.shared_bv_prop_terms.deinit(self.allocator);
+        self.euf_to_bv_prop_idx.deinit(self.allocator);
+        self.bv_prop_eq_linked.deinit(self.allocator);
         for (self.smt_steps.items) |*st| st.deinit(self.allocator);
         self.smt_steps.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
@@ -182,6 +219,7 @@ pub const SmtSolver = struct {
         self.ite_int_defs.deinit(self.allocator);
         self.mbqi.deinit();
         self.quant.deinit();
+        self.bv_prop.deinit();
         self.bv.deinit();
         self.euf.deinit();
         self.sat.deinit();
@@ -198,12 +236,15 @@ pub const SmtSolver = struct {
 
     pub fn push(self: *SmtSolver) Allocator.Error!void {
         self.backtrackToRoot();
+        try self.bv_prop.push();
+        errdefer self.bv_prop.pop();
         try self.sat.push();
     }
 
     pub fn pop(self: *SmtSolver) sat.Error!void {
         self.backtrackToRoot();
         try self.sat.pop();
+        self.bv_prop.pop();
     }
 
     pub fn syncVarTables(self: *SmtSolver) Allocator.Error!void {
@@ -218,6 +259,9 @@ pub const SmtSolver = struct {
             try self.var_to_lia_atom.resize(self.allocator, needed);
             @memset(self.var_to_lia_atom.items[old..needed], std.math.maxInt(u32));
         }
+        for (self.quant.axioms.items) |ax| self.sat.freezeVar(sat.varOf(ax.guard_lit));
+        for (self.mbqi.axioms.items) |ax| self.sat.freezeVar(sat.varOf(ax.guard_lit));
+        for (self.bv_prop_atoms.items) |wa| self.sat.freezeVar(sat.varOf(wa.pos_lit));
     }
 
     // --- Boolean / Propositional API ---
@@ -365,6 +409,11 @@ pub const SmtSolver = struct {
                 return self.bv.evalModel(sat_solver, sb.bv_val);
             }
         }
+        for (self.shared_bv_prop_terms.items) |sbp| {
+            if (self.euf.find(sbp.euf_term) == rep) {
+                return @truncate(self.bv_prop.evalNodeZeroAlloc(self.last_bv_prop_model orelse &.{}, sbp.node));
+            }
+        }
         return 0;
     }
 
@@ -469,6 +518,114 @@ pub const SmtSolver = struct {
         return self.shared_bv_terms.items[idx].bv_val;
     }
 
+    fn mapBvPropErr(err: bv_prop_mod.BvPropError) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidConstraint,
+        };
+    }
+
+    pub fn registerSharedBvPropTerm(self: *SmtSolver, euf_term: TermId, width: u8, node: BvPropNodeId) Allocator.Error!void {
+        if (self.euf_to_bv_prop_idx.contains(euf_term)) return;
+        const idx: u32 = @intCast(self.shared_bv_prop_terms.items.len);
+        try self.euf_to_bv_prop_idx.put(self.allocator, euf_term, idx);
+        errdefer _ = self.euf_to_bv_prop_idx.remove(euf_term);
+        try self.shared_bv_prop_terms.append(self.allocator, .{ .euf_term = euf_term, .width = width, .node = node });
+    }
+
+    pub fn internSharedBvPropTerm(self: *SmtSolver, width: u8, node: BvPropNodeId) Allocator.Error!TermId {
+        for (self.shared_bv_prop_terms.items) |sb| {
+            if (sb.width == width and sb.node == node) return sb.euf_term;
+        }
+        const et = try self.mkEufConst(self.newFuncSymbol());
+        try self.registerSharedBvPropTerm(et, width, node);
+        return et;
+    }
+
+    pub fn getSharedBvPropNode(self: *const SmtSolver, euf_term: TermId) ?SharedBvPropTerm {
+        const idx = self.euf_to_bv_prop_idx.get(euf_term) orelse return null;
+        return self.shared_bv_prop_terms.items[idx];
+    }
+
+    /// Maps a 1-bit `BvPropSolver` predicate node to a deduplicated CDCL SAT literal.
+    pub fn mkBvPropPred(self: *SmtSolver, pred_node: BvPropNodeId) Error!sat.Lit {
+        if (self.bv_prop.widthOf(pred_node) != 1) return error.InvalidConstraint;
+        if (self.bv_prop.nodes.items[pred_node].op == .const_) {
+            const imm = self.bv_prop.nodes.items[pred_node].imm & 1;
+            const b = try self.newBoolVar();
+            try self.assertLit(if (imm == 1) b else sat.neg(b));
+            return b;
+        }
+        for (self.bv_prop_atoms.items) |existing| {
+            if (existing.prop_node == pred_node) return existing.pos_lit;
+            if (existing.neg_prop_node == pred_node) return sat.neg(existing.pos_lit);
+        }
+        const neg_node = self.bv_prop.bvNot(pred_node) catch |err| return mapBvPropErr(err);
+        const lit = try self.newBoolVar();
+        try self.bv_prop_atoms.append(self.allocator, .{
+            .pos_lit = lit,
+            .prop_node = pred_node,
+            .neg_prop_node = neg_node,
+        });
+        return lit;
+    }
+
+    /// Directly asserts a 1-bit `BvPropSolver` predicate in the current incremental `push`/`pop` scope.
+    pub fn assertBvPropTrue(self: *SmtSolver, pred_node: BvPropNodeId) Error!void {
+        const lit = try self.mkBvPropPred(pred_node);
+        try self.assertLit(lit);
+    }
+
+    pub fn assertBvPropFalse(self: *SmtSolver, pred_node: BvPropNodeId) Error!void {
+        const lit = try self.mkBvPropPred(pred_node);
+        try self.assertLit(sat.neg(lit));
+    }
+
+    /// Evaluates a `BvPropSolver` node in the latest `SAT` model.
+    pub fn evalBvPropModel(self: *const SmtSolver, node_id: BvPropNodeId) Allocator.Error!u128 {
+        if (self.last_bv_prop_model) |wm| {
+            return self.bv_prop.evalNodeWithVarAssignment(self.allocator, wm, node_id);
+        }
+        return self.bv_prop.evalNodeWithVarAssignment(self.allocator, &.{}, node_id);
+    }
+
+    /// Runs incremental `BvPropSolver` fixpoint propagation over all currently asserted scopes/units
+    /// and returns the tightened reduced-product `BvAbsVal` of `node_id` (or `bottom` on root UNSAT).
+    pub fn queryBvPropAbsVal(self: *SmtSolver, node_id: BvPropNodeId) Error!BvAbsVal {
+        self.backtrackToRoot();
+        if (self.sat.unsat_at_root) {
+            return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+        }
+        defer self.backtrackToRoot();
+        if (self.sat.scope_lits.items.len > 0) {
+            try self.sat.trail_lim.append(self.allocator, @intCast(self.sat.trail.items.len));
+            for (self.sat.scope_lits.items) |act_lit| {
+                const av = self.sat.litVal(act_lit);
+                if (av == .false_) return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+                if (av == .unassigned) {
+                    try self.sat.enqueue(act_lit, sat.invalid_clause);
+                }
+            }
+            if ((try self.sat.propagate()) != null) {
+                return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+            }
+        }
+        try self.bv_prop.push();
+        defer self.bv_prop.pop();
+        for (self.bv_prop_atoms.items) |wa| {
+            const lv = self.sat.litVal(wa.pos_lit);
+            if (lv == .true_) {
+                self.bv_prop.assertTrue(wa.prop_node) catch |err| return mapBvPropErr(err);
+            } else if (lv == .false_) {
+                self.bv_prop.assertTrue(wa.neg_prop_node) catch |err| return mapBvPropErr(err);
+            }
+        }
+        if (!(self.bv_prop.propagateFixpoint(24) catch |err| return mapBvPropErr(err))) {
+            return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+        }
+        return self.bv_prop.getAbsVal(node_id);
+    }
+
     pub fn mkConstArray(self: *SmtSolver, sort_id: ArraySortId, default_val: TermId) Error!TermId {
         const info = self.arrays.sortInfo(sort_id);
         const term = try self.mkEufApp(info.const_arr_func_id, &.{default_val});
@@ -476,6 +633,34 @@ pub const SmtSolver = struct {
             .term = term,
             .default_val = default_val,
             .sort_id = sort_id,
+        });
+        return term;
+    }
+
+    pub fn mkMapArray(
+        self: *SmtSolver,
+        op: MapArrayOp,
+        arity: u8,
+        arg0: TermId,
+        arg0_sort: ArraySortId,
+        arg1: TermId,
+        arg1_sort: ArraySortId,
+        res_sort: ArraySortId,
+    ) Error!TermId {
+        const sym = self.newFuncSymbol();
+        const term = if (arity == 1)
+            try self.mkEufApp(sym, &.{arg0})
+        else
+            try self.mkEufApp(sym, &.{ arg0, arg1 });
+        try self.arrays.recordMapArray(.{
+            .term = term,
+            .op = op,
+            .arity = arity,
+            .arg0 = arg0,
+            .arg0_sort = arg0_sort,
+            .arg1 = arg1,
+            .arg1_sort = arg1_sort,
+            .res_sort = res_sort,
         });
         return term;
     }
@@ -494,18 +679,31 @@ pub const SmtSolver = struct {
     }
 
     /// Pure tautological syntactic distinctness check for array indices (`QF_ABV` `p + c1 != p + c2`
-    /// via exact AIG bit-complementarity & `QF_AUFLIA` distinct integer constants).
-    fn areSyntacticallyDistinctArrayIndices(self: *const SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
+    /// via exact AIG bit-complementarity, `BvPropSolver` canonical disequality, & `QF_AUFLIA` distinct constants).
+    fn areSyntacticallyDistinctArrayIndices(self: *SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
         if (idx_a == idx_b) return false;
         switch (spec.idx_kind) {
             .bv => {
                 const ba = self.getSharedBvVal(idx_a) orelse return false;
                 const bb = self.getSharedBvVal(idx_b) orelse return false;
                 if (ba.width != bb.width) return false;
+                if (ba.affine_base_id != 0 and ba.affine_base_id == bb.affine_base_id and ba.affine_offset != bb.affine_offset) {
+                    return true;
+                }
                 for (0..ba.width) |k| {
                     if (ba.bits[k] == bv_mod.aigNot(bb.bits[k])) return true;
                 }
                 return false;
+            },
+            .bv_prop => {
+                const pa = self.getSharedBvPropNode(idx_a) orelse return false;
+                const pb = self.getSharedBvPropNode(idx_b) orelse return false;
+                if (pa.width != pb.width) return false;
+                const da = self.bv_prop.getAbsVal(pa.node);
+                const db = self.bv_prop.getAbsVal(pb.node);
+                if (BvAbsVal.meet(da, db).empty) return true;
+                const eq_n = self.bv_prop.bvEq(pa.node, pb.node) catch return false;
+                return self.bv_prop.nodes.items[eq_n].op == .const_ and (self.bv_prop.nodes.items[eq_n].imm & 1) == 0;
             },
             .int => {
                 const ca = self.euf_to_int_const.get(idx_a) orelse return false;
@@ -531,13 +729,122 @@ pub const SmtSolver = struct {
                     try self.registerSharedBvTerm(term, bv_v);
                 }
             },
+            .bv_prop => {
+                if (!self.euf_to_bv_prop_idx.contains(term)) {
+                    const w: u8 = @intCast(elem_param);
+                    const pn = self.bv_prop.bvVar(w) catch |err| return mapBvPropErr(err);
+                    try self.registerSharedBvPropTerm(term, w, pn);
+                }
+            },
+        }
+    }
+
+    pub fn applyMapOpToElems(
+        self: *SmtSolver,
+        op: MapArrayOp,
+        arity: u8,
+        res_spec: ArraySortSpec,
+        e0: TermId,
+        e1: TermId,
+    ) Error!TermId {
+        switch (op) {
+            .uf_func => |fid| {
+                const t = if (arity == 1)
+                    try self.mkEufApp(fid, &.{e0})
+                else
+                    try self.mkEufApp(fid, &.{ e0, e1 });
+                try self.ensureArrayElemShared(res_spec.elem_kind, res_spec.elem_param, t);
+                return t;
+            },
+            .int_add, .int_sub, .int_neg => {
+                if (self.euf_to_int_const.get(e0)) |c0| {
+                    if (op == .int_neg) {
+                        const neg_c = expr.checkedSub(0, c0) orelse return error.Overflow;
+                        return self.ensureIntConstEufTerm(neg_c);
+                    }
+                    if (self.euf_to_int_const.get(e1)) |c1| {
+                        const v = if (op == .int_add) expr.checkedAdd(c0, c1) else expr.checkedSub(c0, c1);
+                        return self.ensureIntConstEufTerm(v orelse return error.Overflow);
+                    }
+                }
+                try self.ensureArrayElemShared(.int, 0, e0);
+                if (arity >= 2) try self.ensureArrayElemShared(.int, 0, e1);
+                const lv0 = self.euf_to_lia_var.get(e0).?;
+                const res_euf = try self.mkEufConst(self.newFuncSymbol());
+                const res_lv = try self.newIntVar();
+                try self.registerSharedIntTerm(res_euf, res_lv);
+
+                self.backtrackToRoot();
+                const saved_scopes = self.sat.scope_lits.items.len;
+                self.sat.scope_lits.items.len = 0;
+                defer self.sat.scope_lits.items.len = saved_scopes;
+
+                if (op == .int_neg) {
+                    const eq_l = try self.mkLiaEq(&.{
+                        .{ .var_id = res_lv, .coeff = 1 },
+                        .{ .var_id = lv0, .coeff = 1 },
+                    }, 0);
+                    try self.sat.addUnit(eq_l);
+                } else {
+                    const lv1 = self.euf_to_lia_var.get(e1).?;
+                    if (lv0 == lv1) {
+                        const eq_l = if (op == .int_add)
+                            try self.mkLiaEq(&.{
+                                .{ .var_id = res_lv, .coeff = 1 },
+                                .{ .var_id = lv0, .coeff = -2 },
+                            }, 0)
+                        else
+                            try self.mkLiaEq(&.{.{ .var_id = res_lv, .coeff = 1 }}, 0);
+                        try self.sat.addUnit(eq_l);
+                    } else {
+                        const eq_l = try self.mkLiaEq(&.{
+                            .{ .var_id = res_lv, .coeff = 1 },
+                            .{ .var_id = lv0, .coeff = -1 },
+                            .{ .var_id = lv1, .coeff = if (op == .int_add) @as(i128, -1) else @as(i128, 1) },
+                        }, 0);
+                        try self.sat.addUnit(eq_l);
+                    }
+                }
+                try self.syncVarTables();
+                return res_euf;
+            },
+            .bv_not, .bv_neg, .bv_and, .bv_or, .bv_xor, .bv_add, .bv_sub, .bv_mul => {
+                if (res_spec.elem_kind == .bv_prop) {
+                    const p0 = self.getSharedBvPropNode(e0).?;
+                    const out_node = switch (op) {
+                        .bv_not => self.bv_prop.bvNot(p0.node),
+                        .bv_neg => self.bv_prop.bvNeg(p0.node),
+                        .bv_and => self.bv_prop.bvAnd(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        .bv_or => self.bv_prop.bvOr(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        .bv_xor => self.bv_prop.bvXor(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        .bv_add => self.bv_prop.bvAdd(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        .bv_sub => self.bv_prop.bvSub(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        .bv_mul => self.bv_prop.bvMul(p0.node, self.getSharedBvPropNode(e1).?.node),
+                        else => unreachable,
+                    } catch |err| return mapBvPropErr(err);
+                    return self.internSharedBvPropTerm(p0.width, out_node);
+                }
+                const b0 = self.getSharedBvVal(e0).?;
+                const out_bv = switch (op) {
+                    .bv_not => self.bv.bvNot(b0),
+                    .bv_neg => try self.bv.bvNeg(b0),
+                    .bv_and => try self.bv.bvAnd(b0, self.getSharedBvVal(e1).?),
+                    .bv_or => try self.bv.bvOr(b0, self.getSharedBvVal(e1).?),
+                    .bv_xor => try self.bv.bvXor(b0, self.getSharedBvVal(e1).?),
+                    .bv_add => try self.bv.bvAdd(b0, self.getSharedBvVal(e1).?),
+                    .bv_sub => try self.bv.bvSub(b0, self.getSharedBvVal(e1).?),
+                    .bv_mul => try self.bv.bvMul(b0, self.getSharedBvVal(e1).?),
+                    else => unreachable,
+                };
+                return self.internSharedBvTerm(out_bv);
+            },
         }
     }
 
     pub fn mkSelect(self: *SmtSolver, sort_id: ArraySortId, arr: TermId, idx: TermId) Error!TermId {
         const info = self.arrays.sortInfo(sort_id);
 
-        // Word-level store-chain RoW1 / RoW2 & constant-array forwarding!
+        // Word-level store-chain RoW1 / RoW2, constant-array, & map-array forwarding!
         var cur_arr = arr;
         var hops: usize = 0;
         while (hops < 256) : (hops += 1) {
@@ -556,6 +863,11 @@ pub const SmtSolver = struct {
         if (self.arrays.const_by_term.get(cur_arr)) |def_val| {
             try self.ensureArrayElemShared(info.spec.elem_kind, info.spec.elem_param, def_val);
             return def_val;
+        }
+        if (self.arrays.map_by_term.get(cur_arr)) |mp| {
+            const s0 = try self.mkSelect(mp.arg0_sort, mp.arg0, idx);
+            const s1 = if (mp.arity >= 2) try self.mkSelect(mp.arg1_sort, mp.arg1, idx) else 0;
+            return self.applyMapOpToElems(mp.op, mp.arity, info.spec, s0, s1);
         }
 
         const term = try self.mkEufApp(info.select_func_id, &.{ cur_arr, idx });
@@ -739,6 +1051,7 @@ pub const SmtSolver = struct {
         try self.syncVarTables();
         self.quant_rounds = 0;
         self.mbqi_incomplete = false;
+        self.bv_prop_incomplete = false;
         if (self.last_lia_model) |*m| {
             m.deinit();
             self.last_lia_model = null;
@@ -766,7 +1079,7 @@ pub const SmtSolver = struct {
             error.UnsupportedExpr => return error.UnsupportedExpr,
             else => return error.ResourceLimit,
         };
-        if (res == .sat and self.mbqi_incomplete) return .unknown;
+        if (res == .sat and (self.mbqi_incomplete or self.bv_prop_incomplete)) return .unknown;
         return res;
     }
 
@@ -1450,7 +1763,7 @@ pub const SmtSolver = struct {
 
     /// Full theory consistency check + Quantifier E-matching + Nelson-Oppen combination.
     pub fn finalCheck(self: *SmtSolver, sat_solver: *SatSolver) Error!sat.TheoryAction {
-        // 0. Bounded E-matching quantifier instantiation round over active EUF congruence classes.
+        // 0. Bounded E-matching + Symbolic Range/Array Critical-Index instantiation over active EUF classes.
         if (self.quant.hasAxioms() and self.quant_rounds < self.quant.max_rounds) {
             var matches: std.ArrayList(quant_mod.MatchBinding) = .empty;
             defer {
@@ -1458,8 +1771,12 @@ pub const SmtSolver = struct {
                 matches.deinit(self.allocator);
             }
             try self.quant.findNewMatches(sat_solver, &self.euf, &matches);
-            if (matches.items.len > 0) {
-                self.quant_rounds += 1;
+            var backed_up_in_range = false;
+            if (matches.items.len == 0) {
+                backed_up_in_range = try self.collectRangeCriticalMatches(sat_solver, &matches);
+            }
+            if (matches.items.len > 0 or backed_up_in_range) {
+                if (matches.items.len > 0) self.quant_rounds += 1;
                 sat_solver.backtrack(0);
                 self.backtrack(0);
                 const saved_scopes = sat_solver.scope_lits.items.len;
@@ -1601,6 +1918,21 @@ pub const SmtSolver = struct {
                                 try sat_solver.addBinary(sat.neg(eq_arr), eq_val);
                             }
                         },
+                        .map_read => |mr| {
+                            const mp = mr.map_rec;
+                            const sel = mr.select_rec;
+                            const res_info = self.arrays.sortInfo(mp.res_sort);
+                            const s0 = try self.mkSelect(mp.arg0_sort, mp.arg0, sel.idx);
+                            const s1 = if (mp.arity >= 2) try self.mkSelect(mp.arg1_sort, mp.arg1, sel.idx) else 0;
+                            const mapped_val = try self.applyMapOpToElems(mp.op, mp.arity, res_info.spec, s0, s1);
+                            const eq_val = try self.mkEufEq(sel.term, mapped_val);
+                            if (sel.arr == mp.term) {
+                                try sat_solver.addUnit(eq_val);
+                            } else {
+                                const eq_arr = try self.mkEufEq(sel.arr, mp.term);
+                                try sat_solver.addBinary(sat.neg(eq_arr), eq_val);
+                            }
+                        },
                         .extensionality => |ext| {
                             const info = self.arrays.sortInfo(ext.sort_id);
                             const k_euf = try self.mkEufConst(self.newFuncSymbol());
@@ -1613,6 +1945,11 @@ pub const SmtSolver = struct {
                                 .bv => {
                                     const kb = try self.bv.bvFresh(@intCast(info.spec.idx_param));
                                     try self.registerSharedBvTerm(k_euf, kb);
+                                },
+                                .bv_prop => {
+                                    const w: u8 = @intCast(info.spec.idx_param);
+                                    const kp = self.bv_prop.bvVar(w) catch |err| return mapBvPropErr(err);
+                                    try self.registerSharedBvPropTerm(k_euf, w, kp);
                                 },
                             }
                             const sa = try self.mkSelect(ext.sort_id, ext.lhs, k_euf);
@@ -1663,6 +2000,140 @@ pub const SmtSolver = struct {
             if (emitted_bv_bridge) {
                 try self.syncVarTables();
                 return .recheck;
+            }
+        }
+
+        // 0d. Incremental `1..128`-bit word-level `BvPropSolver` + `QF_ABV` equality sharing!
+        if (self.bv_prop_atoms.items.len > 0 or self.shared_bv_prop_terms.items.len >= 2) {
+            // Link any EUF-equal `shared_bv_prop_terms` into `bv_prop_atoms` first:
+            if (self.shared_bv_prop_terms.items.len >= 2) {
+                var linked_any = false;
+                for (0..self.shared_bv_prop_terms.items.len) |i| {
+                    const ti = self.shared_bv_prop_terms.items[i];
+                    for (i + 1..self.shared_bv_prop_terms.items.len) |j| {
+                        const tj = self.shared_bv_prop_terms.items[j];
+                        if (ti.width != tj.width) continue;
+                        if (!self.euf.areEqual(ti.euf_term, tj.euf_term)) continue;
+                        const key = pairKey(ti.euf_term, tj.euf_term);
+                        if (self.bv_prop_eq_linked.contains(key)) continue;
+                        if (!linked_any) {
+                            sat_solver.backtrack(0);
+                            self.backtrack(0);
+                            linked_any = true;
+                        }
+                        const saved_scopes = sat_solver.scope_lits.items.len;
+                        sat_solver.scope_lits.items.len = 0;
+                        defer sat_solver.scope_lits.items.len = saved_scopes;
+                        const eq_euf = try self.mkEufEq(ti.euf_term, tj.euf_term);
+                        const eq_node = self.bv_prop.bvEq(ti.node, tj.node) catch |err| return mapBvPropErr(err);
+                        const eq_bv_lit = try self.mkBvPropPred(eq_node);
+                        try sat_solver.addBinary(sat.neg(eq_euf), eq_bv_lit);
+                        try sat_solver.addBinary(eq_euf, sat.neg(eq_bv_lit));
+                        try self.bv_prop_eq_linked.put(self.allocator, key, {});
+                    }
+                }
+                if (linked_any) {
+                    try self.syncVarTables();
+                    return .recheck;
+                }
+            }
+
+            if (self.bv_prop_atoms.items.len > 0) {
+                var active_nodes: std.ArrayList(BvPropNodeId) = .empty;
+                defer active_nodes.deinit(self.allocator);
+                var active_lits: std.ArrayList(sat.Lit) = .empty;
+                defer active_lits.deinit(self.allocator);
+
+                for (self.bv_prop_atoms.items) |wa| {
+                    const lv = sat_solver.litVal(wa.pos_lit);
+                    if (lv == .true_) {
+                        try active_nodes.append(self.allocator, wa.prop_node);
+                        try active_lits.append(self.allocator, wa.pos_lit);
+                    } else if (lv == .false_) {
+                        try active_nodes.append(self.allocator, wa.neg_prop_node);
+                        try active_lits.append(self.allocator, sat.neg(wa.pos_lit));
+                    }
+                }
+
+                if (active_nodes.items.len > 0) {
+                    const pres = self.bv_prop.solveAssuming(active_nodes.items) catch |err| return mapBvPropErr(err);
+                    switch (pres) {
+                        .sat => |wm| {
+                            if (self.last_bv_prop_model) |old_wm| {
+                                if (old_wm.len > 0) self.allocator.free(old_wm);
+                            }
+                            self.last_bv_prop_model = wm;
+                        },
+                        .unknown => {
+                            self.bv_prop_incomplete = true;
+                        },
+                        .unsat => {
+                            // Greedy assumption-core minimization via fast fixpoint propagation when compact:
+                            self.theory_conflict_buf.clearRetainingCapacity();
+                            if (active_nodes.items.len <= 24) {
+                                var keep = try self.allocator.alloc(bool, active_nodes.items.len);
+                                defer self.allocator.free(keep);
+                                @memset(keep, true);
+                                for (0..active_nodes.items.len) |drop_idx| {
+                                    keep[drop_idx] = false;
+                                    try self.bv_prop.push();
+                                    for (active_nodes.items, 0..) |an, k| {
+                                        if (keep[k]) (self.bv_prop.assertTrue(an) catch |err| return mapBvPropErr(err));
+                                    }
+                                    const still_conflict = !(try self.bv_prop.propagateFixpoint(24));
+                                    self.bv_prop.pop();
+                                    if (!still_conflict) keep[drop_idx] = true;
+                                }
+                                for (active_lits.items, 0..) |al, k| {
+                                    if (keep[k]) try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
+                                }
+                            } else {
+                                for (active_lits.items) |al| {
+                                    try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
+                                }
+                            }
+                            return .{ .conflict = self.theory_conflict_buf.items };
+                        },
+                    }
+                }
+            }
+
+            // Nelson-Oppen Direction 2 (`BvProp` -> `EUF`): split any accidentally equal shared `BvProp` terms!
+            if (self.shared_bv_prop_terms.items.len >= 2) {
+                var emitted_split = false;
+                for (0..self.shared_bv_prop_terms.items.len) |i| {
+                    const ti = self.shared_bv_prop_terms.items[i];
+                    for (i + 1..self.shared_bv_prop_terms.items.len) |j| {
+                        const tj = self.shared_bv_prop_terms.items[j];
+                        if (ti.width != tj.width) continue;
+                        if (self.euf.areEqual(ti.euf_term, tj.euf_term)) continue;
+                        const vi = try self.evalBvPropModel(ti.node);
+                        const vj = try self.evalBvPropModel(tj.node);
+                        if (vi == vj) {
+                            const key = pairKey(ti.euf_term, tj.euf_term);
+                            if (!self.bv_prop_eq_linked.contains(key)) {
+                                if (!emitted_split) {
+                                    sat_solver.backtrack(0);
+                                    self.backtrack(0);
+                                    emitted_split = true;
+                                }
+                                const saved_scopes = sat_solver.scope_lits.items.len;
+                                sat_solver.scope_lits.items.len = 0;
+                                defer sat_solver.scope_lits.items.len = saved_scopes;
+                                const eq_euf = try self.mkEufEq(ti.euf_term, tj.euf_term);
+                                const eq_node = self.bv_prop.bvEq(ti.node, tj.node) catch |err| return mapBvPropErr(err);
+                                const eq_bv_lit = try self.mkBvPropPred(eq_node);
+                                try sat_solver.addBinary(sat.neg(eq_euf), eq_bv_lit);
+                                try sat_solver.addBinary(eq_euf, sat.neg(eq_bv_lit));
+                                try self.bv_prop_eq_linked.put(self.allocator, key, {});
+                            }
+                        }
+                    }
+                }
+                if (emitted_split) {
+                    try self.syncVarTables();
+                    return .recheck;
+                }
             }
         }
 
@@ -1882,7 +2353,238 @@ pub const SmtSolver = struct {
         return .recheck;
     }
 
-    fn instantiatePatTerm(self: *SmtSolver, pid: quant_mod.PatTermId, subst: []const TermId) Allocator.Error!TermId {
+    fn ensureTermHasSharedInt(self: *SmtSolver, t: TermId) Error!u32 {
+        if (self.euf_to_lia_var.get(t)) |lv| return lv;
+        const rep = self.euf.find(t);
+        for (self.shared_int_terms.items) |si| {
+            if (self.euf.find(si.euf_term) == rep) {
+                try self.registerSharedIntTerm(t, si.lia_var);
+                return si.lia_var;
+            }
+        }
+        const nv = try self.newIntVar();
+        try self.registerSharedIntTerm(t, nv);
+        return nv;
+    }
+
+    fn shiftIntEufTerm(self: *SmtSolver, base_term: TermId, offset: i128) Error!TermId {
+        if (offset == 0) return base_term;
+        if (self.euf_to_int_const.get(base_term)) |c| {
+            const sum = expr.checkedAdd(c, offset) orelse return error.Overflow;
+            return self.ensureIntConstEufTerm(sum);
+        }
+        const base_lv = try self.ensureTermHasSharedInt(base_term);
+        const res_lv = try self.newIntVar();
+        const eq_lit = try self.mkLiaEq(&.{
+            .{ .var_id = res_lv, .coeff = 1 },
+            .{ .var_id = base_lv, .coeff = -1 },
+        }, offset);
+        try self.sat.addUnit(eq_lit);
+        const res_et = try self.mkEufConst(self.newFuncSymbol());
+        try self.registerSharedIntTerm(res_et, res_lv);
+        return res_et;
+    }
+
+    fn appendUniqueTerm(allocator: Allocator, list: *std.ArrayList(TermId), euf: *const EufSolver, t: TermId) Allocator.Error!void {
+        const rep = euf.find(t);
+        for (list.items) |ex| {
+            if (euf.find(ex) == rep) return;
+        }
+        try list.append(allocator, rep);
+    }
+
+    /// Symbolic Critical-Index & Range-Boundary Quantifier Instantiation:
+    /// For active `forall` axioms with `lo <= i < hi` bounds or `select(a, i + c)` array reads,
+    /// instantiates `i` symbolically at boundary terms (`lo`, `hi - 1`) and critical array
+    /// `store`/`select` indices (`k - c`) — refuting symbolic range/store/const-array/map hazards
+    /// in 1 round regardless of domain size (`hi = 10^18`)!
+    fn collectRangeCriticalMatches(
+        self: *SmtSolver,
+        sat_solver: *SatSolver,
+        out_bindings: *std.ArrayList(quant_mod.MatchBinding),
+    ) Error!bool {
+        if (self.quant.total_instances >= self.quant.max_instances) return false;
+
+        var active_axs: std.ArrayList(u32) = .empty;
+        defer active_axs.deinit(self.allocator);
+        const cur_stores = self.arrays.stores.items.len;
+        for (self.quant.axioms.items, 0..) |ax, idx| {
+            if (sat_solver.litVal(ax.guard_lit) != .true_) continue;
+            if (ax.num_vars == 0 or ax.num_vars > 4) continue;
+            if (ax.range_bounds.len == 0 and ax.array_accesses.len == 0) continue;
+            if (ax.range_seeded and (ax.array_accesses.len == 0 or ax.seeded_stores == cur_stores)) continue;
+            try active_axs.append(self.allocator, @intCast(idx));
+        }
+        if (active_axs.items.len == 0) return false;
+
+        // Snapshot current stores/selects count and prepare level-0 term creation if needed:
+        var backed_up_root = false;
+        const saved_scopes = sat_solver.scope_lits.items.len;
+        defer if (backed_up_root) {
+            sat_solver.scope_lits.items.len = saved_scopes;
+        };
+
+        for (active_axs.items) |ax_idx| {
+            if (self.quant.total_instances >= self.quant.max_instances) break;
+            if (!backed_up_root) {
+                sat_solver.backtrack(0);
+                self.backtrack(0);
+                sat_solver.scope_lits.items.len = 0;
+                backed_up_root = true;
+            }
+            const ax_ptr = &self.quant.axioms.items[ax_idx];
+            ax_ptr.range_seeded = true;
+            ax_ptr.seeded_stores = cur_stores;
+            const ax = ax_ptr.*;
+
+            var var_cands = try self.allocator.alloc(std.ArrayList(TermId), ax.num_vars);
+            defer {
+                for (var_cands) |*vc| vc.deinit(self.allocator);
+                self.allocator.free(var_cands);
+            }
+            for (var_cands) |*vc| vc.* = .empty;
+
+            const empty_subst: [0]TermId = .{};
+            // 1. Symbolic range boundary candidates (`lo - offset`, `hi - 1 - offset`):
+            for (ax.range_bounds) |rb| {
+                if (rb.bvar >= ax.num_vars or var_cands[rb.bvar].items.len >= 8) continue;
+                const base_t = try self.instantiatePatTerm(rb.base_pat, &empty_subst);
+                const shifted = try self.shiftIntEufTerm(base_t, rb.offset);
+                try appendUniqueTerm(self.allocator, &var_cands[rb.bvar], &self.euf, shifted);
+            }
+
+            // 2. Symbolic `store` & `select` critical indices (`idx - idx_offset`) on matching array sorts:
+            for (ax.array_accesses) |aa| {
+                if (aa.bvar >= ax.num_vars or var_cands[aa.bvar].items.len >= 12) continue;
+                const info = self.arrays.sortInfo(aa.sort_id);
+                for (self.arrays.stores.items) |st| {
+                    if (st.sort_id != aa.sort_id) continue;
+                    if (var_cands[aa.bvar].items.len >= 12) break;
+                    const cand_t = if (info.spec.idx_kind == .int)
+                        try self.shiftIntEufTerm(st.idx, -aa.idx_offset)
+                    else if (aa.idx_offset == 0)
+                        st.idx
+                    else
+                        continue;
+                    try appendUniqueTerm(self.allocator, &var_cands[aa.bvar], &self.euf, cand_t);
+                }
+                for (self.arrays.selects.items) |sr| {
+                    if (sr.sort_id != aa.sort_id) continue;
+                    if (var_cands[aa.bvar].items.len >= 12) break;
+                    const cand_t = if (info.spec.idx_kind == .int)
+                        try self.shiftIntEufTerm(sr.idx, -aa.idx_offset)
+                    else if (aa.idx_offset == 0)
+                        sr.idx
+                    else
+                        continue;
+                    try appendUniqueTerm(self.allocator, &var_cands[aa.bvar], &self.euf, cand_t);
+                }
+            }
+
+            var all_nonempty = true;
+            for (0..ax.num_vars) |v| {
+                if (var_cands[v].items.len == 0) {
+                    all_nonempty = false;
+                    break;
+                }
+            }
+            if (!all_nonempty) continue;
+
+            const subst = try self.allocator.alloc(TermId, ax.num_vars);
+            defer self.allocator.free(subst);
+            var emitted_for_ax: usize = 0;
+            try self.emitRangeCartesian(ax_idx, 0, var_cands, subst, &emitted_for_ax, out_bindings);
+        }
+        if (backed_up_root) {
+            try self.syncVarTables();
+        }
+        return backed_up_root;
+    }
+
+    fn emitRangeCartesian(
+        self: *SmtSolver,
+        ax_idx: u32,
+        pos: usize,
+        var_cands: []const std.ArrayList(TermId),
+        subst: []TermId,
+        emitted_for_ax: *usize,
+        out_bindings: *std.ArrayList(quant_mod.MatchBinding),
+    ) Allocator.Error!void {
+        if (emitted_for_ax.* >= 16 or self.quant.total_instances >= self.quant.max_instances) return;
+        if (pos == subst.len) {
+            const h = quant_mod.hashBinding(ax_idx, subst);
+            if (self.quant.seen_hashes.contains(h) or self.quant.seen_range_hashes.contains(h)) return;
+            try self.quant.seen_range_hashes.put(self.allocator, h, {});
+            try self.quant.seen_hashes.put(self.allocator, h, {});
+            const copy = try self.allocator.dupe(TermId, subst);
+            errdefer self.allocator.free(copy);
+            try out_bindings.append(self.allocator, .{ .axiom_idx = ax_idx, .subst = copy });
+            self.quant.total_instances += 1;
+            self.quant.stats.range_instantiations += 1;
+            emitted_for_ax.* += 1;
+            return;
+        }
+        for (var_cands[pos].items) |ct| {
+            if (emitted_for_ax.* >= 16 or self.quant.total_instances >= self.quant.max_instances) break;
+            subst[pos] = ct;
+            try self.emitRangeCartesian(ax_idx, pos + 1, var_cands, subst, emitted_for_ax, out_bindings);
+        }
+    }
+
+    fn addPatIntLinear(
+        self: *SmtSolver,
+        pid: quant_mod.PatTermId,
+        subst: []const TermId,
+        scale: i128,
+        terms: *std.ArrayList(lia_mod.Term),
+        constant: *i128,
+    ) Error!void {
+        if (scale == 0) return;
+        switch (self.quant.pat_terms.items[pid]) {
+            .int_const => |c| {
+                const prod = expr.checkedMul(c, scale) orelse return error.Overflow;
+                constant.* = expr.checkedAdd(constant.*, prod) orelse return error.Overflow;
+            },
+            .int_add => |p| {
+                try self.addPatIntLinear(p.lhs, subst, scale, terms, constant);
+                try self.addPatIntLinear(p.rhs, subst, scale, terms, constant);
+            },
+            .int_sub => |p| {
+                try self.addPatIntLinear(p.lhs, subst, scale, terms, constant);
+                const neg_s = expr.checkedSub(0, scale) orelse return error.Overflow;
+                try self.addPatIntLinear(p.rhs, subst, neg_s, terms, constant);
+            },
+            .int_mul_const => |m| {
+                const next_s = expr.checkedMul(scale, m.coeff) orelse return error.Overflow;
+                try self.addPatIntLinear(m.inner, subst, next_s, terms, constant);
+            },
+            else => {
+                const et = try self.instantiatePatTerm(pid, subst);
+                if (self.euf_to_int_const.get(et)) |c| {
+                    const prod = expr.checkedMul(c, scale) orelse return error.Overflow;
+                    constant.* = expr.checkedAdd(constant.*, prod) orelse return error.Overflow;
+                    return;
+                }
+                const lv = try self.ensureTermHasSharedInt(et);
+                for (terms.items) |*tm| {
+                    if (tm.var_id == lv) {
+                        tm.coeff = expr.checkedAdd(tm.coeff, scale) orelse return error.Overflow;
+                        return;
+                    }
+                }
+                try terms.append(self.allocator, .{ .var_id = lv, .coeff = scale });
+            },
+        }
+    }
+
+    fn isPatIntExpr(self: *const SmtSolver, pid: quant_mod.PatTermId) bool {
+        return switch (self.quant.pat_terms.items[pid]) {
+            .int_const, .int_add, .int_sub, .int_mul_const => true,
+            else => false,
+        };
+    }
+
+    fn instantiatePatTerm(self: *SmtSolver, pid: quant_mod.PatTermId, subst: []const TermId) Error!TermId {
         return switch (self.quant.pat_terms.items[pid]) {
             .bvar => |idx| subst[idx],
             .ground => |t| t,
@@ -1893,18 +2595,96 @@ pub const SmtSolver = struct {
                 for (pat_args, 0..) |arg_p, i| ground_args[i] = try self.instantiatePatTerm(arg_p, subst);
                 break :blk try self.euf.mkApp(pa.func_id, ground_args);
             },
+            .array_select => |s| blk: {
+                const arr_t = try self.instantiatePatTerm(s.arr, subst);
+                const idx_t = try self.instantiatePatTerm(s.idx, subst);
+                break :blk try self.mkSelect(s.sort_id, arr_t, idx_t);
+            },
+            .array_store => |st| blk: {
+                const arr_t = try self.instantiatePatTerm(st.arr, subst);
+                const idx_t = try self.instantiatePatTerm(st.idx, subst);
+                const val_t = try self.instantiatePatTerm(st.val, subst);
+                break :blk try self.mkStore(st.sort_id, arr_t, idx_t, val_t);
+            },
+            .int_const => |c| try self.ensureIntConstEufTerm(c),
+            .int_add, .int_sub, .int_mul_const => blk: {
+                var terms: std.ArrayList(lia_mod.Term) = .empty;
+                defer terms.deinit(self.allocator);
+                var constant: i128 = 0;
+                try self.addPatIntLinear(pid, subst, 1, &terms, &constant);
+                var w: usize = 0;
+                for (terms.items) |tm| {
+                    if (tm.coeff != 0) {
+                        terms.items[w] = tm;
+                        w += 1;
+                    }
+                }
+                terms.shrinkRetainingCapacity(w);
+                if (terms.items.len == 0) {
+                    break :blk try self.ensureIntConstEufTerm(constant);
+                }
+                const rv = try self.newIntVar();
+                try terms.append(self.allocator, .{ .var_id = rv, .coeff = -1 });
+                const neg_c = expr.checkedSub(0, constant) orelse return error.Overflow;
+                const eq_lit = try self.mkLiaEq(terms.items, neg_c);
+                try self.sat.addUnit(eq_lit);
+                const et = try self.mkEufConst(self.newFuncSymbol());
+                try self.registerSharedIntTerm(et, rv);
+                break :blk et;
+            },
         };
     }
 
-    fn instantiatePatFormula(self: *SmtSolver, fid: quant_mod.PatFormulaId, subst: []const TermId) sat.Error!sat.Lit {
+    fn instantiatePatFormula(self: *SmtSolver, fid: quant_mod.PatFormulaId, subst: []const TermId) Error!sat.Lit {
         return switch (self.quant.pat_formulas.items[fid]) {
             .bool_const => |b| blk: {
                 const t = try self.newBoolVar();
                 try self.sat.addUnit(t);
                 break :blk if (b) t else sat.neg(t);
             },
-            .eq => |e| try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst)),
-            .neq => |e| sat.neg(try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst))),
+            .ground_lit => |gl| gl,
+            .eq => |e| blk: {
+                if (self.isPatIntExpr(e.lhs) or self.isPatIntExpr(e.rhs)) {
+                    var terms: std.ArrayList(lia_mod.Term) = .empty;
+                    defer terms.deinit(self.allocator);
+                    var constant: i128 = 0;
+                    try self.addPatIntLinear(e.lhs, subst, 1, &terms, &constant);
+                    try self.addPatIntLinear(e.rhs, subst, -1, &terms, &constant);
+                    const rhs = expr.checkedSub(0, constant) orelse return error.Overflow;
+                    break :blk try self.mkLiaEq(terms.items, rhs);
+                }
+                break :blk try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst));
+            },
+            .neq => |e| blk: {
+                if (self.isPatIntExpr(e.lhs) or self.isPatIntExpr(e.rhs)) {
+                    var terms: std.ArrayList(lia_mod.Term) = .empty;
+                    defer terms.deinit(self.allocator);
+                    var constant: i128 = 0;
+                    try self.addPatIntLinear(e.lhs, subst, 1, &terms, &constant);
+                    try self.addPatIntLinear(e.rhs, subst, -1, &terms, &constant);
+                    const rhs = expr.checkedSub(0, constant) orelse return error.Overflow;
+                    break :blk sat.neg(try self.mkLiaEq(terms.items, rhs));
+                }
+                break :blk sat.neg(try self.mkEufEq(try self.instantiatePatTerm(e.lhs, subst), try self.instantiatePatTerm(e.rhs, subst)));
+            },
+            .int_le => |e| blk: {
+                var terms: std.ArrayList(lia_mod.Term) = .empty;
+                defer terms.deinit(self.allocator);
+                var constant: i128 = 0;
+                try self.addPatIntLinear(e.lhs, subst, 1, &terms, &constant);
+                try self.addPatIntLinear(e.rhs, subst, -1, &terms, &constant);
+                const rhs = expr.checkedSub(0, constant) orelse return error.Overflow;
+                break :blk try self.mkLiaLe(terms.items, rhs);
+            },
+            .int_lt => |e| blk: {
+                var terms: std.ArrayList(lia_mod.Term) = .empty;
+                defer terms.deinit(self.allocator);
+                var constant: i128 = 0;
+                try self.addPatIntLinear(e.lhs, subst, 1, &terms, &constant);
+                try self.addPatIntLinear(e.rhs, subst, -1, &terms, &constant);
+                const rhs = expr.checkedSub(0, constant) orelse return error.Overflow;
+                break :blk try self.mkLiaLt(terms.items, rhs);
+            },
             .not_ => |inner| sat.neg(try self.instantiatePatFormula(inner, subst)),
             .and_ => |b| try self.mkAnd(try self.instantiatePatFormula(b.lhs, subst), try self.instantiatePatFormula(b.rhs, subst)),
             .or_ => |b| try self.mkOr(try self.instantiatePatFormula(b.lhs, subst), try self.instantiatePatFormula(b.rhs, subst)),

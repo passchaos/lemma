@@ -44,6 +44,137 @@ pub inline fn fromSigned128(sval: i128, width: u8) u128 {
     return @as(u128, @bitCast(sval)) & widthMask128(width);
 }
 
+/// Overflow-free `|sval|` in `u128` (handles `minInt(i128)` -> `1 << 127` cleanly).
+pub inline fn signedAbs128(sval: i128) u128 {
+    const raw: u128 = @bitCast(sval);
+    return if (sval < 0) (0 -% raw) else raw;
+}
+
+/// Exact SMT-LIB2 `bvsdiv` on `1..128`-bit words (`bvsdiv(s, 0) = (s <s 0) ? 1 : ~0`, `bvsdiv(INT_MIN, -1) = INT_MIN`).
+pub fn sdivConst128(width: u8, va_raw: u128, vb_raw: u128) u128 {
+    const m = widthMask128(width);
+    const sbit = signBitMask128(width);
+    const va = va_raw & m;
+    const vb = vb_raw & m;
+    const sa_neg = (va & sbit) != 0;
+    if (vb == 0) return if (sa_neg) 1 else m;
+    const sb_neg = (vb & sbit) != 0;
+    const abs_a: u128 = if (sa_neg) (0 -% va) & m else va;
+    const abs_b: u128 = if (sb_neg) (0 -% vb) & m else vb;
+    const uq = abs_a / abs_b;
+    return if (sa_neg != sb_neg) (0 -% uq) & m else uq & m;
+}
+
+/// Exact SMT-LIB2 `bvsrem` on `1..128`-bit words (sign follows dividend `va`; `bvsrem(va, 0) == va`).
+pub fn sremConst128(width: u8, va_raw: u128, vb_raw: u128) u128 {
+    const m = widthMask128(width);
+    const sbit = signBitMask128(width);
+    const va = va_raw & m;
+    const vb = vb_raw & m;
+    if (vb == 0) return va;
+    const sa_neg = (va & sbit) != 0;
+    const sb_neg = (vb & sbit) != 0;
+    const abs_a: u128 = if (sa_neg) (0 -% va) & m else va;
+    const abs_b: u128 = if (sb_neg) (0 -% vb) & m else vb;
+    const ur = abs_a % abs_b;
+    return if (sa_neg) (0 -% ur) & m else ur & m;
+}
+
+/// Exact SMT-LIB2 `bvsmod` on `1..128`-bit words (sign follows divisor `vb`; `bvsmod(va, 0) == va`).
+pub fn smodConst128(width: u8, va_raw: u128, vb_raw: u128) u128 {
+    const m = widthMask128(width);
+    const sbit = signBitMask128(width);
+    const va = va_raw & m;
+    const vb = vb_raw & m;
+    if (vb == 0) return va;
+    const sa_neg = (va & sbit) != 0;
+    const sb_neg = (vb & sbit) != 0;
+    const abs_a: u128 = if (sa_neg) (0 -% va) & m else va;
+    const abs_b: u128 = if (sb_neg) (0 -% vb) & m else vb;
+    const ur = abs_a % abs_b;
+    if (ur == 0) return 0;
+    if (!sa_neg and !sb_neg) return ur & m;
+    if (sa_neg and !sb_neg) return ((0 -% ur) +% vb) & m;
+    if (!sa_neg and sb_neg) return (ur +% vb) & m;
+    return (0 -% ur) & m;
+}
+
+/// Exact Hacker's Delight (Ch. 4-3) minimum of `x | y` for `x in [a_in, b_in]`, `y in [c_in, d_in]`.
+pub fn minOrRange128(a_in: u128, b_in: u128, c_in: u128, d_in: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    var a = a_in & mask;
+    const b = b_in & mask;
+    var c = c_in & mask;
+    const d = d_in & mask;
+    var m: u128 = signBitMask128(width);
+    while (m != 0) : (m >>= 1) {
+        if ((~a & c & m) != 0) {
+            const temp = ((a | m) & (0 -% m)) & mask;
+            if (temp <= b) {
+                a = temp;
+                break;
+            }
+        } else if ((a & ~c & m) != 0) {
+            const temp = ((c | m) & (0 -% m)) & mask;
+            if (temp <= d) {
+                c = temp;
+                break;
+            }
+        }
+    }
+    return (a | c) & mask;
+}
+
+/// Exact Hacker's Delight (Ch. 4-3) maximum of `x | y` for `x in [a_in, b_in]`, `y in [c_in, d_in]`.
+pub fn maxOrRange128(a_in: u128, b_in: u128, c_in: u128, d_in: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    const a = a_in & mask;
+    var b = b_in & mask;
+    const c = c_in & mask;
+    var d = d_in & mask;
+    var m: u128 = signBitMask128(width);
+    while (m != 0) : (m >>= 1) {
+        if ((b & d & m) != 0) {
+            const t1 = (b - m) | (m - 1);
+            if (t1 >= a) {
+                b = t1;
+                break;
+            }
+            const t2 = (d - m) | (m - 1);
+            if (t2 >= c) {
+                d = t2;
+                break;
+            }
+        }
+    }
+    return (b | d) & mask;
+}
+
+/// Exact minimum of `x & y` for `x in [a, b]`, `y in [c, d]`.
+pub inline fn minAndRange128(a: u128, b: u128, c: u128, d: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    return (~maxOrRange128((~b) & mask, (~a) & mask, (~d) & mask, (~c) & mask, width)) & mask;
+}
+
+/// Exact maximum of `x & y` for `x in [a, b]`, `y in [c, d]`.
+pub inline fn maxAndRange128(a: u128, b: u128, c: u128, d: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    return (~minOrRange128((~b) & mask, (~a) & mask, (~d) & mask, (~c) & mask, width)) & mask;
+}
+
+/// Exact minimum of `x ^ y` for `x in [a, b]`, `y in [c, d]`.
+pub inline fn minXorRange128(a: u128, b: u128, c: u128, d: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    return minAndRange128(a, b, (~d) & mask, (~c) & mask, width) |
+        minAndRange128((~b) & mask, (~a) & mask, c, d, width);
+}
+
+/// Exact maximum of `x ^ y` for `x in [a, b]`, `y in [c, d]`.
+pub inline fn maxXorRange128(a: u128, b: u128, c: u128, d: u128, width: u8) u128 {
+    const mask = widthMask128(width);
+    return (~minXorRange128(a, b, (~d) & mask, (~c) & mask, width)) & mask;
+}
+
 /// Computes the exact multiplicative inverse of an ODD integer `odd` modulo `2^128`
 /// using 6 iterations of quadratic Newton-Raphson (`x_{k+1} = x_k * (2 - odd * x_k)`).
 pub inline fn modInverseOdd128(odd: u128) u128 {
@@ -230,6 +361,45 @@ pub const BvAbsVal = struct {
         return sv >= self.smin and sv <= self.smax;
     }
 
+    const UnsignedSeg = struct { lo: u128, hi: u128 };
+    const SegPair = struct { len: u8, items: [2]UnsignedSeg };
+
+    /// Decomposes `self` into its 1 or 2 contiguous unsigned intervals (`[0, smax]` and `[2^w + smin, umax]` when straddling 0).
+    pub inline fn unsignedSegments(self: BvAbsVal) SegPair {
+        const w = self.width;
+        const sbit = signBitMask128(w);
+        if (self.smin < 0 and self.smax >= 0 and self.umin < sbit and self.umax >= sbit) {
+            const pos_hi = @min(self.umax, @as(u128, @intCast(self.smax)));
+            const neg_lo = @max(self.umin, fromSigned128(self.smin, w));
+            if (self.umin <= pos_hi and neg_lo <= self.umax) {
+                return .{
+                    .len = 2,
+                    .items = .{
+                        .{ .lo = self.umin, .hi = pos_hi },
+                        .{ .lo = neg_lo, .hi = self.umax },
+                    },
+                };
+            }
+        }
+        return .{ .len = 1, .items = .{ .{ .lo = self.umin, .hi = self.umax }, .{ .lo = 0, .hi = 0 } } };
+    }
+
+    inline fn rangePrefixKnownBits(lo: u128, hi: u128, m: u128) struct { kz: u128, k1: u128 } {
+        const diff = lo ^ hi;
+        const prefix_mask: u128 = if (diff == 0)
+            m
+        else blk: {
+            const lz: u32 = @clz(diff);
+            const diff_width: u8 = @intCast(128 - lz);
+            break :blk (~lowMaskBelow(diff_width)) & m;
+        };
+        return .{
+            .kz = (~lo) & prefix_mask,
+            .k1 = lo & prefix_mask,
+        };
+    }
+
+    /// Exact Galois reduced product of `KnownBits(w) × UnsignedInterval(w) × SignedInterval(w)`.
     pub fn normalize(self: BvAbsVal) BvAbsVal {
         if (self.empty) return bottom(self.width);
         const w = self.width;
@@ -255,53 +425,82 @@ pub const BvAbsVal = struct {
             const prev_slo = s_lo;
             const prev_shi = s_hi;
 
+            if ((kz & sbit) != 0) s_lo = @max(s_lo, 0);
+            if ((k1 & sbit) != 0) s_hi = @min(s_hi, -1);
+            if (s_lo > s_hi) return bottom(w);
+
             if (s_lo >= 0) {
                 kz |= sbit;
                 u_lo = @max(u_lo, @as(u128, @intCast(s_lo)));
                 u_hi = @min(u_hi, @as(u128, @intCast(s_hi)));
+                if (u_lo > u_hi) return bottom(w);
+                u_lo = minCompatibleAbove(u_lo, kz, k1, w) orelse return bottom(w);
+                u_hi = maxCompatibleBelow(u_hi, kz, k1, w) orelse return bottom(w);
+                if (u_lo > u_hi) return bottom(w);
+                const pk = rangePrefixKnownBits(u_lo, u_hi, m);
+                kz |= pk.kz;
+                k1 |= pk.k1;
+                s_lo = @intCast(u_lo);
+                s_hi = @intCast(u_hi);
             } else if (s_hi < 0) {
                 k1 |= sbit;
                 u_lo = @max(u_lo, fromSigned128(s_lo, w));
                 u_hi = @min(u_hi, fromSigned128(s_hi, w));
+                if (u_lo > u_hi) return bottom(w);
+                u_lo = minCompatibleAbove(u_lo, kz, k1, w) orelse return bottom(w);
+                u_hi = maxCompatibleBelow(u_hi, kz, k1, w) orelse return bottom(w);
+                if (u_lo > u_hi) return bottom(w);
+                const pk = rangePrefixKnownBits(u_lo, u_hi, m);
+                kz |= pk.kz;
+                k1 |= pk.k1;
+                s_lo = sext128(u_lo, w);
+                s_hi = sext128(u_hi, w);
             } else {
-                const pos_cap: u128 = @intCast(s_hi);
-                const neg_floor: u128 = fromSigned128(s_lo, w);
-                if (u_lo > pos_cap) {
-                    s_hi = -1;
-                    k1 |= sbit;
-                    u_lo = @max(u_lo, neg_floor);
-                } else if (u_hi < neg_floor) {
-                    s_lo = 0;
+                // Signed range straddles zero (`s_lo < 0 <= s_hi`): intersect both two's-complement halves with `(kz, k1)`!
+                const pos_floor = u_lo;
+                const pos_cap = @min(u_hi, @as(u128, @intCast(s_hi)));
+                const neg_floor = @max(u_lo, fromSigned128(s_lo, w));
+                const neg_cap = u_hi;
+
+                const pos_min = if (pos_floor <= pos_cap) minCompatibleAbove(pos_floor, kz | sbit, k1, w) else null;
+                const pos_max = if (pos_floor <= pos_cap) maxCompatibleBelow(pos_cap, kz | sbit, k1, w) else null;
+                const pos_ok = pos_min != null and pos_max != null and pos_min.? <= pos_max.?;
+
+                const neg_min = if (neg_floor <= neg_cap) minCompatibleAbove(neg_floor, kz, k1 | sbit, w) else null;
+                const neg_max = if (neg_floor <= neg_cap) maxCompatibleBelow(neg_cap, kz, k1 | sbit, w) else null;
+                const neg_ok = neg_min != null and neg_max != null and neg_min.? <= neg_max.?;
+
+                if (!pos_ok and !neg_ok) return bottom(w);
+                if (pos_ok and !neg_ok) {
                     kz |= sbit;
-                    u_hi = @min(u_hi, pos_cap);
+                    u_lo = pos_min.?;
+                    u_hi = pos_max.?;
+                    const pk = rangePrefixKnownBits(u_lo, u_hi, m);
+                    kz |= pk.kz;
+                    k1 |= pk.k1;
+                    s_lo = @intCast(u_lo);
+                    s_hi = @intCast(u_hi);
+                } else if (!pos_ok and neg_ok) {
+                    k1 |= sbit;
+                    u_lo = neg_min.?;
+                    u_hi = neg_max.?;
+                    const pk = rangePrefixKnownBits(u_lo, u_hi, m);
+                    kz |= pk.kz;
+                    k1 |= pk.k1;
+                    s_lo = sext128(u_lo, w);
+                    s_hi = sext128(u_hi, w);
+                } else {
+                    u_lo = pos_min.?;
+                    u_hi = neg_max.?;
+                    s_lo = sext128(neg_min.?, w);
+                    s_hi = @intCast(pos_max.?);
+                    const pk_pos = rangePrefixKnownBits(pos_min.?, pos_max.?, m);
+                    const pk_neg = rangePrefixKnownBits(neg_min.?, neg_max.?, m);
+                    kz |= (pk_pos.kz & pk_neg.kz);
+                    k1 |= (pk_pos.k1 & pk_neg.k1);
                 }
             }
-            if ((kz & k1) != 0 or u_lo > u_hi or s_lo > s_hi) return bottom(w);
 
-            u_lo = minCompatibleAbove(u_lo, kz, k1, w) orelse return bottom(w);
-            u_hi = maxCompatibleBelow(u_hi, kz, k1, w) orelse return bottom(w);
-            if (u_lo > u_hi) return bottom(w);
-
-            const diff = u_lo ^ u_hi;
-            const prefix_mask: u128 = if (diff == 0)
-                m
-            else blk: {
-                const lz: u32 = @clz(diff);
-                const diff_width: u8 = @intCast(128 - lz);
-                break :blk (~lowMaskBelow(diff_width)) & m;
-            };
-            k1 |= (u_lo & prefix_mask);
-            kz |= ((~u_lo) & prefix_mask);
-
-            if ((kz & sbit) != 0 or u_hi < sbit) {
-                kz |= sbit;
-                s_lo = @max(s_lo, @as(i128, @intCast(u_lo)));
-                s_hi = @min(s_hi, @as(i128, @intCast(u_hi)));
-            } else if ((k1 & sbit) != 0 or u_lo >= sbit) {
-                k1 |= sbit;
-                s_lo = @max(s_lo, sext128(u_lo, w));
-                s_hi = @min(s_hi, sext128(u_hi, w));
-            }
             if (kz == prev_kz and k1 == prev_k1 and u_lo == prev_ulo and u_hi == prev_uhi and s_lo == prev_slo and s_hi == prev_shi) break;
         }
 
@@ -350,14 +549,15 @@ pub const BvAbsVal = struct {
                 const target = @min(self.umax, fromSigned128(self.smax, self.width));
                 v = maxCompatibleBelow(target, self.known_zero, self.known_one, self.width) orelse self.umax;
             } else {
+                const sbit = signBitMask128(self.width);
                 const pos_hi = @min(self.umax, @as(u128, @intCast(self.smax)));
                 if (self.umin <= pos_hi) {
-                    if (minCompatibleAbove(self.umin, self.known_zero, self.known_one, self.width)) |cand| {
+                    if (minCompatibleAbove(self.umin, self.known_zero | sbit, self.known_one, self.width)) |cand| {
                         if (cand <= pos_hi) return cand;
                     }
                 }
                 const neg_lo = @max(self.umin, fromSigned128(self.smin, self.width));
-                if (minCompatibleAbove(neg_lo, self.known_zero, self.known_one, self.width)) |cand| {
+                if (minCompatibleAbove(neg_lo, self.known_zero, self.known_one | sbit, self.width)) |cand| {
                     if (cand <= self.umax) return cand;
                 }
             }
@@ -384,20 +584,62 @@ pub const BvAbsVal = struct {
         return evalSub(constant(a.width, 0), a);
     }
 
+    fn evalBitwiseReduced(a: BvAbsVal, b: BvAbsVal, kz: u128, k1: u128, kind: enum { and_, or_, xor }) BvAbsVal {
+        const w = a.width;
+        const m = widthMask128(w);
+        const sbit = signBitMask128(w);
+        const sa = a.unsignedSegments();
+        const sb = b.unsignedSegments();
+
+        var u_lo: u128 = m;
+        var u_hi: u128 = 0;
+        var s_lo: i128 = signMax128(w);
+        var s_hi: i128 = signMin128(w);
+
+        for (sa.items[0..sa.len]) |seg_a| {
+            for (sb.items[0..sb.len]) |seg_b| {
+                const p_lo = switch (kind) {
+                    .and_ => minAndRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                    .or_ => minOrRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                    .xor => minXorRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                };
+                const p_hi = switch (kind) {
+                    .and_ => maxAndRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                    .or_ => maxOrRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                    .xor => maxXorRange128(seg_a.lo, seg_a.hi, seg_b.lo, seg_b.hi, w),
+                };
+                u_lo = @min(u_lo, p_lo);
+                u_hi = @max(u_hi, p_hi);
+                if (p_hi < sbit) {
+                    s_lo = @min(s_lo, @as(i128, @intCast(p_lo)));
+                    s_hi = @max(s_hi, @as(i128, @intCast(p_hi)));
+                } else if (p_lo >= sbit) {
+                    s_lo = @min(s_lo, sext128(p_lo, w));
+                    s_hi = @max(s_hi, sext128(p_hi, w));
+                } else {
+                    s_lo = signMin128(w);
+                    s_hi = signMax128(w);
+                }
+            }
+        }
+
+        return (BvAbsVal{
+            .width = w,
+            .known_zero = kz,
+            .known_one = k1,
+            .umin = @max(u_lo, k1),
+            .umax = @min(u_hi, m & ~kz),
+            .smin = s_lo,
+            .smax = s_hi,
+        }).normalize();
+    }
+
     pub fn evalAnd(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
         if (a.empty or b.empty) return bottom(a.width);
         const m = widthMask128(a.width);
         const kz = (a.known_zero | b.known_zero) & m;
         const k1 = (a.known_one & b.known_one) & m;
-        return (BvAbsVal{
-            .width = a.width,
-            .known_zero = kz,
-            .known_one = k1,
-            .umin = k1,
-            .umax = @min(a.umax, b.umax) & ~kz,
-            .smin = signMin128(a.width),
-            .smax = signMax128(a.width),
-        }).normalize();
+        return evalBitwiseReduced(a, b, kz, k1, .and_);
     }
 
     pub fn evalOr(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
@@ -405,15 +647,7 @@ pub const BvAbsVal = struct {
         const m = widthMask128(a.width);
         const kz = (a.known_zero & b.known_zero) & m;
         const k1 = (a.known_one | b.known_one) & m;
-        return (BvAbsVal{
-            .width = a.width,
-            .known_zero = kz,
-            .known_one = k1,
-            .umin = @max(a.umin, b.umin) | k1,
-            .umax = @min(m & ~kz, a.umax | b.umax),
-            .smin = signMin128(a.width),
-            .smax = signMax128(a.width),
-        }).normalize();
+        return evalBitwiseReduced(a, b, kz, k1, .or_);
     }
 
     pub fn evalXor(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
@@ -421,15 +655,7 @@ pub const BvAbsVal = struct {
         const m = widthMask128(a.width);
         const kz = ((a.known_zero & b.known_zero) | (a.known_one & b.known_one)) & m;
         const k1 = ((a.known_zero & b.known_one) | (a.known_one & b.known_zero)) & m;
-        return (BvAbsVal{
-            .width = a.width,
-            .known_zero = kz,
-            .known_one = k1,
-            .umin = k1,
-            .umax = m & ~kz,
-            .smin = signMin128(a.width),
-            .smax = signMax128(a.width),
-        }).normalize();
+        return evalBitwiseReduced(a, b, kz, k1, .xor);
     }
 
     pub fn evalAdd(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
@@ -456,21 +682,35 @@ pub const BvAbsVal = struct {
 
         var u_lo: u128 = 0;
         var u_hi: u128 = m;
-        const hi_sum = @addWithOverflow(a.umax, b.umax);
-        if (hi_sum[1] == 0 and hi_sum[0] <= m) {
-            u_lo = a.umin + b.umin;
-            u_hi = hi_sum[0];
-        } else {
-            const lo_sum = @addWithOverflow(a.umin, b.umin);
-            const lo_wrapped = lo_sum[1] != 0 or lo_sum[0] > m;
-            if (lo_wrapped) {
-                const w_lo = lo_sum[0] & m;
-                const w_hi = hi_sum[0] & m;
-                if (w_lo <= w_hi) {
-                    u_lo = w_lo;
-                    u_hi = w_hi;
+        const sa = a.unsignedSegments();
+        const sb = b.unsignedSegments();
+        var seg_u_lo: u128 = m;
+        var seg_u_hi: u128 = 0;
+        var seg_exact = true;
+        for (sa.items[0..sa.len]) |seg_a| {
+            for (sb.items[0..sb.len]) |seg_b| {
+                const hi_s = @addWithOverflow(seg_a.hi, seg_b.hi);
+                const lo_s = @addWithOverflow(seg_a.lo, seg_b.lo);
+                if (hi_s[1] == 0 and hi_s[0] <= m) {
+                    seg_u_lo = @min(seg_u_lo, lo_s[0]);
+                    seg_u_hi = @max(seg_u_hi, hi_s[0]);
+                } else if (lo_s[1] != 0 or lo_s[0] > m) {
+                    const w_lo = lo_s[0] & m;
+                    const w_hi = hi_s[0] & m;
+                    if (w_lo <= w_hi) {
+                        seg_u_lo = @min(seg_u_lo, w_lo);
+                        seg_u_hi = @max(seg_u_hi, w_hi);
+                    } else {
+                        seg_exact = false;
+                    }
+                } else {
+                    seg_exact = false;
                 }
             }
+        }
+        if (seg_exact and seg_u_lo <= seg_u_hi) {
+            u_lo = seg_u_lo;
+            u_hi = seg_u_hi;
         }
 
         var s_lo = signMin128(w);
@@ -480,6 +720,22 @@ pub const BvAbsVal = struct {
         if (s_add_lo[1] == 0 and s_add_hi[1] == 0 and s_add_lo[0] >= s_lo and s_add_hi[0] <= s_hi) {
             s_lo = s_add_lo[0];
             s_hi = s_add_hi[0];
+        } else if (s_add_hi[1] != 0 and s_add_lo[1] != 0 and s_add_lo[0] < s_lo and s_add_hi[0] < s_lo) {
+            // Exact two's-complement negative wrap-around into positive signed territory (`INT_MIN - k` -> `INT_MAX + 1 - k`)!
+            const w_slo = sext128(fromSigned128(a.smin, w) +% fromSigned128(b.smin, w), w);
+            const w_shi = sext128(fromSigned128(a.smax, w) +% fromSigned128(b.smax, w), w);
+            if (w_slo <= w_shi and w_slo >= 0) {
+                s_lo = w_slo;
+                s_hi = w_shi;
+            }
+        } else if ((s_add_lo[1] != 0 or s_add_lo[0] > s_hi) and (s_add_hi[1] != 0 or s_add_hi[0] > s_hi)) {
+            // Exact two's-complement positive wrap-around into negative signed territory (`INT_MAX + k` -> `INT_MIN + k - 1`)!
+            const w_slo = sext128(fromSigned128(a.smin, w) +% fromSigned128(b.smin, w), w);
+            const w_shi = sext128(fromSigned128(a.smax, w) +% fromSigned128(b.smax, w), w);
+            if (w_slo <= w_shi and w_shi < 0) {
+                s_lo = w_slo;
+                s_hi = w_shi;
+            }
         }
 
         return (BvAbsVal{
@@ -579,7 +835,15 @@ pub const BvAbsVal = struct {
         if (a.empty or b.empty) return bottom(a.width);
         const w = a.width;
         const m = widthMask128(w);
+        if (a.isConst()) |ca| {
+            if (b.isConst()) |cb| return constant(w, if (cb == 0) m else ca / cb);
+        }
         if (b.umin > 0) {
+            if (b.isConst()) |cb| {
+                if ((cb & (cb - 1)) == 0) {
+                    return evalLshr(a, constant(w, @ctz(cb)));
+                }
+            }
             return fromUnsignedRange(w, a.umin / b.umax, a.umax / b.umin);
         }
         if (b.umax == 0) {
@@ -591,27 +855,122 @@ pub const BvAbsVal = struct {
     pub fn evalUrem(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
         if (a.empty or b.empty) return bottom(a.width);
         const w = a.width;
+        const m = widthMask128(w);
         if (a.isConst()) |ca| {
             if (b.isConst()) |cb| return constant(w, if (cb == 0) ca else ca % cb);
         }
         if (b.umin > 0) {
             const rem_hi = @min(a.umax, b.umax - 1);
             if (b.isConst()) |cb| {
+                if ((cb & (cb - 1)) == 0) {
+                    var r = evalAnd(a, constant(w, cb - 1));
+                    if (a.umin / cb == a.umax / cb) {
+                        r = meet(r, fromUnsignedRange(w, a.umin % cb, a.umax % cb));
+                    }
+                    return r;
+                }
                 if (a.umin / cb == a.umax / cb) {
                     return fromUnsignedRange(w, a.umin % cb, a.umax % cb);
                 }
-                if ((cb & (cb - 1)) == 0) {
-                    const mask_k = cb - 1;
-                    var r = fromUnsignedRange(w, 0, rem_hi);
-                    r.known_zero |= (~mask_k & widthMask128(w)) | (a.known_zero & mask_k);
-                    r.known_one |= (a.known_one & mask_k);
-                    return r.normalize();
-                }
             }
-            return fromUnsignedRange(w, 0, rem_hi);
+            // Modular congruence preservation: if `b` is a multiple of `2^k` (`b.known_zero` has `k` trailing 1s),
+            // then `(a % b) & (2^k - 1) == a & (2^k - 1)`!
+            const b_max = m & ~b.known_zero;
+            const tz_b: u8 = if (b_max == 0) 0 else @intCast(@min(@as(u32, w), @as(u32, @ctz(b_max))));
+            var r = fromUnsignedRange(w, 0, rem_hi);
+            if (tz_b > 0) {
+                const low_m = lowMaskBelow(tz_b) & m;
+                r.known_zero |= a.known_zero & low_m;
+                r.known_one |= a.known_one & low_m;
+                r = r.normalize();
+            }
+            return r;
         }
         if (b.umax == 0) return a;
         return fromUnsignedRange(w, 0, a.umax);
+    }
+
+    pub fn evalSdiv(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
+        if (a.empty or b.empty) return bottom(a.width);
+        const w = a.width;
+        const m = widthMask128(w);
+        if (a.isConst()) |ca| {
+            if (b.isConst()) |cb| return constant(w, sdivConst128(w, ca, cb));
+        }
+        if (b.smin == 0 and b.smax == 0) {
+            if (a.smin >= 0) return constant(w, m);
+            if (a.smax < 0) return constant(w, 1);
+            return (BvAbsVal{
+                .width = w,
+                .known_zero = 0,
+                .known_one = 1,
+                .umin = 1,
+                .umax = m,
+                .smin = -1,
+                .smax = 1,
+            }).normalize();
+        }
+        // Divisor strictly non-zero (`b.smin > 0` or `b.smax < 0`):
+        if (b.smin > 0 or b.smax < 0) {
+            const min_val = signMin128(w);
+            const can_overflow = (a.smin == min_val) and (b.smin <= -1 and b.smax >= -1);
+            if (!can_overflow) {
+                const q00 = @divTrunc(a.smin, b.smin);
+                const q01 = @divTrunc(a.smin, b.smax);
+                const q10 = @divTrunc(a.smax, b.smin);
+                const q11 = @divTrunc(a.smax, b.smax);
+                const q_lo = @min(@min(q00, q01), @min(q10, q11));
+                const q_hi = @max(@max(q00, q01), @max(q10, q11));
+                var res = fromSignedRange(w, q_lo, q_hi);
+                if (a.smin >= 0 and b.smin > 0) {
+                    res = meet(res, evalUdiv(a, b));
+                }
+                return res;
+            }
+        }
+        return top(w);
+    }
+
+    pub fn evalSrem(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
+        if (a.empty or b.empty) return bottom(a.width);
+        const w = a.width;
+        const m = widthMask128(w);
+        if (a.isConst()) |ca| {
+            if (b.isConst()) |cb| return constant(w, sremConst128(w, ca, cb));
+        }
+        if (b.smin == 0 and b.smax == 0) return a;
+        if (b.smin > 0 or b.smax < 0) {
+            if (a.smin >= 0 and b.smin > 0) return evalUrem(a, b);
+            const abs_b_max = @max(signedAbs128(b.smin), signedAbs128(b.smax));
+            const cap_u: u128 = if (abs_b_max > 0) abs_b_max - 1 else 0;
+            const cap_i: i128 = @intCast(@min(cap_u, @as(u128, @intCast(signMax128(w)))));
+            var s_lo: i128 = -cap_i;
+            var s_hi: i128 = cap_i;
+            if (a.smin >= 0) {
+                s_lo = 0;
+                s_hi = @min(a.smax, cap_i);
+            } else if (a.smax <= 0) {
+                s_hi = 0;
+                if (a.smin > signMin128(w)) s_lo = @max(a.smin, -cap_i);
+            } else {
+                s_hi = @min(a.smax, cap_i);
+                if (a.smin > signMin128(w)) s_lo = @max(a.smin, -cap_i);
+            }
+            var res = fromSignedRange(w, s_lo, s_hi);
+            // If `b` is even (`(b.known_zero & 1) == 1`) and `a >=s 0`, low bits match `a`:
+            if (a.smin >= 0) {
+                const b_max = m & ~b.known_zero;
+                const tz_b: u8 = if (b_max == 0) 0 else @intCast(@min(@as(u32, w - 1), @as(u32, @ctz(b_max))));
+                if (tz_b > 0) {
+                    const low_m = lowMaskBelow(tz_b) & m;
+                    res.known_zero |= a.known_zero & low_m;
+                    res.known_one |= a.known_one & low_m;
+                    res = res.normalize();
+                }
+            }
+            return res;
+        }
+        return top(w);
     }
 
     pub fn evalShl(a: BvAbsVal, b: BvAbsVal) BvAbsVal {
@@ -1010,6 +1369,35 @@ pub const Invertibility = struct {
     pub fn invertXor(width: u8, s_raw: u128, t_raw: u128) u128 {
         return (s_raw ^ t_raw) & widthMask128(width);
     }
+
+    pub fn invertSdivLeft(width: u8, s_raw: u128, t_raw: u128, free_bits: u128) ?u128 {
+        const m = widthMask128(width);
+        const s = s_raw & m;
+        const t = t_raw & m;
+        if (s == 0) {
+            const sbit = signBitMask128(width);
+            if (t == m) return (free_bits & m) & ~sbit;
+            if (t == 1) return ((free_bits & m) | sbit);
+            return null;
+        }
+        const ss = sext128(s, width);
+        const st = sext128(t, width);
+        if (ss == -1 and st == signMin128(width)) return fromSigned128(signMin128(width), width);
+        const prod = @mulWithOverflow(ss, st);
+        if (prod[1] != 0 or prod[0] < signMin128(width) or prod[0] > signMax128(width)) return null;
+        const cand = fromSigned128(prod[0], width);
+        if (sdivConst128(width, cand, s) == t) return cand;
+        return null;
+    }
+
+    pub fn invertSremLeft(width: u8, s_raw: u128, t_raw: u128) ?u128 {
+        const m = widthMask128(width);
+        const s = s_raw & m;
+        const t = t_raw & m;
+        if (s == 0) return t;
+        if (sremConst128(width, t, s) == t) return t;
+        return null;
+    }
 };
 
 pub const PropOp = enum(u8) {
@@ -1025,6 +1413,8 @@ pub const PropOp = enum(u8) {
     mul,
     udiv,
     urem,
+    sdiv,
+    srem,
     shl,
     lshr,
     ashr,
@@ -1570,6 +1960,7 @@ pub const BvPropSolver = struct {
             return self.bvConst(m, w);
         }
         const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
         if (na.op == .xor) {
             if (na.a == b) {
                 self.stats.rewrites_applied += 1;
@@ -1579,8 +1970,25 @@ pub const BvPropSolver = struct {
                 self.stats.rewrites_applied += 1;
                 return na.a;
             }
+            if (nb.op == .xor) {
+                if (na.a == nb.a) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.b, nb.b);
+                }
+                if (na.a == nb.b) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.b, nb.a);
+                }
+                if (na.b == nb.a) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.a, nb.b);
+                }
+                if (na.b == nb.b) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.a, nb.a);
+                }
+            }
         }
-        const nb = self.nodes.items[b];
         if (nb.op == .xor) {
             if (nb.a == a) {
                 self.stats.rewrites_applied += 1;
@@ -1869,6 +2277,87 @@ pub const BvPropSolver = struct {
             }
         }
         return self.mkNode(.{ .op = .urem, .width = w, .a = a, .b = b });
+    }
+
+    pub fn bvSdiv(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(b)) |cb| {
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(sdivConst128(w, ca, cb), w);
+                }
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    const sbit = try self.bvExtract(a, w - 1, w - 1);
+                    return self.bvIte(sbit, try self.bvConst(1, w), try self.bvConst(m, w));
+                }
+                if (cb == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (cb == m) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvNeg(a);
+                }
+            }
+        }
+        return self.mkNode(.{ .op = .sdiv, .width = w, .a = a, .b = b });
+    }
+
+    pub fn bvSrem(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(b)) |cb| {
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(sremConst128(w, ca, cb), w);
+                }
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (cb == 1 or cb == m) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+            }
+        }
+        return self.mkNode(.{ .op = .srem, .width = w, .a = a, .b = b });
+    }
+
+    /// Exact SMT-LIB2 `bvsmod(a, b)` lowered cleanly over `.srem`, `.add`, `.ite`, and `.slt`.
+    pub fn bvSmod(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(b)) |cb| {
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(smodConst128(w, ca, cb), w);
+                }
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (cb == 1 or cb == m) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+            }
+        }
+        const z = try self.bvConst(0, w);
+        const rem = try self.bvSrem(a, b);
+        const b_is_zero = try self.bvEq(b, z);
+        const rem_is_zero = try self.bvEq(rem, z);
+        const a_neg = try self.bvSlt(a, z);
+        const b_neg = try self.bvSlt(b, z);
+        const diff_sign = try self.bvXor(a_neg, b_neg);
+        const adj = try self.bvAdd(rem, b);
+        const nz_mod = try self.bvIte(diff_sign, adj, rem);
+        return self.bvIte(b_is_zero, a, try self.bvIte(rem_is_zero, z, nz_mod));
     }
 
     pub fn bvShl(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
@@ -2449,6 +2938,8 @@ pub const BvPropSolver = struct {
             .mul => BvAbsVal.evalMul(da, db),
             .udiv => BvAbsVal.evalUdiv(da, db),
             .urem => BvAbsVal.evalUrem(da, db),
+            .sdiv => BvAbsVal.evalSdiv(da, db),
+            .srem => BvAbsVal.evalSrem(da, db),
             .shl => BvAbsVal.evalShl(da, db),
             .lshr => BvAbsVal.evalLshr(da, db),
             .ashr => BvAbsVal.evalAshr(da, db),
@@ -2573,13 +3064,13 @@ pub const BvPropSolver = struct {
                 return try self.refineMulOperand(nd.width, nd.b, nd.a, dt2);
             },
             .udiv => {
+                const m = widthMask128(nd.width);
                 const da = self.domains.items[nd.a];
                 const db = self.domains.items[nd.b];
                 if (dt.isConst()) |ct| {
                     if (db.isConst()) |cs| {
                         if (!Invertibility.canInvertUdivLeft(nd.width, cs, ct)) return false;
                         if (cs > 0) {
-                            const m = widthMask128(nd.width);
                             const lo = cs * ct;
                             const hi = lo + @min(cs - 1, m - lo);
                             if (!(try self.tightenNode(nd.a, BvAbsVal.fromUnsignedRange(nd.width, lo, hi)))) return false;
@@ -2589,37 +3080,72 @@ pub const BvPropSolver = struct {
                         if (!Invertibility.canInvertUdivRight(nd.width, ca, ct)) return false;
                     }
                 }
-                if (db.umin >= 1) {
-                    const m = widthMask128(nd.width);
-                    const lo_ov = @mulWithOverflow(dt.umin, db.umin);
+                if (dt.umax < m) {
+                    // `udiv(a, b) < ~0` => `b != 0`!
+                    if (!(try self.tightenNode(nd.b, BvAbsVal.fromUnsignedRange(nd.width, 1, m)))) return false;
+                }
+                const db2 = self.domains.items[nd.b];
+                if (db2.umin >= 1) {
+                    const lo_ov = @mulWithOverflow(dt.umin, db2.umin);
                     if (lo_ov[1] != 0 or lo_ov[0] > m) return false;
                     var hi_bound: u128 = m;
                     if (dt.umax < m) {
-                        const up_ov = @mulWithOverflow(dt.umax + 1, db.umax);
+                        const up_ov = @mulWithOverflow(dt.umax + 1, db2.umax);
                         if (up_ov[1] == 0 and up_ov[0] >= 1 and up_ov[0] - 1 <= m) {
                             hi_bound = up_ov[0] - 1;
                         }
                     }
                     if (!(try self.tightenNode(nd.a, BvAbsVal.fromUnsignedRange(nd.width, lo_ov[0], hi_bound)))) return false;
+                    const da2 = self.domains.items[nd.a];
+                    if (dt.umin >= 1) {
+                        const b_hi = da2.umax / dt.umin;
+                        if (b_hi < 1) return false;
+                        var b_lo: u128 = 1;
+                        if (dt.umax < m) {
+                            b_lo = @max(@as(u128, 1), (da2.umin / (dt.umax + 1)) + 1);
+                        }
+                        if (b_lo > b_hi) return false;
+                        if (!(try self.tightenNode(nd.b, BvAbsVal.fromUnsignedRange(nd.width, b_lo, b_hi)))) return false;
+                    }
                 }
                 return true;
             },
             .urem => {
+                const m = widthMask128(nd.width);
                 const da = self.domains.items[nd.a];
                 const db = self.domains.items[nd.b];
-                if (!(try self.tightenNode(nd.a, BvAbsVal.fromUnsignedRange(nd.width, dt.umin, widthMask128(nd.width))))) return false;
+                if (!(try self.tightenNode(nd.a, BvAbsVal.fromUnsignedRange(nd.width, dt.umin, m)))) return false;
+                if (db.umin >= 1) {
+                    if (dt.umin >= db.umax) return false;
+                    if (!(try self.tightenNode(nd.b, BvAbsVal.fromUnsignedRange(nd.width, @max(db.umin, dt.umin + 1), m)))) return false;
+                }
+                const db2 = self.domains.items[nd.b];
+                if (db2.umin >= 1) {
+                    const b_max = m & ~db2.known_zero;
+                    const tz_b: u8 = if (b_max == 0) 0 else @intCast(@min(@as(u32, nd.width), @as(u32, @ctz(b_max))));
+                    if (tz_b > 0) {
+                        const mask_k = lowMaskBelow(tz_b) & m;
+                        var ra = BvAbsVal.top(nd.width);
+                        ra.known_one = dt.known_one & mask_k;
+                        ra.known_zero = dt.known_zero & mask_k;
+                        if (!(try self.tightenNode(nd.a, ra.normalize()))) return false;
+                    }
+                    const da2 = self.domains.items[nd.a];
+                    if (db2.isConst()) |cs| {
+                        if (da2.umin / cs == da2.umax / cs) {
+                            const q = da2.umin / cs;
+                            const lo = q * cs + dt.umin;
+                            const hi = q * cs + @min(dt.umax, cs - 1);
+                            if (lo > hi) return false;
+                            if (!(try self.tightenNode(nd.a, BvAbsVal.fromUnsignedRange(nd.width, lo, hi)))) return false;
+                        }
+                    }
+                }
                 if (dt.isConst()) |ct| {
-                    if (db.isConst()) |cs| {
+                    if (db2.isConst()) |cs| {
                         if (!Invertibility.canInvertUremLeft(nd.width, cs, ct)) return false;
                         if (cs == 0) {
                             return try self.tightenNode(nd.a, BvAbsVal.constant(nd.width, ct));
-                        }
-                        if ((cs & (cs - 1)) == 0) {
-                            const mask_k = cs - 1;
-                            var ra = BvAbsVal.top(nd.width);
-                            ra.known_one = ct & mask_k;
-                            ra.known_zero = (~ct) & mask_k;
-                            if (!(try self.tightenNode(nd.a, ra.normalize()))) return false;
                         }
                     }
                     if (da.isConst()) |ca| {
@@ -2628,7 +3154,84 @@ pub const BvPropSolver = struct {
                 }
                 return true;
             },
+            .sdiv => {
+                const da = self.domains.items[nd.a];
+                const db = self.domains.items[nd.b];
+                if (da.isConst()) |ca| {
+                    if (db.isConst()) |cb| {
+                        if (!dt.contains(sdivConst128(nd.width, ca, cb))) return false;
+                    }
+                }
+                if (db.smin > 0) {
+                    const s_min_lim = signMin128(nd.width);
+                    const s_max_lim = signMax128(nd.width);
+                    // For `b > 0`, `q = @divTrunc(a, b)` =>
+                    // if `q >= 0`: `a in [q * b_min, (q + 1) * b_max - 1]`
+                    // if `q <= 0`: `a in [(q - 1) * b_max + 1, q * b_min]`
+                    var new_slo: i128 = s_min_lim;
+                    var new_shi: i128 = s_max_lim;
+                    if (dt.smin > 0) {
+                        const lo_ov = @mulWithOverflow(dt.smin, db.smin);
+                        if (lo_ov[1] != 0 or lo_ov[0] > s_max_lim) return false;
+                        new_slo = lo_ov[0];
+                    } else if (dt.smin < 0) {
+                        if (dt.smin > s_min_lim) {
+                            const lo_ov = @mulWithOverflow(dt.smin - 1, db.smax);
+                            if (lo_ov[1] == 0 and lo_ov[0] + 1 >= s_min_lim) new_slo = lo_ov[0] + 1;
+                        }
+                    } else {
+                        // `dt.smin == 0`: `a > -b_max`, so `a >= -(b_max - 1)`
+                        new_slo = -(db.smax - 1);
+                    }
+                    if (dt.smax < 0) {
+                        const hi_ov = @mulWithOverflow(dt.smax, db.smin);
+                        if (hi_ov[1] != 0 or hi_ov[0] < s_min_lim) return false;
+                        new_shi = hi_ov[0];
+                    } else if (dt.smax > 0) {
+                        if (dt.smax < s_max_lim) {
+                            const hi_ov = @mulWithOverflow(dt.smax + 1, db.smax);
+                            if (hi_ov[1] == 0 and hi_ov[0] - 1 <= s_max_lim) new_shi = hi_ov[0] - 1;
+                        }
+                    } else {
+                        // `dt.smax == 0`: `a < b_max`, so `a <= b_max - 1`
+                        new_shi = db.smax - 1;
+                    }
+                    if (new_slo > new_shi) return false;
+                    if (!(try self.tightenNode(nd.a, BvAbsVal.fromSignedRange(nd.width, new_slo, new_shi)))) return false;
+                }
+                return true;
+            },
+            .srem => {
+                const da = self.domains.items[nd.a];
+                const db = self.domains.items[nd.b];
+                if (da.isConst()) |ca| {
+                    if (db.isConst()) |cb| {
+                        if (!dt.contains(sremConst128(nd.width, ca, cb))) return false;
+                    }
+                }
+                if (dt.smin > 0) {
+                    // Strictly positive remainder forces dividend `a >= dt.smin` (> 0)!
+                    if (!(try self.tightenNode(nd.a, BvAbsVal.fromSignedRange(nd.width, dt.smin, signMax128(nd.width))))) return false;
+                } else if (dt.smax < 0) {
+                    // Strictly negative remainder forces dividend `a <= dt.smax` (< 0)!
+                    if (!(try self.tightenNode(nd.a, BvAbsVal.fromSignedRange(nd.width, signMin128(nd.width), dt.smax)))) return false;
+                }
+                if (db.smin > 0 and self.domains.items[nd.a].smin >= 0) {
+                    const m = widthMask128(nd.width);
+                    const b_max = m & ~db.known_zero;
+                    const tz_b: u8 = if (b_max == 0) 0 else @intCast(@min(@as(u32, nd.width - 1), @as(u32, @ctz(b_max))));
+                    if (tz_b > 0) {
+                        const mask_k = lowMaskBelow(tz_b) & m;
+                        var ra = BvAbsVal.top(nd.width);
+                        ra.known_one = dt.known_one & mask_k;
+                        ra.known_zero = dt.known_zero & mask_k;
+                        if (!(try self.tightenNode(nd.a, ra.normalize()))) return false;
+                    }
+                }
+                return true;
+            },
             .shl => {
+                const da = self.domains.items[nd.a];
                 const db = self.domains.items[nd.b];
                 if (db.isConst()) |cs| {
                     if (dt.isConst()) |ct| {
@@ -2642,6 +3245,10 @@ pub const BvPropSolver = struct {
                         var ra = BvAbsVal.top(nd.width);
                         ra.known_zero = (dt.known_zero >> sh) & (m >> sh);
                         ra.known_one = (dt.known_one >> sh) & (m >> sh);
+                        if (da.umax <= (m >> sh)) {
+                            ra.umin = dt.umin >> sh;
+                            ra.umax = dt.umax >> sh;
+                        }
                         if (!(try self.tightenNode(nd.a, ra.normalize()))) return false;
                     } else if ((dt.known_one & widthMask128(nd.width)) != 0) {
                         return false;
@@ -2688,6 +3295,13 @@ pub const BvPropSolver = struct {
                         var ra = BvAbsVal.top(nd.width);
                         ra.known_zero = ((dt.known_zero & (m >> sh)) << sh) & m;
                         ra.known_one = ((dt.known_one & (m >> sh)) << sh) & m;
+                        const min_valid_dt = signMin128(nd.width) >> sh;
+                        const max_valid_dt = signMax128(nd.width) >> sh;
+                        if (dt.smax < min_valid_dt or dt.smin > max_valid_dt) return false;
+                        const clamped_lo = @max(dt.smin, min_valid_dt);
+                        const clamped_hi = @min(dt.smax, max_valid_dt);
+                        ra.smin = clamped_lo << sh;
+                        ra.smax = (clamped_hi << sh) | @as(i128, @intCast(lowMaskBelow(@intCast(cs))));
                         if (!(try self.tightenNode(nd.a, ra.normalize()))) return false;
                     }
                 }
@@ -2952,6 +3566,67 @@ pub const BvPropSolver = struct {
         return true;
     }
 
+    pub fn evalNodeZeroAlloc(self: *const BvPropSolver, var_vals: []const u128, node_id: NodeId) u128 {
+        const nd = self.nodes.items[node_id];
+        const m = widthMask128(nd.width);
+        if (nd.op == .const_) return nd.imm & m;
+        if (nd.op == .var_) {
+            for (self.var_nodes.items, 0..) |vid, idx| {
+                if (vid == node_id) return (if (idx < var_vals.len) var_vals[idx] else 0) & m;
+            }
+            return 0;
+        }
+        const va = self.evalNodeZeroAlloc(var_vals, nd.a);
+        const vb = if (nd.op == .not_ or nd.op == .neg or nd.op == .extract or nd.op == .zext or nd.op == .sext)
+            0
+        else
+            self.evalNodeZeroAlloc(var_vals, nd.b);
+        return switch (nd.op) {
+            .const_, .var_ => unreachable,
+            .not_ => (~va) & m,
+            .neg => (0 -% va) & m,
+            .and_ => (va & vb) & m,
+            .or_ => (va | vb) & m,
+            .xor => (va ^ vb) & m,
+            .add => (va +% vb) & m,
+            .sub => (va -% vb) & m,
+            .mul => (va *% vb) & m,
+            .udiv => if (vb == 0) m else (va / vb) & m,
+            .urem => if (vb == 0) va & m else (va % vb) & m,
+            .sdiv => sdivConst128(nd.width, va, vb),
+            .srem => sremConst128(nd.width, va, vb),
+            .shl => if (vb >= nd.width) 0 else (va << @intCast(vb)) & m,
+            .lshr => if (vb >= nd.width) 0 else (va >> @intCast(vb)) & m,
+            .ashr => blk: {
+                const sa = sext128(va, nd.width);
+                if (vb >= nd.width) break :blk if (sa < 0) m else 0;
+                break :blk fromSigned128(sa >> @intCast(vb), nd.width);
+            },
+            .concat => ((va << @intCast(self.widthOf(nd.b))) | vb) & m,
+            .extract => (va >> @intCast(nd.c & 0xff)) & m,
+            .zext => va & m,
+            .sext => fromSigned128(sext128(va, self.widthOf(nd.a)), nd.width),
+            .ite => if (va == 1) vb else self.evalNodeZeroAlloc(var_vals, nd.c),
+            .eq => if (va == vb) 1 else 0,
+            .ne => if (va != vb) 1 else 0,
+            .ult => if (va < vb) 1 else 0,
+            .ule => if (va <= vb) 1 else 0,
+            .slt => if (sext128(va, self.widthOf(nd.a)) < sext128(vb, self.widthOf(nd.b))) 1 else 0,
+            .sle => if (sext128(va, self.widthOf(nd.a)) <= sext128(vb, self.widthOf(nd.b))) 1 else 0,
+        };
+    }
+
+    pub fn evalNodeWithVarAssignment(self: *const BvPropSolver, allocator: Allocator, var_vals: []const u128, node_id: NodeId) Allocator.Error!u128 {
+        const vals = try allocator.alloc(u128, self.nodes.items.len);
+        defer allocator.free(vals);
+        @memset(vals, 0);
+        for (self.var_nodes.items, 0..) |vid, idx| {
+            if (idx < var_vals.len) vals[vid] = var_vals[idx];
+        }
+        self.evalConcreteAll(vals);
+        return vals[node_id];
+    }
+
     fn evalConcreteAll(self: *const BvPropSolver, vals: []u128) void {
         for (self.nodes.items, 0..) |nd, idx| {
             const m = widthMask128(nd.width);
@@ -2970,6 +3645,8 @@ pub const BvPropSolver = struct {
                 .mul => (va *% vb) & m,
                 .udiv => if (vb == 0) m else (va / vb) & m,
                 .urem => if (vb == 0) va & m else (va % vb) & m,
+                .sdiv => sdivConst128(nd.width, va, vb),
+                .srem => sremConst128(nd.width, va, vb),
                 .shl => if (vb >= nd.width) 0 else (va << @intCast(vb)) & m,
                 .lshr => if (vb >= nd.width) 0 else (va >> @intCast(vb)) & m,
                 .ashr => blk: {
@@ -3106,6 +3783,22 @@ pub const BvPropSolver = struct {
                 if (!b_fixed) {
                     if (Invertibility.invertUremRight(nd.width, va, target)) |inv_b| {
                         return .{ .child = nd.b, .child_target = inv_b };
+                    }
+                }
+                return null;
+            },
+            .sdiv => {
+                if (!a_fixed) {
+                    if (Invertibility.invertSdivLeft(nd.width, vb, target, free_bits)) |inv_a| {
+                        return .{ .child = nd.a, .child_target = inv_a };
+                    }
+                }
+                return null;
+            },
+            .srem => {
+                if (!a_fixed) {
+                    if (Invertibility.invertSremLeft(nd.width, vb, target)) |inv_a| {
+                        return .{ .child = nd.a, .child_target = inv_a };
                     }
                 }
                 return null;

@@ -3003,6 +3003,389 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 12 (v1.2.0): QF_BV Div/Rem/XOR Reduced Product, Gröbner NLSAT & Code-Tree Quant\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 54. QF_BV 64-Bit TMA 128B XOR Swizzle + Signed Div/Rem Safety (AIG Bit-Blast vs v1.2 BvProp Reduced Product + C99 Bounds):
+    {
+        var sink: usize = 0;
+        const bv_bitblast_script =
+            \\(set-logic QF_BV)
+            \\(declare-const row (_ BitVec 64))
+            \\(declare-const col (_ BitVec 64))
+            \\(declare-const stride (_ BitVec 64))
+            \\(assert (bvult row #x0000000000000010))
+            \\(assert (bvult col #x0000000000000080))
+            \\(assert (and (bvsge stride #x0000000000000008) (bvsle stride #x0000000000000040)))
+            \\(define-fun swiz () (_ BitVec 64) (bvxor row (bvlshr col #x0000000000000003)))
+            \\(define-fun q () (_ BitVec 64) (bvsdiv col stride))
+            \\(define-fun r () (_ BitVec 64) (bvsrem col stride))
+            \\(assert (or (bvuge swiz #x0000000000000010) (bvslt q #x0000000000000000) (bvsge r #x0000000000000040)))
+            \\(check-sat)
+        ;
+        const bv_prop_script =
+            \\(set-logic QF_BV)
+            \\(set-option :bv-word-prop true)
+            \\(declare-const row (_ BitVec 64))
+            \\(declare-const col (_ BitVec 64))
+            \\(declare-const stride (_ BitVec 64))
+            \\(assert (bvult row #x0000000000000010))
+            \\(assert (bvult col #x0000000000000080))
+            \\(assert (and (bvsge stride #x0000000000000008) (bvsle stride #x0000000000000040)))
+            \\(define-fun swiz () (_ BitVec 64) (bvxor row (bvlshr col #x0000000000000003)))
+            \\(define-fun q () (_ BitVec 64) (bvsdiv col stride))
+            \\(define-fun r () (_ BitVec 64) (bvsrem col stride))
+            \\(assert (or (bvuge swiz #x0000000000000010) (bvslt q #x0000000000000000) (bvsge r #x0000000000000040)))
+            \\(check-sat)
+        ;
+
+        const bb_iters: usize = 30;
+        const t0_bb = Io.Clock.now(.awake, io);
+        for (0..bb_iters) |_| {
+            const res = try lemma.smtlib.SmtLibRunner.runToString(gpa, bv_bitblast_script);
+            sink +%= res.len;
+            gpa.free(res);
+        }
+        const t1_bb = Io.Clock.now(.awake, io);
+        const ns_bb = nsPerOp(t0_bb, t1_bb, bb_iters);
+        try printRow(out, "QF_BV 64b TMA XOR+sdiv/srem (AIG Bit-Blast)", bb_iters, ns_bb);
+
+        const bp_iters: usize = 5_000;
+        const t0_bp = Io.Clock.now(.awake, io);
+        for (0..bp_iters) |_| {
+            const res = try lemma.smtlib.SmtLibRunner.runToString(gpa, bv_prop_script);
+            sink +%= res.len;
+            gpa.free(res);
+        }
+        const t1_bp = Io.Clock.now(.awake, io);
+        const ns_bp = nsPerOp(t0_bp, t1_bp, bp_iters);
+        try printRow(out, "QF_BV 64b TMA XOR+sdiv/srem (v1.2 BvProp)", bp_iters, ns_bp);
+
+        // Incremental C99 `lemma_bv_query_bounds64` hot-path query:
+        const ctx = lemma.c_abi.lemma_new() orelse return error.OutOfMemory;
+        defer lemma.c_abi.lemma_free(ctx);
+        _ = lemma.c_abi.lemma_set_bv_word_prop(ctx, 1);
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(declare-const row (_ BitVec 64)) (declare-const col (_ BitVec 64))");
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(bvult row #x0000000000000010)");
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(bvult col #x0000000000000080)");
+        const c99_iters: usize = 20_000;
+        var umin: u64 = 0;
+        var umax: u64 = 0;
+        var kz: u64 = 0;
+        var ko: u64 = 0;
+        const t0_c99 = Io.Clock.now(.awake, io);
+        for (0..c99_iters) |_| {
+            const rc = lemma.c_abi.lemma_bv_query_bounds64(ctx, "(bvxor row (bvlshr col #x0000000000000003))", &umin, &umax, &kz, &ko);
+            sink +%= @as(usize, @intCast(rc)) +% @as(usize, @truncate(umax));
+        }
+        const t1_c99 = Io.Clock.now(.awake, io);
+        const ns_c99 = nsPerOp(t0_c99, t1_c99, c99_iters);
+        try printRow(out, "C99 lemma_bv_query_bounds64 (TMA XOR Swizzle)", c99_iters, ns_c99);
+        try out.print("  -> QF_BV Reduced-Product Speedup:      {d:.1}x (zero 64-bit divider bit-blasting!)\n", .{
+            ns_bb / ns_bp,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 55. QF_NRA 4D Coupled 4-Sphere Trilateration Kinematics + Coulomb Cone (No Gröbner vs v1.2 Buchberger Gröbner Ideal Reduction + Incremental push/pop):
+    {
+        var sink: usize = 0;
+        const buildKinematics = struct {
+            fn setup(alloc: std.mem.Allocator, cad: *lemma.nlsat.NlsatSolver) !void {
+                const x = try cad.newVar();
+                const y = try cad.newVar();
+                const z = try cad.newVar();
+                const w = try cad.newVar();
+
+                var px = try lemma.poly.MultiPoly.variable(alloc, x);
+                defer px.deinit(alloc);
+                var py = try lemma.poly.MultiPoly.variable(alloc, y);
+                defer py.deinit(alloc);
+                var pz = try lemma.poly.MultiPoly.variable(alloc, z);
+                defer pz.deinit(alloc);
+                var pw = try lemma.poly.MultiPoly.variable(alloc, w);
+                defer pw.deinit(alloc);
+
+                var x2 = try lemma.poly.MultiPoly.mul(alloc, px, px);
+                defer x2.deinit(alloc);
+                var y2 = try lemma.poly.MultiPoly.mul(alloc, py, py);
+                defer y2.deinit(alloc);
+                var z2 = try lemma.poly.MultiPoly.mul(alloc, pz, pz);
+                defer z2.deinit(alloc);
+                var w2 = try lemma.poly.MultiPoly.mul(alloc, pw, pw);
+                defer w2.deinit(alloc);
+
+                var xy2 = try lemma.poly.MultiPoly.add(alloc, x2, y2);
+                defer xy2.deinit(alloc);
+                var r2 = try lemma.poly.MultiPoly.add(alloc, xy2, z2);
+                defer r2.deinit(alloc);
+
+                // Sphere 1 (anchor `(0,0,0)`, R^2 = 14): `x^2 + y^2 + z^2 - 14 == 0` (root `(1, 2, 3)`)
+                var neg14 = try lemma.poly.MultiPoly.constant(alloc, -14.0);
+                defer neg14.deinit(alloc);
+                var eq_s1 = try lemma.poly.MultiPoly.add(alloc, r2, neg14);
+                defer eq_s1.deinit(alloc);
+                try cad.assertPoly(eq_s1, .eq);
+
+                // Sphere 2 (anchor `(2,0,0)`, R^2 = 14): `x^2 + y^2 + z^2 - 4x - 10 == 0`
+                var mx4 = try px.scale(alloc, -4.0);
+                defer mx4.deinit(alloc);
+                var s2a = try lemma.poly.MultiPoly.add(alloc, r2, mx4);
+                defer s2a.deinit(alloc);
+                var neg10 = try lemma.poly.MultiPoly.constant(alloc, -10.0);
+                defer neg10.deinit(alloc);
+                var eq_s2 = try lemma.poly.MultiPoly.add(alloc, s2a, neg10);
+                defer eq_s2.deinit(alloc);
+                try cad.assertPoly(eq_s2, .eq);
+
+                // Sphere 3 (anchor `(0,4,0)`, R^2 = 14): `x^2 + y^2 + z^2 - 8y + 2 == 0`
+                var my8 = try py.scale(alloc, -8.0);
+                defer my8.deinit(alloc);
+                var s3a = try lemma.poly.MultiPoly.add(alloc, r2, my8);
+                defer s3a.deinit(alloc);
+                var pos2 = try lemma.poly.MultiPoly.constant(alloc, 2.0);
+                defer pos2.deinit(alloc);
+                var eq_s3 = try lemma.poly.MultiPoly.add(alloc, s3a, pos2);
+                defer eq_s3.deinit(alloc);
+                try cad.assertPoly(eq_s3, .eq);
+
+                // Sphere 4 (anchor `(1,1,1)`, R^2 = 5): `x^2 + y^2 + z^2 - 2x - 2y - 2z - 2 == 0`
+                var mx2 = try px.scale(alloc, -2.0);
+                defer mx2.deinit(alloc);
+                var my2 = try py.scale(alloc, -2.0);
+                defer my2.deinit(alloc);
+                var mz2 = try pz.scale(alloc, -2.0);
+                defer mz2.deinit(alloc);
+                var s4a = try lemma.poly.MultiPoly.add(alloc, r2, mx2);
+                defer s4a.deinit(alloc);
+                var s4b = try lemma.poly.MultiPoly.add(alloc, s4a, my2);
+                defer s4b.deinit(alloc);
+                var s4c = try lemma.poly.MultiPoly.add(alloc, s4b, mz2);
+                defer s4c.deinit(alloc);
+                var neg2 = try lemma.poly.MultiPoly.constant(alloc, -2.0);
+                defer neg2.deinit(alloc);
+                var eq_s4 = try lemma.poly.MultiPoly.add(alloc, s4c, neg2);
+                defer eq_s4.deinit(alloc);
+                try cad.assertPoly(eq_s4, .eq);
+
+                // Actuator torque envelope: `z^2 + w^2 - 8 <= 0` (`z = 3 => z^2 = 9 > 8` => UNSAT!)
+                var zw2 = try lemma.poly.MultiPoly.add(alloc, z2, w2);
+                defer zw2.deinit(alloc);
+                var neg8 = try lemma.poly.MultiPoly.constant(alloc, -8.0);
+                defer neg8.deinit(alloc);
+                var cap = try lemma.poly.MultiPoly.add(alloc, zw2, neg8);
+                defer cap.deinit(alloc);
+                try cad.assertPoly(cap, .le);
+            }
+        }.setup;
+
+        const raw_iters: usize = 25;
+        const t0_nr = Io.Clock.now(.awake, io);
+        for (0..raw_iters) |_| {
+            var cad = lemma.nlsat.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_groebner = false;
+            try buildKinematics(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_nr = Io.Clock.now(.awake, io);
+        const ns_nra_raw = nsPerOp(t0_nr, t1_nr, raw_iters);
+        try printRow(out, "QF_NRA 4D 4-Sphere Trilateration (No Gröbner)", raw_iters, ns_nra_raw);
+
+        const gb_iters: usize = 3_000;
+        const t0_gb = Io.Clock.now(.awake, io);
+        for (0..gb_iters) |_| {
+            var cad = lemma.nlsat.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_groebner = true;
+            try buildKinematics(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_gb = Io.Clock.now(.awake, io);
+        const ns_nra_gb = nsPerOp(t0_gb, t1_gb, gb_iters);
+        try printRow(out, "QF_NRA 4D 4-Sphere Trilateration (v1.2 Gröbner)", gb_iters, ns_nra_gb);
+
+        // Incremental `NlsatSolver.push()` / `pop()` across 5,000 scoped disk queries:
+        var inc_cad = lemma.nlsat.NlsatSolver.init(gpa);
+        defer inc_cad.deinit();
+        const vx = try inc_cad.newVar();
+        const vy = try inc_cad.newVar();
+        var px = try lemma.poly.MultiPoly.variable(gpa, vx);
+        defer px.deinit(gpa);
+        var py = try lemma.poly.MultiPoly.variable(gpa, vy);
+        defer py.deinit(gpa);
+        var px2 = try lemma.poly.MultiPoly.mul(gpa, px, px);
+        defer px2.deinit(gpa);
+        var py2 = try lemma.poly.MultiPoly.mul(gpa, py, py);
+        defer py2.deinit(gpa);
+        var disk_sum = try lemma.poly.MultiPoly.add(gpa, px2, py2);
+        defer disk_sum.deinit(gpa);
+        var neg1_c = try lemma.poly.MultiPoly.constant(gpa, -1.0);
+        defer neg1_c.deinit(gpa);
+        var unit_disk = try lemma.poly.MultiPoly.add(gpa, disk_sum, neg1_c);
+        defer unit_disk.deinit(gpa);
+        try inc_cad.assertPoly(unit_disk, .le);
+        var neg2_c = try lemma.poly.MultiPoly.constant(gpa, -2.0);
+        defer neg2_c.deinit(gpa);
+        var x_ge_2 = try lemma.poly.MultiPoly.add(gpa, px, neg2_c);
+        defer x_ge_2.deinit(gpa);
+
+        const inc_iters: usize = 5_000;
+        const t0_inc = Io.Clock.now(.awake, io);
+        for (0..inc_iters) |_| {
+            inc_cad.push();
+            try inc_cad.assertPoly(x_ge_2, .ge);
+            var r = try inc_cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+            inc_cad.pop(1);
+        }
+        const t1_inc = Io.Clock.now(.awake, io);
+        const ns_inc_cad = nsPerOp(t0_inc, t1_inc, inc_iters);
+        try printRow(out, "QF_NRA Incremental NlsatSolver push/pop", inc_iters, ns_inc_cad);
+        try out.print("  -> QF_NRA Gröbner Ideal Speedup:       {d:.1}x (Buchberger S-polys collapse 4 spheres -> linear!)\n", .{
+            ns_nra_raw / ns_nra_gb,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 56. E-Matching Code-Tree + 3-Way Multi-Trigger Join (800-Term E-Graph) & Quantified Array `map` Range Invariant:
+    {
+        var sink: usize = 0;
+        const QuantBenchEnv = struct {
+            s: lemma.SmtSolver,
+            fn initEnv(alloc: std.mem.Allocator, use_code_tree: bool) !@This() {
+                var s = try lemma.SmtSolver.init(alloc);
+                errdefer s.deinit();
+                s.quant.enable_code_tree = use_code_tree;
+
+                const f_sym = s.newFuncSymbol();
+                const g_sym = s.newFuncSymbol();
+                const h_sym = s.newFuncSymbol();
+                const p_sym = s.newFuncSymbol();
+                const bg1 = s.newFuncSymbol();
+                const bg2 = s.newFuncSymbol();
+                const t_ok = try s.mkEufConst(s.newFuncSymbol());
+
+                var consts: [160]u32 = undefined;
+                for (0..160) |i| consts[i] = try s.mkEufConst(s.newFuncSymbol());
+
+                // 500 non-trigger background E-graph terms + 300 `f`/`g`/`h` edges:
+                for (0..250) |i| {
+                    _ = try s.mkEufApp(bg1, &.{ consts[i % 160], consts[(i * 3 + 1) % 160] });
+                    _ = try s.mkEufApp(bg2, &.{ consts[(i * 5 + 2) % 160], consts[(i * 7 + 4) % 160] });
+                }
+                for (0..100) |i| {
+                    _ = try s.mkEufApp(f_sym, &.{ consts[i], consts[i + 1] });
+                    _ = try s.mkEufApp(g_sym, &.{ consts[i + 20], consts[i + 21] });
+                    _ = try s.mkEufApp(h_sym, &.{ consts[i + 40], consts[i + 41] });
+                }
+                // 3-hop path `f(c0, c50), g(c50, c100), h(c100, c150)`:
+                _ = try s.mkEufApp(f_sym, &.{ consts[0], consts[50] });
+                _ = try s.mkEufApp(g_sym, &.{ consts[50], consts[100] });
+                _ = try s.mkEufApp(h_sym, &.{ consts[100], consts[150] });
+
+                // 3-way multi-trigger join `(:pattern ((f x y) (g y z) (h z w))) => p(x, w) == t_ok`
+                // plus 8 shared-prefix nested single-trigger axioms `f(x, g(y, c_k))`:
+                const guard = try s.newBoolVar();
+                try s.assertLit(guard);
+                const bx = try s.quant.mkBVar(0);
+                const by = try s.quant.mkBVar(1);
+                const bz = try s.quant.mkBVar(2);
+                const bw = try s.quant.mkBVar(3);
+                const tf = try s.quant.mkPatApp(f_sym, &.{ bx, by });
+                const tg = try s.quant.mkPatApp(g_sym, &.{ by, bz });
+                const th = try s.quant.mkPatApp(h_sym, &.{ bz, bw });
+                const body_app = try s.quant.mkPatApp(p_sym, &.{ bx, bw });
+                const body_eq = try s.quant.mkFEq(body_app, try s.quant.mkGround(t_ok));
+                try s.quant.addAxiom(guard, 4, &.{ tf, tg, th }, body_eq);
+
+                for (0..8) |k| {
+                    const gk = try s.newBoolVar();
+                    try s.assertLit(gk);
+                    const v0 = try s.quant.mkBVar(0);
+                    const v1 = try s.quant.mkBVar(1);
+                    const ck = try s.quant.mkGround(consts[150 + k]);
+                    const sub_g = try s.quant.mkPatApp(g_sym, &.{ v1, ck });
+                    const root_f = try s.quant.mkPatApp(f_sym, &.{ v0, sub_g });
+                    const b_eq = try s.quant.mkFEq(try s.quant.mkPatApp(p_sym, &.{ v0, v1 }), try s.quant.mkGround(t_ok));
+                    try s.quant.addAxiom(gk, 2, &.{root_f}, b_eq);
+                }
+                return .{ .s = s };
+            }
+        };
+
+        var env_raw = try QuantBenchEnv.initEnv(gpa, false);
+        defer env_raw.s.deinit();
+        const q_raw_iters: usize = 100;
+        const t0_qr = Io.Clock.now(.awake, io);
+        for (0..q_raw_iters) |_| {
+            env_raw.s.quant.seen_hashes.clearRetainingCapacity();
+            env_raw.s.quant.total_instances = 0;
+            var matches: std.ArrayList(lemma.quant.MatchBinding) = .empty;
+            defer {
+                for (matches.items) |m| gpa.free(m.subst);
+                matches.deinit(gpa);
+            }
+            try env_raw.s.quant.findNewMatches(&env_raw.s.sat, &env_raw.s.euf, &matches);
+            sink +%= matches.items.len;
+        }
+        const t1_qr = Io.Clock.now(.awake, io);
+        const ns_q_raw = nsPerOp(t0_qr, t1_qr, q_raw_iters);
+        try printRow(out, "E-Matching 800-Term 3-Join (v1.1 Linear Scan)", q_raw_iters, ns_q_raw);
+
+        var env_ct = try QuantBenchEnv.initEnv(gpa, true);
+        defer env_ct.s.deinit();
+        const q_ct_iters: usize = 2_000;
+        const t0_qc = Io.Clock.now(.awake, io);
+        for (0..q_ct_iters) |_| {
+            env_ct.s.quant.seen_hashes.clearRetainingCapacity();
+            env_ct.s.quant.total_instances = 0;
+            var matches: std.ArrayList(lemma.quant.MatchBinding) = .empty;
+            defer {
+                for (matches.items) |m| gpa.free(m.subst);
+                matches.deinit(gpa);
+            }
+            try env_ct.s.quant.findNewMatches(&env_ct.s.sat, &env_ct.s.euf, &matches);
+            sink +%= matches.items.len;
+        }
+        const t1_qc = Io.Clock.now(.awake, io);
+        const ns_q_ct = nsPerOp(t0_qc, t1_qc, q_ct_iters);
+        try printRow(out, "E-Matching 800-Term 3-Join (v1.2 Code-Tree)", q_ct_iters, ns_q_ct);
+
+        // Quantified GPU Tensor Loop Range Invariant (`forall i in [0, 10^12)` over `(_ map +)` + `const-array` + `store`):
+        const qrange_script =
+            \\(declare-const a (Array Int Int))
+            \\(declare-const b (Array Int Int))
+            \\(declare-const k Int)
+            \\(assert (= a ((_ map +) ((as const (Array Int Int)) 10) ((as const (Array Int Int)) 5))))
+            \\(assert (= b (store ((as const (Array Int Int)) 0) k 15)))
+            \\(assert (and (<= 0 k) (< k 1000000000000)))
+            \\(assert (forall ((i Int)) (=> (and (<= 0 i) (< i 1000000000000)) (not (= (select a i) (select b i))))))
+            \\(check-sat)
+        ;
+        const qr_iters: usize = 2_000;
+        const t0_ra = Io.Clock.now(.awake, io);
+        for (0..qr_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, qrange_script);
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_ra = Io.Clock.now(.awake, io);
+        const ns_q_range = nsPerOp(t0_ra, t1_ra, qr_iters);
+        try printRow(out, "Quantified Array map+store Range (10^12 Dom)", qr_iters, ns_q_range);
+
+        try out.print("  -> E-Matching Code-Tree + Join Speedup:{d:.1}x (fingerprint + inverted arg-posting join!)\n", .{
+            ns_q_raw / ns_q_ct,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

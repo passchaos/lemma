@@ -44,6 +44,7 @@ pub const cli = @import("cli_runner.zig");
 
 // Phase 8 Word-Level 128-Bit BV Propagation (`bv_prop`) & Multivariate `NLSAT` CAD modules
 pub const bv_prop = @import("bv_prop.zig");
+pub const poly = @import("poly.zig");
 pub const nlsat = @import("nlsat.zig");
 
 // Phase 9 Zero-Overhead C99 ABI (`liblemma.a` / `liblemma.so`)

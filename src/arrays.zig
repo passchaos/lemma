@@ -10,11 +10,12 @@ pub const ArrayElemKind = enum(u8) {
     uf,
     int,
     bv,
+    bv_prop,
 };
 
 pub const ArraySortSpec = struct {
     idx_kind: ArrayElemKind,
-    idx_param: u32, // uf sort_id, 0 for int, bit-width for bv
+    idx_param: u32, // uf sort_id, 0 for int, bit-width for bv / bv_prop
     elem_kind: ArrayElemKind,
     elem_param: u32,
 
@@ -52,8 +53,34 @@ pub const ConstArrayRecord = struct {
     sort_id: ArraySortId,
 };
 
-/// Pending Read-Over-Write, Constant-Array, or Extensionality lemma returned by `ArraySolver`
-/// so `SmtSolver` can instantiate terms & clauses cleanly at SAT level 0.
+pub const MapArrayOp = union(enum) {
+    uf_func: u32,
+    int_add,
+    int_sub,
+    int_neg,
+    bv_not,
+    bv_neg,
+    bv_and,
+    bv_or,
+    bv_xor,
+    bv_add,
+    bv_sub,
+    bv_mul,
+};
+
+pub const MapRecord = struct {
+    term: TermId,
+    op: MapArrayOp,
+    arity: u8,
+    arg0: TermId,
+    arg0_sort: ArraySortId,
+    arg1: TermId = 0,
+    arg1_sort: ArraySortId = 0,
+    res_sort: ArraySortId,
+};
+
+/// Pending Read-Over-Write, Constant-Array, Pointwise-Map, or Extensionality lemma returned by
+/// `ArraySolver` so `SmtSolver` can instantiate terms & clauses cleanly at SAT level 0.
 pub const PendingArrayAction = union(enum) {
     row: struct {
         sort_id: ArraySortId,
@@ -66,6 +93,10 @@ pub const PendingArrayAction = union(enum) {
         select_term: TermId,
         default_val: TermId,
     },
+    map_read: struct {
+        map_rec: MapRecord,
+        select_rec: SelectRecord,
+    },
     extensionality: struct {
         sort_id: ArraySortId,
         lhs: TermId,
@@ -76,28 +107,33 @@ pub const PendingArrayAction = union(enum) {
 /// First-Class Lazy + Store-Forwarding CDCL(T) Theory of Arrays (`QF_AX` / `QF_AUFLIA` / `QF_ABV`).
 ///
 /// Implements McCarthy Read-Over-Write (RoW1 / RoW2), SMT-LIB2 `((as const (Array ...)) val)`
-/// constant-initialized memory arrays, word-level store-chain lookup tables (`store_by_term`,
-/// `const_by_term`), and Extensionality lazily on top of `EufSolver` congruence classes.
+/// constant-initialized memory arrays, SMT-LIB2 `((_ map f) a ...)` pointwise array combinators,
+/// word-level store-chain lookup tables (`store_by_term`, `const_by_term`, `map_by_term`), and
+/// Extensionality lazily on top of `EufSolver` congruence classes.
 pub const ArraySolver = struct {
     allocator: Allocator,
     sorts: std.ArrayList(ArraySortInfo) = .empty,
     stores: std.ArrayList(StoreRecord) = .empty,
     selects: std.ArrayList(SelectRecord) = .empty,
     const_arrays: std.ArrayList(ConstArrayRecord) = .empty,
+    map_arrays: std.ArrayList(MapRecord) = .empty,
 
     // Fast lookup of every registered array-sorted EUF term -> its ArraySortId.
     term_sort: std.AutoHashMapUnmanaged(TermId, ArraySortId) = .empty,
-    // Direct store-chain and constant-array lookup tables for O(1) RoW1/RoW2 forwarding!
+    // Direct store-chain, constant-array, and map-array lookup tables for O(1) forwarding!
     store_by_term: std.AutoHashMapUnmanaged(TermId, StoreRecord) = .empty,
     const_by_term: std.AutoHashMapUnmanaged(TermId, TermId) = .empty,
+    map_by_term: std.AutoHashMapUnmanaged(TermId, MapRecord) = .empty,
     // Deduplication of already-recorded select terms & emitted lemmas.
     select_seen: std.AutoHashMapUnmanaged(TermId, void) = .empty,
     row_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
     const_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    map_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
     ext_emitted: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     // Statistics for diagnostics / benchmarks.
     row_lemmas_emitted: usize = 0,
+    map_lemmas_emitted: usize = 0,
     ext_lemmas_emitted: usize = 0,
 
     pub fn init(allocator: Allocator) ArraySolver {
@@ -109,12 +145,15 @@ pub const ArraySolver = struct {
         self.stores.deinit(self.allocator);
         self.selects.deinit(self.allocator);
         self.const_arrays.deinit(self.allocator);
+        self.map_arrays.deinit(self.allocator);
         self.term_sort.deinit(self.allocator);
         self.store_by_term.deinit(self.allocator);
         self.const_by_term.deinit(self.allocator);
+        self.map_by_term.deinit(self.allocator);
         self.select_seen.deinit(self.allocator);
         self.row_emitted.deinit(self.allocator);
         self.const_emitted.deinit(self.allocator);
+        self.map_emitted.deinit(self.allocator);
         self.ext_emitted.deinit(self.allocator);
     }
 
@@ -173,6 +212,18 @@ pub const ArraySolver = struct {
         }
     }
 
+    pub fn recordMapArray(self: *ArraySolver, rec: MapRecord) Allocator.Error!void {
+        try self.term_sort.put(self.allocator, rec.term, rec.res_sort);
+        try self.term_sort.put(self.allocator, rec.arg0, rec.arg0_sort);
+        if (rec.arity >= 2) try self.term_sort.put(self.allocator, rec.arg1, rec.arg1_sort);
+        const gop = try self.map_by_term.getOrPut(self.allocator, rec.term);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = rec;
+            errdefer _ = self.map_by_term.remove(rec.term);
+            try self.map_arrays.append(self.allocator, rec);
+        }
+    }
+
     pub fn recordSelect(self: *ArraySolver, rec: SelectRecord) Allocator.Error!void {
         try self.term_sort.put(self.allocator, rec.arr, rec.sort_id);
         const gop = try self.select_seen.getOrPut(self.allocator, rec.term);
@@ -194,13 +245,12 @@ pub const ArraySolver = struct {
 
     /// Scans active EUF congruence classes and disequalities to collect all missing
     /// Read-Over-Write (`select(store(a, i, v), j)`), Constant-Array (`select(const(v), j) == v`),
-    /// and Extensionality (`a != b`) lemmas.
+    /// Pointwise-Map (`select(map(f, a, b), j) == f(select(a, j), select(b, j))`), and Extensionality lemmas.
     pub fn collectPendingActions(
         self: *ArraySolver,
         euf: *euf_mod.EufSolver,
         out: *std.ArrayList(PendingArrayAction),
     ) Allocator.Error!void {
-        // 1. Read-Over-Write & Constant-Array Reads modulo EUF congruence:
         for (self.selects.items) |sel| {
             const sel_arr_rep = euf.find(sel.arr);
             for (self.stores.items) |st| {
@@ -234,11 +284,22 @@ pub const ArraySolver = struct {
                 } });
                 self.row_lemmas_emitted += 1;
             }
+            for (self.map_arrays.items) |mp| {
+                if (sel.sort_id != mp.res_sort) continue;
+                if (euf.find(mp.term) != sel_arr_rep) continue;
+
+                const key = pairKey(mp.term, sel.term);
+                if (self.map_emitted.contains(key)) continue;
+                try self.map_emitted.put(self.allocator, key, {});
+                errdefer _ = self.map_emitted.remove(key);
+                try out.append(self.allocator, .{ .map_read = .{
+                    .map_rec = mp,
+                    .select_rec = sel,
+                } });
+                self.map_lemmas_emitted += 1;
+            }
         }
 
-        // 2. Lazy Extensionality:
-        //    For every asserted disequality `a != b` in EUF where `a` and `b` share an ArraySortId,
-        //    emit `a != b => select(a, k) != select(b, k)` for a fresh Skolem index `k`.
         for (euf.diseqs.items) |dq| {
             const sa = self.term_sort.get(dq.lhs) orelse continue;
             const sb = self.term_sort.get(dq.rhs) orelse continue;

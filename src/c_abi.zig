@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.1.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.2.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.1.0";
+pub const version_cstr: [:0]const u8 = "1.2.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -158,6 +158,43 @@ pub export fn lemma_set_threads(ctx_opt: ?*LemmaContext, threads: u32) c_int {
     const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
     ctx.runner.portfolio_threads = if (threads == 0) 1 else threads;
     return LEMMA_OK;
+}
+
+pub export fn lemma_set_bv_word_prop(ctx_opt: ?*LemmaContext, enable: c_int) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    ctx.runner.opt_bv_word_prop = enable != 0;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_bv_query_bounds64(
+    ctx_opt: ?*LemmaContext,
+    expr_cstr: ?[*:0]const u8,
+    out_umin: ?*u64,
+    out_umax: ?*u64,
+    out_known_zero: ?*u64,
+    out_known_one: ?*u64,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const cstr = expr_cstr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullExprPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    ctx.clearError();
+    const abs = ctx.runner.queryBvExprAbsVal(std.mem.span(cstr)) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    if (abs.empty) {
+        ctx.status = LEMMA_UNSAT;
+        return LEMMA_UNSAT;
+    }
+    if (out_umin) |p| p.* = @truncate(abs.umin);
+    if (out_umax) |p| p.* = @truncate(abs.umax);
+    if (out_known_zero) |p| p.* = @truncate(abs.known_zero);
+    if (out_known_one) |p| p.* = @truncate(abs.known_one);
+    ctx.status = LEMMA_SAT;
+    return LEMMA_SAT;
 }
 
 pub export fn lemma_push(ctx_opt: ?*LemmaContext, levels: u32) c_int {

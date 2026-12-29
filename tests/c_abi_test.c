@@ -13,9 +13,9 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check (v1.0.0 milestone) */
+    /* 1. Version check (v1.2.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.1.0") == 0, "lemma_version == 1.1.0");
+    require_true(ver != NULL && strcmp(ver, "1.2.0") == 0, "lemma_version == 1.2.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
@@ -183,6 +183,49 @@ int main(void) {
         const char *out3 = lemma_eval_smtlib(ctx, abv_script);
         require_true(out3 != NULL && strcmp(out3, "unsat\n") == 0, "QF_ABV const-array + 64-bit offset RoW");
         require_true(lemma_last_status(ctx) == LEMMA_UNSAT, "status == LEMMA_UNSAT after QF_ABV");
+    }
+
+    /* 7. v1.2.0 Incremental Word-Level BvProp Reduced Product (`lemma_set_bv_word_prop` + `lemma_bv_query_bounds64`) & Quantified Array `map` */
+    require_true(lemma_set_bv_word_prop(NULL, 1) == LEMMA_ERR_NULL_ARG, "null set_bv_word_prop");
+    require_true(lemma_bv_query_bounds64(NULL, "x", NULL, NULL, NULL, NULL) == LEMMA_ERR_NULL_ARG, "null bv_query_bounds64");
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset BvProp");
+    require_true(lemma_set_bv_word_prop(ctx, 1) == LEMMA_OK, "enable bv_word_prop");
+    {
+        uint64_t umin = 0, umax = 0, kz = 0, ko = 0;
+        require_true(lemma_assert_smtlib(ctx, "(declare-const row (_ BitVec 64)) (declare-const col (_ BitVec 64))") == LEMMA_OK, "declare row, col");
+        require_true(lemma_assert_smtlib(ctx, "(bvult row #x0000000000000010)") == LEMMA_OK, "row < 16");
+        require_true(lemma_assert_smtlib(ctx, "(bvult col #x0000000000000080)") == LEMMA_OK, "col < 128");
+        /* GPU TMA 128B swizzle: `(row ^ (col >>u 3))` must have `[umin, umax] == [0, 15]` and upper 60 bits known zero! */
+        require_true(
+            lemma_bv_query_bounds64(ctx, "(bvxor row (bvlshr col #x0000000000000003))", &umin, &umax, &kz, &ko) == LEMMA_SAT,
+            "query TMA XOR swizzle bounds"
+        );
+        require_true(umin == 0ULL && umax <= 15ULL, "TMA XOR swizzle umax <= 15");
+        require_true((kz & ~UINT64_C(0xF)) == ~UINT64_C(0xF), "TMA XOR swizzle upper 60 bits known_zero");
+        require_true(ko == 0ULL, "TMA XOR swizzle known_one == 0");
+
+        /* Incremental push/pop narrowing on signed division `bvsdiv`: */
+        require_true(lemma_push(ctx, 1) == LEMMA_OK, "bv_prop push 1");
+        require_true(lemma_assert_smtlib(ctx, "(= row #x000000000000000c)") == LEMMA_OK, "row == 12");
+        require_true(
+            lemma_bv_query_bounds64(ctx, "(bvsdiv row #x0000000000000004)", &umin, &umax, NULL, NULL) == LEMMA_SAT,
+            "query exact bvsdiv 12 / 4"
+        );
+        require_true(umin == 3ULL && umax == 3ULL, "bvsdiv 12 / 4 == 3");
+        require_true(lemma_pop(ctx, 1) == LEMMA_OK, "bv_prop pop 1");
+    }
+
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset quantified map");
+    {
+        const char *qmap_script =
+            "(declare-const a (Array Int Int))\n"
+            "(declare-const b (Array Int Int))\n"
+            "(assert (= a ((as const (Array Int Int)) 5)))\n"
+            "(assert (= b ((_ map +) a ((as const (Array Int Int)) 3))))\n"
+            "(assert (forall ((i Int)) (=> (and (<= 0 i) (< i 1000000)) (not (= (select a i) (select b i))))))\n"
+            "(check-sat)\n";
+        const char *out4 = lemma_eval_smtlib(ctx, qmap_script);
+        require_true(out4 != NULL && strcmp(out4, "sat\n") == 0, "quantified map + const-array range SAT");
     }
 
     lemma_free(ctx);

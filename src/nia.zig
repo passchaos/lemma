@@ -183,6 +183,158 @@ pub const NiaSolver = struct {
         return self.addProduct(ab, c);
     }
 
+    /// Sound real-relaxation Gröbner + CAD refutation check (`QF_NIA` -> `NlsatSolver`):
+    /// if the continuous real relaxation over exact integer-coefficient polynomials (`|c| <= 2^50`)
+    /// is algebraically inconsistent (`unsat`), the integer system is guaranteed `unsat`!
+    fn tryRealGroebnerRefutation(self: *const NiaSolver, lo: []const i128, hi: []const i128) Allocator.Error!bool {
+        if (self.prods.items.len == 0 or self.vars.items.len == 0) return false;
+        const n = self.vars.items.len;
+        const max_exact_int: i128 = 1 << 50;
+
+        var is_prod = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(is_prod);
+        @memset(is_prod, false);
+        for (self.prods.items) |pr| {
+            if (pr.prod >= n or pr.lhs >= n or pr.rhs >= n or pr.prod == pr.lhs or pr.prod == pr.rhs) return false;
+            is_prod[pr.prod] = true;
+        }
+
+        var nia_to_cad = try self.allocator.alloc(?nlsat_mod.VarId, n);
+        defer self.allocator.free(nia_to_cad);
+        @memset(nia_to_cad, null);
+
+        var cad = nlsat_mod.NlsatSolver.init(self.allocator);
+        defer cad.deinit();
+
+        for (0..n) |i| {
+            if (!is_prod[i]) {
+                if (cad.num_vars >= nlsat_mod.max_vars) return false;
+                nia_to_cad[i] = cad.newVar() catch return false;
+            }
+        }
+
+        var var_polys = try self.allocator.alloc(?nlsat_mod.MultiPoly, n);
+        defer {
+            for (var_polys) |*vp| {
+                if (vp.*) |*p| p.deinit(self.allocator);
+            }
+            self.allocator.free(var_polys);
+        }
+        @memset(var_polys, null);
+
+        for (0..n) |i| {
+            if (nia_to_cad[i]) |cv| {
+                var_polys[i] = try nlsat_mod.MultiPoly.variable(self.allocator, cv);
+            }
+        }
+
+        var rounds: usize = 0;
+        var pending = true;
+        while (pending and rounds < 8) : (rounds += 1) {
+            pending = false;
+            for (self.prods.items) |pr| {
+                if (var_polys[pr.prod] != null) continue;
+                const lp = var_polys[pr.lhs] orelse {
+                    pending = true;
+                    continue;
+                };
+                const rp = var_polys[pr.rhs] orelse {
+                    pending = true;
+                    continue;
+                };
+                const mp = try nlsat_mod.MultiPoly.mul(self.allocator, lp, rp);
+                if (mp.maxTotalDegree() > 4 or mp.terms.len > 16) {
+                    var tmp = mp;
+                    tmp.deinit(self.allocator);
+                    return false;
+                }
+                var_polys[pr.prod] = mp;
+            }
+        }
+        if (pending) return false;
+
+        // Encode inequalities (automatically pairing `sum <= rhs` and `-sum <= -rhs` into `.eq`!):
+        var used_ineq = try self.allocator.alloc(bool, self.ineqs.items.len);
+        defer self.allocator.free(used_ineq);
+        @memset(used_ineq, false);
+
+        for (self.ineqs.items, 0..) |iq, idx| {
+            if (used_ineq[idx]) continue;
+            if (@abs(iq.rhs) > max_exact_int) return false;
+            for (iq.terms) |t| {
+                if (t.var_id >= n or @abs(t.coeff) > max_exact_int) return false;
+            }
+
+            // Check if a complementary `-sum <= -rhs` inequality exists:
+            var is_eq = false;
+            for (idx + 1..self.ineqs.items.len) |j| {
+                if (used_ineq[j]) continue;
+                const jq = self.ineqs.items[j];
+                if (jq.rhs != -iq.rhs or jq.terms.len != iq.terms.len) continue;
+                var neg_match = true;
+                for (iq.terms) |ta| {
+                    var found_t = false;
+                    for (jq.terms) |tb| {
+                        if (tb.var_id == ta.var_id and tb.coeff == -ta.coeff) {
+                            found_t = true;
+                            break;
+                        }
+                    }
+                    if (!found_t) {
+                        neg_match = false;
+                        break;
+                    }
+                }
+                if (neg_match) {
+                    used_ineq[j] = true;
+                    is_eq = true;
+                    break;
+                }
+            }
+
+            var acc = try nlsat_mod.MultiPoly.constant(self.allocator, -@as(f64, @floatFromInt(iq.rhs)));
+            defer acc.deinit(self.allocator);
+            for (iq.terms) |t| {
+                const vp = var_polys[t.var_id] orelse return false;
+                var scaled = try vp.scale(self.allocator, @floatFromInt(t.coeff));
+                defer scaled.deinit(self.allocator);
+                const next_acc = try nlsat_mod.MultiPoly.add(self.allocator, acc, scaled);
+                acc.deinit(self.allocator);
+                acc = next_acc;
+            }
+            try cad.assertPoly(acc, if (is_eq) .eq else .le);
+        }
+
+        // Encode finite primary bounds `[lo, hi]`:
+        for (0..n) |i| {
+            if (nia_to_cad[i]) |cv| {
+                if (@abs(lo[i]) <= max_exact_int) {
+                    var vp = try nlsat_mod.MultiPoly.variable(self.allocator, cv);
+                    defer vp.deinit(self.allocator);
+                    var cp = try nlsat_mod.MultiPoly.constant(self.allocator, -@as(f64, @floatFromInt(lo[i])));
+                    defer cp.deinit(self.allocator);
+                    var diff = try nlsat_mod.MultiPoly.add(self.allocator, vp, cp);
+                    defer diff.deinit(self.allocator);
+                    try cad.assertPoly(diff, .ge);
+                }
+                if (@abs(hi[i]) <= max_exact_int) {
+                    var vp = try nlsat_mod.MultiPoly.variable(self.allocator, cv);
+                    defer vp.deinit(self.allocator);
+                    var cp = try nlsat_mod.MultiPoly.constant(self.allocator, -@as(f64, @floatFromInt(hi[i])));
+                    defer cp.deinit(self.allocator);
+                    var diff = try nlsat_mod.MultiPoly.add(self.allocator, vp, cp);
+                    defer diff.deinit(self.allocator);
+                    try cad.assertPoly(diff, .le);
+                }
+            }
+        }
+
+        // Only run fast bounded Gröbner + preprocessing + shallow CAD (`max_conflicts = 16`):
+        var cres = try cad.solveWithBudget(16);
+        defer cres.deinit(self.allocator);
+        return cres == .unsat;
+    }
+
     /// Checks feasibility (`sat` with verified exact integer witness, or `unsat`).
     pub fn solve(self: *const NiaSolver) Error!NiaResult {
         const n = self.vars.items.len;
@@ -194,6 +346,9 @@ pub const NiaSolver = struct {
             lo[i] = v.lo;
             hi[i] = v.hi;
         }
+        if (!self.tightenBox(lo, hi)) return .unsat;
+        if (try self.tryRealGroebnerRefutation(lo, hi)) return .unsat;
+
         var nodes: u32 = 0;
         var out_model: ?NiaModel = null;
         errdefer if (out_model) |*m| m.deinit();
@@ -217,6 +372,8 @@ pub const NiaSolver = struct {
             lo[i] = v.lo;
             hi[i] = v.hi;
         }
+        if (!self.tightenBox(lo, hi)) return .unsat;
+        if (try self.tryRealGroebnerRefutation(lo, hi)) return .unsat;
         var nodes: u32 = 0;
         var best_val: ?i128 = null;
         var best_model: ?NiaModel = null;

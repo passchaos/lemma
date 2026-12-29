@@ -529,6 +529,14 @@ pub const BvBuilder = struct {
             if (ea.op == .xor) {
                 if (ea.lhs == sb) return self.getSym(ea.rhs).?.val;
                 if (ea.rhs == sb) return self.getSym(ea.lhs).?.val;
+                if (self.getSym(sb)) |eb| {
+                    if (eb.op == .xor) {
+                        if (ea.lhs == eb.lhs) return self.bvXor(self.getSym(ea.rhs).?.val, self.getSym(eb.rhs).?.val);
+                        if (ea.lhs == eb.rhs) return self.bvXor(self.getSym(ea.rhs).?.val, self.getSym(eb.lhs).?.val);
+                        if (ea.rhs == eb.lhs) return self.bvXor(self.getSym(ea.lhs).?.val, self.getSym(eb.rhs).?.val);
+                        if (ea.rhs == eb.rhs) return self.bvXor(self.getSym(ea.lhs).?.val, self.getSym(eb.lhs).?.val);
+                    }
+                }
             }
         }
         if (self.getSym(sb)) |eb| {
@@ -877,6 +885,96 @@ pub const BvBuilder = struct {
 
     pub fn bvUrem(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
         return (try self.divRemUnsigned(a, b)).rem;
+    }
+
+    /// Exact SMT-LIB2 `bvsdiv` (`FixedSizeBitVectors` total two's-complement semantics):
+    /// `bvsdiv(s, 0) = (s <s 0) ? 1 : ~0`, `bvsdiv(INT_MIN, -1) = INT_MIN`.
+    pub fn bvSdiv(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
+        if (a.width != b.width) return error.WidthMismatch;
+        const w = a.width;
+        const mask = widthMask(w);
+        if (b.isConst()) |cb| {
+            const sb: i128 = signExtendU64(cb, w);
+            if (sb == 0) {
+                return self.bvIte(a.bits[w - 1], try bvConst(w, 1), try bvConst(w, mask));
+            }
+            if (sb == 1) return a;
+            if (sb == -1) return self.bvNeg(a);
+            if (a.isConst()) |ca| {
+                const sa: i128 = signExtendU64(ca, w);
+                const q: i128 = @divTrunc(sa, sb);
+                return bvConst(w, @as(u64, @truncate(@as(u128, @bitCast(q)))) & mask);
+            }
+        }
+        const sa_neg = a.bits[w - 1];
+        const sb_neg = b.bits[w - 1];
+        const abs_a = try self.bvIte(sa_neg, try self.bvNeg(a), a);
+        const abs_b = try self.bvIte(sb_neg, try self.bvNeg(b), b);
+        const uq = try self.bvUdiv(abs_a, abs_b);
+        const neg_uq = try self.bvNeg(uq);
+        const diff_sign = try self.aig.mkXor(sa_neg, sb_neg);
+        const b_is_zero = try self.bvEq(b, try bvConst(w, 0));
+        const div0_val = try self.bvIte(sa_neg, try bvConst(w, 1), try bvConst(w, mask));
+        return self.bvIte(b_is_zero, div0_val, try self.bvIte(diff_sign, neg_uq, uq));
+    }
+
+    /// Exact SMT-LIB2 `bvsrem` (remainder sign follows dividend `a`; `bvsrem(a, 0) == a`).
+    pub fn bvSrem(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
+        if (a.width != b.width) return error.WidthMismatch;
+        const w = a.width;
+        const mask = widthMask(w);
+        if (b.isConst()) |cb| {
+            const sb: i128 = signExtendU64(cb, w);
+            if (sb == 0) return a;
+            if (sb == 1 or sb == -1) return bvConst(w, 0);
+            if (a.isConst()) |ca| {
+                const sa: i128 = signExtendU64(ca, w);
+                const r: i128 = @rem(sa, sb);
+                return bvConst(w, @as(u64, @truncate(@as(u128, @bitCast(r)))) & mask);
+            }
+        }
+        const sa_neg = a.bits[w - 1];
+        const sb_neg = b.bits[w - 1];
+        const abs_a = try self.bvIte(sa_neg, try self.bvNeg(a), a);
+        const abs_b = try self.bvIte(sb_neg, try self.bvNeg(b), b);
+        const ur = try self.bvUrem(abs_a, abs_b);
+        const signed_r = try self.bvIte(sa_neg, try self.bvNeg(ur), ur);
+        const b_is_zero = try self.bvEq(b, try bvConst(w, 0));
+        return self.bvIte(b_is_zero, a, signed_r);
+    }
+
+    /// Exact SMT-LIB2 `bvsmod` (modulo sign follows divisor `b`; `bvsmod(a, 0) == a`).
+    pub fn bvSmod(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
+        if (a.width != b.width) return error.WidthMismatch;
+        const w = a.width;
+        const mask = widthMask(w);
+        if (b.isConst()) |cb| {
+            const sb: i128 = signExtendU64(cb, w);
+            if (sb == 0) return a;
+            if (sb == 1 or sb == -1) return bvConst(w, 0);
+            if (a.isConst()) |ca| {
+                const sa: i128 = signExtendU64(ca, w);
+                const r: i128 = @rem(sa, sb);
+                const m_val: i128 = if (r == 0) 0 else if ((sa < 0) != (sb < 0)) r + sb else r;
+                return bvConst(w, @as(u64, @truncate(@as(u128, @bitCast(m_val)))) & mask);
+            }
+        }
+        const sa_neg = a.bits[w - 1];
+        const sb_neg = b.bits[w - 1];
+        const abs_a = try self.bvIte(sa_neg, try self.bvNeg(a), a);
+        const abs_b = try self.bvIte(sb_neg, try self.bvNeg(b), b);
+        const ur = try self.bvUrem(abs_a, abs_b);
+        const neg_ur = try self.bvNeg(ur);
+        const ur_is_zero = try self.bvEq(ur, try bvConst(w, 0));
+        const case_p_p = ur;
+        const case_n_p = try self.bvAdd(neg_ur, b);
+        const case_p_n = try self.bvAdd(ur, b);
+        const case_n_n = neg_ur;
+        const when_b_pos = try self.bvIte(sa_neg, case_n_p, case_p_p);
+        const when_b_neg = try self.bvIte(sa_neg, case_n_n, case_p_n);
+        const non_zero_res = try self.bvIte(sb_neg, when_b_neg, when_b_pos);
+        const b_is_zero = try self.bvEq(b, try bvConst(w, 0));
+        return self.bvIte(b_is_zero, a, try self.bvIte(ur_is_zero, try bvConst(w, 0), non_zero_res));
     }
 
     // --- Shifts (Logarithmic Barrel Shifter, SMT-LIB2 Exact Semantics) ---

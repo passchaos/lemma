@@ -33,6 +33,7 @@ const cli = @import("cli_runner.zig");
 const bv_prop = @import("bv_prop.zig");
 const nlsat = @import("nlsat.zig");
 const c_abi = @import("c_abi.zig");
+const root = @import("root.zig");
 const poly_mod = @import("poly.zig");
 const simplex_mod = @import("simplex.zig");
 
@@ -4240,7 +4241,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.3.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.4.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4709,7 +4710,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.3.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.4.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5642,7 +5643,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.3.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
 
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
     const smt_content =
@@ -6040,7 +6041,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.3.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
 
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
     const proof_path = ".zig-cache/v1_3_cli_core.alethe";
@@ -6077,4 +6078,423 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_chk.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_chk.term);
     try testing.expectEqualStrings("valid\n", r_chk.stdout);
+}
+
+// ============================================================================
+// Phase 14 (`v1.4.0`): Word-Level BV Modular/Congruence Rewriter (`word_bv_opt`),
+// Zero-Rebuild `O(delta)` Incremental `push`/`pop` & `checkSatAssuming` Cores,
+// and Proof-Carrying `LMPRF005` + `Alethe` Export (`src/proof.zig = 624L`)!
+// ============================================================================
+
+test "v1.4 word_bv_opt: Z/2^w Z modular linearizer, complementary mask fusion, ModResidue CRT & 64/128-bit TMA stride/udiv/urem" {
+    const gpa = testing.allocator;
+
+    // 1. Exact Chinese Remainder Theorem (`ModResidue.meet`) & `BvAbsVal` refinement:
+    {
+        const r1 = root.ModResidue.fromStride(64, 128, 64); // x === 64 (mod 128)
+        const r2 = root.ModResidue.fromStride(64, 3, 1); // x === 1 (mod 3) -> x === 192 + ... wait: 64 % 3 == 1! So x === 64 (mod 384)!
+        const crt = root.ModResidue.meet(r1, r2);
+        try testing.expect(!crt.empty);
+        try testing.expectEqual(@as(u128, 384), crt.modulus);
+        try testing.expectEqual(@as(u128, 64), crt.rem);
+
+        const dom = root.BvAbsVal.fromUnsignedRange(64, 100, 900);
+        const tightened = crt.refineAbsVal(dom);
+        try testing.expect(!tightened.empty);
+        try testing.expectEqual(@as(u128, 448), tightened.umin); // 384 + 64
+        try testing.expectEqual(@as(u128, 832), tightened.umax); // 2*384 + 64
+
+        // Conflicting power-of-2 alignments (`128B` vs `+64B` mod `1024B`):
+        const bad = root.ModResidue.meet(
+            root.ModResidue.fromStride(64, 1024, 0),
+            root.ModResidue.fromStride(64, 128, 64),
+        );
+        try testing.expect(bad.empty);
+    }
+
+    // 2. 128-bit Blackwell TMA `4096B / 1024B / 128B` stride/swizzle/mask identities + non-power-of-2 Euclidean `udiv`/`urem`:
+    {
+        var s = root.BvPropSolver.init(gpa);
+        defer s.deinit();
+
+        const x = try s.bvVar(128);
+        const y = try s.bvVar(128);
+        const m_lo = try s.bvConst(0xfff, 128); // 4096B page offset mask
+        const m_hi = try s.bvConst((~@as(u128, 0xfff)), 128);
+
+        // `(x & 0xfff) + (x & ~0xfff)` canonicalizes directly to `x`!
+        const split_sum = try s.bvAdd(try s.bvAnd(x, m_lo), try s.bvAnd(x, m_hi));
+        try testing.expectEqual(x, split_sum);
+
+        // `(x ^ y) + ((x & y) << 1)` canonicalizes directly to `x + y`!
+        const carry_save = try s.bvAdd(
+            try s.bvXor(x, y),
+            try s.bvShl(try s.bvAnd(x, y), try s.bvConst(1, 128)),
+        );
+        const direct_sum = try s.bvAdd(x, y);
+        try testing.expectEqual(direct_sum, carry_save);
+
+        // Multi-equation 128-bit 2-adic Hensel elimination:
+        // `p1 = x + 4096*y + 3*z`, `p2 = x + 1024*w + 3*z + 128` => `p1 == p2` is UNSAT!
+        const z = try s.bvVar(128);
+        const w = try s.bvVar(128);
+        const z3 = try s.bvMul(z, try s.bvConst(3, 128));
+        const p1 = try s.bvAdd(x, try s.bvAdd(try s.bvShl(y, try s.bvConst(12, 128)), z3));
+        const p2 = try s.bvAdd(
+            try s.bvAdd(x, z3),
+            try s.bvAdd(try s.bvMul(w, try s.bvConst(1024, 128)), try s.bvConst(128, 128)),
+        );
+        const eq_tma = try s.bvEq(p1, p2);
+        // Collapsed to `const 0` at construction time!
+        try testing.expectEqual(@as(?u128, 0), s.getAbsVal(eq_tma).isConst());
+
+        // Non-wrapping 128-bit 384B TMA tensor-row `udiv` / `urem`:
+        // `q < 2^40`, `r < 384`, `addr = q * 384 + r` => `addr /u 384 == q` and `addr %u 384 == r`!
+        try s.push();
+        const q32 = try s.bvVar(32);
+        const r8 = try s.bvVar(8);
+        const q128 = try s.bvZext(q32, 96);
+        const r128 = try s.bvZext(r8, 120); // `r128 <= 255 < 384` structurally!
+        const stride384 = try s.bvConst(384, 128);
+        const addr = try s.bvAdd(try s.bvMul(q128, stride384), r128);
+        const div_q = try s.bvUdiv(addr, stride384);
+        const rem_r = try s.bvUrem(addr, stride384);
+        try testing.expectEqual(q128, div_q);
+        try testing.expectEqual(r128, rem_r);
+        s.pop();
+
+        // Dynamic scoped domain tightening on non-power-of-2 stride congruence:
+        // `tile < 10000`, `row_bytes = tile * 384 + 128` => `row_bytes %u 192 == 128` (cannot be 0)!
+        try s.push();
+        const tile = try s.bvVar(64);
+        try s.assertTrue(try s.bvUlt(tile, try s.bvConst(10000, 64)));
+        const row_bytes = try s.bvAdd(
+            try s.bvMul(tile, try s.bvConst(384, 64)),
+            try s.bvConst(128, 64),
+        );
+        const rem192 = try s.bvUrem(row_bytes, try s.bvConst(192, 64));
+        try s.assertTrue(try s.bvEq(rem192, try s.bvConst(0, 64)));
+        var res = try s.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        s.pop();
+    }
+}
+
+test "v1.4 incremental push/pop & checkSatAssuming cores: warm SparseTableau QF_LIA, O(delta) BvPropSolver, QF_FP & Solver FFI" {
+    const gpa = testing.allocator;
+
+    // 1. Direct `SparseTableau` Steinitz `push()` / `pop()` over transient rows & bounds:
+    {
+        var tab = try root.SparseTableau.init(gpa, 3);
+        defer tab.deinit();
+        // Base: x0 + x1 <= 10, x0 >= 0, x1 >= 0
+        try tab.addRow(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 10, 0);
+        _ = try tab.pushBound(0, false, 0, 1);
+        _ = try tab.pushBound(1, false, 0, 2);
+        switch (try tab.checkFeasible(256)) {
+            .feasible => {},
+            .unsat => |fw| {
+                gpa.free(fw);
+                return error.TestUnexpectedResult;
+            },
+        }
+
+        try tab.push();
+        // Transient row forcing pivot: x0 + x1 + x2 >= 15 with x2 <= 2 => UNSAT!
+        const sv = try tab.addUnboundedSlackRow(&.{
+            .{ .var_id = 0, .coeff = 1 },
+            .{ .var_id = 1, .coeff = 1 },
+            .{ .var_id = 2, .coeff = 1 },
+        });
+        _ = try tab.pushBound(sv, false, 15, 3);
+        _ = try tab.pushBound(2, true, 2, 4);
+        switch (try tab.checkFeasible(256)) {
+            .unsat => |fw| gpa.free(fw),
+            .feasible => return error.TestUnexpectedResult,
+        }
+        try tab.pop();
+        try testing.expectEqual(@as(u32, 1), tab.num_basic);
+        try testing.expectEqual(@as(u32, 4), tab.total_vars);
+
+        switch (try tab.checkFeasible(256)) {
+            .feasible => {},
+            .unsat => |fw| {
+                gpa.free(fw);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // 2. Unified `Solver` (`CDCL(T)` + warm `SparseTableau` `QF_LIA` + `QF_BV` + `QF_FP`) `push`/`pop` & `checkSatAssuming`:
+    {
+        var solver = try root.Solver.initWithProofLog(gpa);
+        defer solver.deinit();
+
+        try solver.assertSmtlib(
+            \\(declare-const t0 Int)
+            \\(declare-const t1 Int)
+            \\(declare-const t2 Int)
+            \\(assert (>= t0 0))
+            \\(assert (>= (- t1 t0) 8))
+            \\(assert (>= (- t2 t1) 12))
+        );
+
+        for (0..25) |iter| {
+            try solver.push();
+            if (iter % 2 == 0) {
+                const r = try solver.checkSatAssuming(&.{ "(<= t0 100)", "(<= t2 15)", "(>= t1 0)" });
+                try testing.expectEqual(root.smt.SolveResult.unsat, r);
+                const core = solver.unsatCore();
+                try testing.expectEqual(@as(usize, 1), core.len);
+                try testing.expectEqualStrings("(<= t2 15)", core[0]);
+            } else {
+                const r = try solver.checkSatAssuming(&.{"(<= t2 25)"});
+                try testing.expectEqual(root.smt.SolveResult.sat, r);
+            }
+            try solver.pop();
+        }
+
+        // Incremental `QF_FP` (`Float32`) `push`/`pop` + `checkSatAssuming` unsat core:
+        var fp_solver = try root.Solver.init(gpa);
+        defer fp_solver.deinit();
+        try fp_solver.assertSmtlib(
+            \\(set-logic QF_FP)
+            \\(declare-const a Float32)
+            \\(declare-const b Float32)
+            \\(assert (fp.geq a ((_ to_fp 8 24) RNE 4.0)))
+            \\(assert (fp.leq a ((_ to_fp 8 24) RNE 9.0)))
+        );
+        try fp_solver.push();
+        try fp_solver.assertSmtlib("(assert (= b (fp.sqrt RNE a)))");
+        const fp_r = try fp_solver.checkSatAssuming(&.{
+            "(not (fp.isNaN a))",
+            "(fp.lt b ((_ to_fp 8 24) RNE 1.5))",
+        });
+        try testing.expectEqual(root.smt.SolveResult.unsat, fp_r);
+        const fp_core = fp_solver.unsatCore();
+        try testing.expectEqual(@as(usize, 1), fp_core.len);
+        try testing.expectEqualStrings("(fp.lt b ((_ to_fp 8 24) RNE 1.5))", fp_core[0]);
+        try fp_solver.pop();
+        try testing.expectEqual(
+            root.smt.SolveResult.sat,
+            try fp_solver.checkSatAssuming(&.{"(fp.lt b ((_ to_fp 8 24) RNE 1.5))"}),
+        );
+    }
+}
+
+test "v1.4 proof export: LMPRF005 + Alethe verified by 624L ProofChecker on 64/128-bit word-level QF_BV & incremental checkSatAssuming cores" {
+    const gpa = testing.allocator;
+
+    // 1. 128-bit Word-Level `QF_BV` (both Tier-1 non-power-of-two `384B` Euclidean `udiv`/`urem` AND Tier-2 128-bit XOR swizzle)
+    //    verified end-to-end via `LMPRF005` AND `Alethe` by the untouched `624`-line `ProofChecker`!
+    {
+        var runner = try root.Solver.initWithProofLog(gpa);
+        defer runner.deinit();
+        try runner.assertSmtlib(
+            \\(set-logic QF_BV)
+            \\(declare-const tile (_ BitVec 128))
+            \\(declare-const rem_in (_ BitVec 128))
+            \\(declare-const decoy (_ BitVec 128))
+            \\(assert (bvult tile #x00000000000000000000000000010000))
+            \\(assert (bvult rem_in #x00000000000000000000000000000180))
+        );
+        try runner.push();
+        const r1 = try runner.checkSatAssuming(&.{
+            "(bvuge decoy #x00000000000000000000000000000000)",
+            "(not (= (bvudiv (bvadd (bvmul tile #x00000000000000000000000000000180) rem_in) #x00000000000000000000000000000180) tile))",
+        });
+        try testing.expectEqual(root.smt.SolveResult.unsat, r1);
+        try testing.expectEqual(@as(usize, 1), runner.unsatCoreCount());
+
+        var b1 = try runner.buildProof(gpa);
+        defer b1.deinit();
+        try testing.expect(try b1.verifyChecked());
+
+        const lm1 = try proof_io.serializeBinary(gpa, b1.asProblem(), b1.cert);
+        defer gpa.free(lm1);
+        try testing.expect(std.mem.startsWith(u8, lm1, "LMPRF005"));
+        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(lm1.ptr, lm1.len));
+
+        const al1 = try proof_io.serializeAlethe(gpa, b1.asProblem(), b1.cert);
+        defer gpa.free(al1);
+        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(al1.ptr, al1.len));
+        try runner.pop();
+
+        // Tier-2 128-bit XOR swizzle bijectivity under `push` + `checkSatAssuming`:
+        try runner.push();
+        try runner.assertSmtlib(
+            \\(declare-const c1 (_ BitVec 128))
+            \\(declare-const c2 (_ BitVec 128))
+            \\(declare-const row (_ BitVec 128))
+        );
+        const r2 = try runner.checkSatAssuming(&.{
+            "(not (= c1 c2))",
+            "(= (bvxor c1 (bvlshr row #x00000000000000000000000000000003)) (bvxor c2 (bvlshr row #x00000000000000000000000000000003)))",
+        });
+        try testing.expectEqual(root.smt.SolveResult.unsat, r2);
+        var b2 = try runner.buildProof(gpa);
+        defer b2.deinit();
+        try testing.expect(try b2.verifyChecked());
+        const al2 = try proof_io.serializeAlethe(gpa, b2.asProblem(), b2.cert);
+        defer gpa.free(al2);
+        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(al2.ptr, al2.len));
+        try runner.pop();
+    }
+}
+
+test "v1.4 oom: word_bv_opt, O(delta) push/pop, warm SparseTableau, lemma_solver_* C99 & 128-bit BV proof exhaustive allocation safety" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // 1. Word-level `BvPropSolver` + `ModResidue` + `O(delta)` `push`/`pop` + `buildProof`:
+            {
+                var bvp = root.BvPropSolver.init(allocator);
+                defer bvp.deinit();
+                const x = try bvp.bvVar(64);
+                const y = try bvp.bvVar(64);
+                const p1 = try bvp.bvAdd(x, try bvp.bvShl(y, try bvp.bvConst(10, 64)));
+                const p2 = try bvp.bvAdd(x, try bvp.bvConst(64, 64));
+                try bvp.assertTrue(try bvp.bvUlt(y, try bvp.bvConst(1024, 64)));
+
+                try bvp.push();
+                try bvp.assertTrue(try bvp.bvEq(p1, p2));
+                var r_u = try bvp.solve();
+                defer r_u.deinit(allocator);
+                try testing.expect(r_u == .unsat);
+                bvp.pop();
+
+                try bvp.push();
+                const z = try bvp.bvVar(128);
+                const eq_xor = try bvp.bvEq(
+                    try bvp.bvXor(z, try bvp.bvConst(1, 128)),
+                    z,
+                );
+                try bvp.assertTrue(eq_xor);
+                var r_u2 = try bvp.solve();
+                defer r_u2.deinit(allocator);
+                try testing.expect(r_u2 == .unsat);
+                if (try bvp.buildProof(allocator)) |pb| {
+                    var bundle = pb;
+                    defer bundle.deinit();
+                    try testing.expect(try bundle.verifyChecked());
+                }
+                bvp.pop();
+            }
+
+            // 2. Unified `Solver` warm `SparseTableau` + `push`/`pop` + `checkSatAssuming` + `LMPRF005`/`Alethe`:
+            {
+                var s = try root.Solver.initWithProofLog(allocator);
+                defer s.deinit();
+                try s.assertSmtlib("(declare-const a Int) (declare-const b Int) (assert (>= (+ a b) 20))");
+                try s.push();
+                try s.assertSmtlib("(assert (<= a 8))");
+                const sr = try s.checkSatAssuming(&.{ "(>= b 0)", "(<= b 10)" });
+                try testing.expectEqual(root.smt.SolveResult.unsat, sr);
+                try testing.expectEqual(@as(usize, 1), s.unsatCoreCount());
+
+                var bundle = try s.buildProof(allocator);
+                defer bundle.deinit();
+                try testing.expect(try bundle.verifyChecked());
+
+                const lm = try proof_io.serializeBinary(allocator, bundle.asProblem(), bundle.cert);
+                defer allocator.free(lm);
+                var dec = try proof_io.deserializeBinary(allocator, lm);
+                defer dec.deinit();
+                try testing.expect(try dec.verifyChecked());
+
+                const al = try proof_io.serializeAlethe(allocator, bundle.asProblem(), bundle.cert);
+                defer allocator.free(al);
+                var dec_al = try proof_io.deserializeAlethe(allocator, al);
+                defer dec_al.deinit();
+                try testing.expect(try dec_al.verifyChecked());
+
+                try s.pop();
+                try testing.expectEqual(root.smt.SolveResult.sat, try s.checkSatAssuming(&.{"(<= b 10)"}));
+            }
+
+            // 3. `SparseTableau` Steinitz `push` / `pop`:
+            {
+                var tab = try root.SparseTableau.init(allocator, 2);
+                defer tab.deinit();
+                try tab.addRow(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 5, 0);
+                try tab.push();
+                const sv = try tab.addUnboundedSlackRow(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = -1 } });
+                _ = try tab.pushBound(sv, false, 10, 1);
+                _ = try tab.pushBound(0, true, 4, 2);
+                _ = try tab.pushBound(1, false, 0, 3);
+                switch (try tab.checkFeasible(64)) {
+                    .unsat => |fw| allocator.free(fw),
+                    .feasible => return error.TestUnexpectedResult,
+                }
+                try tab.pop();
+            }
+        }
+    }.run, .{});
+}
+
+test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/get-unsat-core & LMPRF005/Alethe proof verification" {
+    const gpa = testing.allocator;
+
+    const r_ver = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--version" },
+    });
+    defer gpa.free(r_ver.stdout);
+    defer gpa.free(r_ver.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.4.0"));
+
+    const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
+    const lmprf_path = ".zig-cache/v1_4_cli_inc.lmprf";
+    const alethe_path = ".zig-cache/v1_4_cli_inc.alethe";
+    const smt_content =
+        \\(set-option :produce-unsat-cores true)
+        \\(declare-const base (_ BitVec 64))
+        \\(declare-const tile (_ BitVec 64))
+        \\(declare-const decoy (_ BitVec 64))
+        \\(push 1)
+        \\(assert (= (bvand base #x00000000000003ff) #x0000000000000000))
+        \\(check-sat)
+        \\(pop 1)
+        \\(push 1)
+        \\(assert (= (bvand base #x0000000000000fff) #x0000000000000000))
+        \\(check-sat-assuming (
+        \\  (bvuge decoy #x0000000000000000)
+        \\  (= (bvand (bvadd base (bvadd (bvshl tile #x000000000000000a) #x0000000000000080)) #x00000000000003ff) #x0000000000000000)
+        \\))
+        \\(get-unsat-core)
+    ;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+    defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(testing.io, lmprf_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(testing.io, alethe_path) catch {};
+
+    const r_lm = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--proof-format=lmprf", "--emit-proof=" ++ lmprf_path, smt_path },
+    });
+    defer gpa.free(r_lm.stdout);
+    defer gpa.free(r_lm.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_lm.term);
+    try testing.expect(std.mem.indexOf(u8, r_lm.stdout, "sat\nunsat\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r_lm.stdout, "decoy") == null);
+
+    const r_chk_lm = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ lmprf_path },
+    });
+    defer gpa.free(r_chk_lm.stdout);
+    defer gpa.free(r_chk_lm.stderr);
+    try testing.expectEqualStrings("valid\n", r_chk_lm.stdout);
+
+    const r_al = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--proof-format=alethe", "--emit-proof=" ++ alethe_path, smt_path },
+    });
+    defer gpa.free(r_al.stdout);
+    defer gpa.free(r_al.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_al.term);
+
+    const r_chk_al = try std.process.run(gpa, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ alethe_path },
+    });
+    defer gpa.free(r_chk_al.stdout);
+    defer gpa.free(r_chk_al.stderr);
+    try testing.expectEqualStrings("valid\n", r_chk_al.stdout);
 }

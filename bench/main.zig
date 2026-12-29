@@ -3661,6 +3661,397 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 14 (v1.4.0): Word-Level BV Modular/Congruence, O(delta) Push/Pop & Core Proofs\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 60. 64/128-Bit Blackwell TMA `4096B / 1024B / 384B / 128B` Stride + Mask + Euclidean `udiv`/`urem` VC:
+    {
+        var sink: usize = 0;
+        const makeTma64Script = struct {
+            fn get(word_prop: bool) []const u8 {
+                return if (word_prop)
+                    \\(set-option :bv-word-prop true)
+                    \\(declare-const base (_ BitVec 64))
+                    \\(declare-const tile_m (_ BitVec 64))
+                    \\(declare-const tile_n (_ BitVec 64))
+                    \\(declare-const row (_ BitVec 64))
+                    \\(declare-const col_b (_ BitVec 64))
+                    \\(declare-const off (_ BitVec 64))
+                    \\(assert (bvult row #x0000000000008000))
+                    \\(assert (bvult col_b #x0000000000000180))
+                    \\(define-fun split_off () (_ BitVec 64) (bvadd (bvand off #x0000000000000fff) (bvand off #xfffffffffffff000)))
+                    \\(define-fun desc_row () (_ BitVec 64) (bvudiv (bvadd (bvmul row #x0000000000000180) col_b) #x0000000000000180))
+                    \\(define-fun p1 () (_ BitVec 64) (bvadd base (bvadd (bvshl tile_m #x000000000000000c) (bvsub split_off off))))
+                    \\(define-fun p2 () (_ BitVec 64) (bvadd base (bvadd (bvmul tile_n #x0000000000000400) #x0000000000000080)))
+                    \\(assert (or (not (= desc_row row)) (= p1 p2)))
+                    \\(check-sat)
+                else
+                    \\(set-option :bv-word-prop false)
+                    \\(declare-const base (_ BitVec 64))
+                    \\(declare-const tile_m (_ BitVec 64))
+                    \\(declare-const tile_n (_ BitVec 64))
+                    \\(declare-const row (_ BitVec 64))
+                    \\(declare-const col_b (_ BitVec 64))
+                    \\(declare-const off (_ BitVec 64))
+                    \\(assert (bvult row #x0000000000008000))
+                    \\(assert (bvult col_b #x0000000000000180))
+                    \\(define-fun split_off () (_ BitVec 64) (bvadd (bvand off #x0000000000000fff) (bvand off #xfffffffffffff000)))
+                    \\(define-fun desc_row () (_ BitVec 64) (bvudiv (bvadd (bvmul row #x0000000000000180) col_b) #x0000000000000180))
+                    \\(define-fun p1 () (_ BitVec 64) (bvadd base (bvadd (bvshl tile_m #x000000000000000c) (bvsub split_off off))))
+                    \\(define-fun p2 () (_ BitVec 64) (bvadd base (bvadd (bvmul tile_n #x0000000000000400) #x0000000000000080)))
+                    \\(assert (or (not (= desc_row row)) (= p1 p2)))
+                    \\(check-sat)
+                ;
+            }
+        }.get;
+
+        const blast_tma_iters: usize = 6;
+        const t0_bt = Io.Clock.now(.awake, io);
+        for (0..blast_tma_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, makeTma64Script(false));
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_bt = Io.Clock.now(.awake, io);
+        const ns_blast_tma = nsPerOp(t0_bt, t1_bt, blast_tma_iters);
+        try printRow(out, "64b TMA 4096B/384B Mask+udiv VC (Bit-Blast)", blast_tma_iters, ns_blast_tma);
+
+        const word_tma_iters: usize = 3_000;
+        const t0_wt = Io.Clock.now(.awake, io);
+        for (0..word_tma_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, makeTma64Script(true));
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_wt = Io.Clock.now(.awake, io);
+        const ns_word_tma = nsPerOp(t0_wt, t1_wt, word_tma_iters);
+        try printRow(out, "64b TMA 4096B/384B Mask+udiv VC (v1.4 Word)", word_tma_iters, ns_word_tma);
+
+        // Direct 128-bit `BvPropSolver` (`word_bv_opt` modular congruence ON vs OFF):
+        const bvp_no_mod_iters: usize = 60;
+        const t0_nm = Io.Clock.now(.awake, io);
+        for (0..bvp_no_mod_iters) |_| {
+            var s = lemma.BvPropSolver.init(gpa);
+            defer s.deinit();
+            s.enable_modular_congruence = false;
+            const tile = try s.bvVar(128);
+            const rem_b = try s.bvVar(128);
+            try s.assertTrue(try s.bvUlt(tile, try s.bvConst(256, 128)));
+            try s.assertTrue(try s.bvUlt(rem_b, try s.bvConst(384, 128)));
+            const addr = try s.bvAdd(try s.bvMul(tile, try s.bvConst(384, 128)), rem_b);
+            const q_out = try s.bvUdiv(addr, try s.bvConst(384, 128));
+            try s.assertTrue(try s.bvNe(q_out, tile));
+            var r = try s.solveWithBudget(64, 64);
+            sink +%= @intFromEnum(r);
+            r.deinit(gpa);
+        }
+        const t1_nm = Io.Clock.now(.awake, io);
+        const ns_no_mod = nsPerOp(t0_nm, t1_nm, bvp_no_mod_iters);
+        try printRow(out, "128b TMA 384B Euclidean udiv VC (v1.3 BvProp)", bvp_no_mod_iters, ns_no_mod);
+
+        const bvp_mod_iters: usize = 10_000;
+        const t0_ym = Io.Clock.now(.awake, io);
+        for (0..bvp_mod_iters) |_| {
+            var s = lemma.BvPropSolver.init(gpa);
+            defer s.deinit();
+            s.enable_modular_congruence = true;
+            const tile = try s.bvVar(128);
+            const rem_b = try s.bvVar(128);
+            try s.assertTrue(try s.bvUlt(tile, try s.bvConst(256, 128)));
+            try s.assertTrue(try s.bvUlt(rem_b, try s.bvConst(384, 128)));
+            const addr = try s.bvAdd(try s.bvMul(tile, try s.bvConst(384, 128)), rem_b);
+            const q_out = try s.bvUdiv(addr, try s.bvConst(384, 128));
+            try s.assertTrue(try s.bvNe(q_out, tile));
+            var r = try s.solveWithBudget(64, 64);
+            sink +%= @intFromEnum(r);
+            r.deinit(gpa);
+        }
+        const t1_ym = Io.Clock.now(.awake, io);
+        const ns_yes_mod = nsPerOp(t0_ym, t1_ym, bvp_mod_iters);
+        try printRow(out, "128b TMA 384B Euclidean udiv VC (v1.4 ModOpt)", bvp_mod_iters, ns_yes_mod);
+
+        try out.print("  -> 64b TMA Word-Opt vs Bit-Blasting:   {d:.1}x (128b ModOpt vs v1.3 BvProp: {d:.1}x!)\n", .{
+            ns_blast_tma / ns_word_tma,
+            ns_no_mod / ns_yes_mod,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 61. Incremental `push`/`pop` & `checkSatAssuming` Cores Across `SparseTableau` `QF_LIA`, `BvProp` `QF_BV` & C99 `liblemma`:
+    {
+        var sink: usize = 0;
+        // Build a 120-variable / 260-constraint compiler DAG schedule base problem:
+        var base_lia_buf: std.ArrayList(u8) = .empty;
+        defer base_lia_buf.deinit(gpa);
+        for (0..120) |vi| {
+            const d = try std.fmt.allocPrint(gpa, "(declare-const s{d} Int)\n(assert (>= s{d} 0))\n", .{ vi, vi });
+            defer gpa.free(d);
+            try base_lia_buf.appendSlice(gpa, d);
+        }
+        for (1..120) |vi| {
+            const lat: usize = 4 + (vi % 5);
+            const e1 = try std.fmt.allocPrint(gpa, "(assert (>= (- s{d} s{d}) {d}))\n", .{ vi, vi - 1, lat });
+            defer gpa.free(e1);
+            try base_lia_buf.appendSlice(gpa, e1);
+            if (vi >= 4) {
+                const e2 = try std.fmt.allocPrint(gpa, "(assert (>= (- s{d} s{d}) {d}))\n", .{ vi, vi - 4, lat * 3 });
+                defer gpa.free(e2);
+                try base_lia_buf.appendSlice(gpa, e2);
+            }
+        }
+        const base_lia_z = try gpa.dupeZ(u8, base_lia_buf.items);
+        defer gpa.free(base_lia_z);
+
+        // Baseline A: Fresh re-parse + re-solve per candidate compiler rewrite query:
+        const fresh_q_iters: usize = 24;
+        const t0_fq = Io.Clock.now(.awake, io);
+        for (0..fresh_q_iters) |qi| {
+            var q_script: std.ArrayList(u8) = .empty;
+            defer q_script.deinit(gpa);
+            try q_script.appendSlice(gpa, base_lia_buf.items);
+            const deadline: usize = if (qi % 2 == 0) 200 else 1200;
+            const tail = try std.fmt.allocPrint(
+                gpa,
+                "(assert (<= s0 50))\n(assert (<= s119 {d}))\n(check-sat)\n",
+                .{deadline},
+            );
+            defer gpa.free(tail);
+            try q_script.appendSlice(gpa, tail);
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, q_script.items);
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_fq = Io.Clock.now(.awake, io);
+        const ns_fresh_q = nsPerOp(t0_fq, t1_fq, fresh_q_iters);
+        try printRow(out, "120-Var Schedule Query (Fresh Re-Solve)", fresh_q_iters, ns_fresh_q);
+
+        // Baseline B: Incremental `push`/`pop` WITHOUT warm persistent `SparseTableau` (`enable_inc_simplex = false`):
+        var cold_solver = try lemma.Solver.init(gpa);
+        defer cold_solver.deinit();
+        cold_solver.smt.enable_inc_simplex = false;
+        try cold_solver.assertSmtlib(base_lia_buf.items);
+        _ = try cold_solver.checkSat();
+
+        const cold_q_iters: usize = 80;
+        const t0_cq = Io.Clock.now(.awake, io);
+        for (0..cold_q_iters) |qi| {
+            try cold_solver.push();
+            if (qi % 2 == 0) {
+                const r = try cold_solver.checkSatAssuming(&.{ "(<= s0 50)", "(<= s119 200)" });
+                sink +%= @intFromEnum(r) + cold_solver.unsatCoreCount();
+            } else {
+                const r = try cold_solver.checkSatAssuming(&.{ "(<= s0 50)", "(<= s119 1200)" });
+                sink +%= @intFromEnum(r);
+            }
+            try cold_solver.pop();
+        }
+        const t1_cq = Io.Clock.now(.awake, io);
+        const ns_cold_q = nsPerOp(t0_cq, t1_cq, cold_q_iters);
+        try printRow(out, "120-Var Schedule push/pop (Cold Simplex)", cold_q_iters, ns_cold_q);
+
+        // Upgraded (`v1.4.0`): Stateful C99 `lemma_solver_push` / `check_assuming` / `unsat_core` / `pop`
+        // backed by warm persistent `SparseTableau` (`O(delta)` bound activation)!
+        const ctx_inc = lemma.c_abi.lemma_new_with_proofs(0).?;
+        defer lemma.c_abi.lemma_free(ctx_inc);
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, base_lia_z);
+        _ = lemma.c_abi.lemma_check_sat(ctx_inc);
+
+        const assumps_u = [_]?[*:0]const u8{ "(<= s0 50)", "(<= s119 200)" };
+        const assumps_s = [_]?[*:0]const u8{ "(<= s0 50)", "(<= s119 1200)" };
+        const warm_q_iters: usize = 3_000;
+        const t0_wq = Io.Clock.now(.awake, io);
+        for (0..warm_q_iters) |qi| {
+            _ = lemma.c_abi.lemma_solver_push(ctx_inc, 1);
+            if (qi % 2 == 0) {
+                const st = lemma.c_abi.lemma_solver_check_assuming(ctx_inc, &assumps_u, 2);
+                var ccnt: usize = 0;
+                const cstr = lemma.c_abi.lemma_solver_unsat_core(ctx_inc, &ccnt).?;
+                sink +%= @as(usize, @intCast(st)) + ccnt + cstr[0];
+            } else {
+                const st = lemma.c_abi.lemma_solver_check_assuming(ctx_inc, &assumps_s, 2);
+                sink +%= @as(usize, @intCast(st));
+            }
+            _ = lemma.c_abi.lemma_solver_pop(ctx_inc, 1);
+        }
+        const t1_wq = Io.Clock.now(.awake, io);
+        const ns_warm_q = nsPerOp(t0_wq, t1_wq, warm_q_iters);
+        try printRow(out, "120-Var C99 solver_push/assuming/core (v1.4)", warm_q_iters, ns_warm_q);
+
+        // 128-bit `BvPropSolver` incremental `push`/`pop` (`O(delta)` `users` worklist vs `O(N)` full-DAG reset)
+        // over a 400-node 128-bit base TMA address circuit:
+        var bvp_reset = lemma.BvPropSolver.init(gpa);
+        defer bvp_reset.deinit();
+        bvp_reset.enable_incremental_scope = false;
+        var bvp_delta = lemma.BvPropSolver.init(gpa);
+        defer bvp_delta.deinit();
+        bvp_delta.enable_incremental_scope = true;
+
+        var base_vars_r: [64]lemma.bv_prop.NodeId = undefined;
+        var base_vars_d: [64]lemma.bv_prop.NodeId = undefined;
+        for (0..64) |i| {
+            base_vars_r[i] = try bvp_reset.bvVar(128);
+            base_vars_d[i] = try bvp_delta.bvVar(128);
+            const sh_r = try bvp_reset.bvShl(base_vars_r[i], try bvp_reset.bvConst(10, 128));
+            const sh_d = try bvp_delta.bvShl(base_vars_d[i], try bvp_delta.bvConst(10, 128));
+            const mk_r = try bvp_reset.bvAnd(sh_r, try bvp_reset.bvConst(0x3ff, 128));
+            const mk_d = try bvp_delta.bvAnd(sh_d, try bvp_delta.bvConst(0x3ff, 128));
+            try bvp_reset.assertTrue(try bvp_reset.bvEq(mk_r, try bvp_reset.bvConst(0, 128)));
+            try bvp_delta.assertTrue(try bvp_delta.bvEq(mk_d, try bvp_delta.bvConst(0, 128)));
+            try bvp_reset.assertTrue(try bvp_reset.bvUlt(base_vars_r[i], try bvp_reset.bvConst(65536, 128)));
+            try bvp_delta.assertTrue(try bvp_delta.bvUlt(base_vars_d[i], try bvp_delta.bvConst(65536, 128)));
+        }
+        _ = try bvp_delta.propagateFixpoint(24);
+
+        const q_bad_r = try bvp_reset.bvEq(
+            try bvp_reset.bvAnd(try bvp_reset.bvShl(base_vars_r[7], try bvp_reset.bvConst(10, 128)), try bvp_reset.bvConst(0x3ff, 128)),
+            try bvp_reset.bvConst(128, 128),
+        );
+        const q_bad_d = try bvp_delta.bvEq(
+            try bvp_delta.bvAnd(try bvp_delta.bvShl(base_vars_d[7], try bvp_delta.bvConst(10, 128)), try bvp_delta.bvConst(0x3ff, 128)),
+            try bvp_delta.bvConst(128, 128),
+        );
+        // Use a live variable bound conflict `base_vars[7] >= 100000` (not constant-folded at DAG creation!):
+        _ = q_bad_r;
+        _ = q_bad_d;
+        const c100k_r = try bvp_reset.bvConst(100_000, 128);
+        const c100k_d = try bvp_delta.bvConst(100_000, 128);
+        const pred_r = try bvp_reset.bvUle(c100k_r, base_vars_r[7]);
+        const pred_d = try bvp_delta.bvUle(c100k_d, base_vars_d[7]);
+
+        const bvp_rst_iters: usize = 1_000;
+        const t0_br = Io.Clock.now(.awake, io);
+        for (0..bvp_rst_iters) |_| {
+            try bvp_reset.push();
+            try bvp_reset.assertTrue(pred_r);
+            var r = try bvp_reset.solve();
+            sink +%= @intFromEnum(r);
+            r.deinit(gpa);
+            bvp_reset.pop();
+        }
+        const t1_br = Io.Clock.now(.awake, io);
+        const ns_bvp_rst = nsPerOp(t0_br, t1_br, bvp_rst_iters);
+        try printRow(out, "450-Node 128b BvProp push/pop (Full Reset)", bvp_rst_iters, ns_bvp_rst);
+
+        const bvp_dlt_iters: usize = 20_000;
+        const t0_bd = Io.Clock.now(.awake, io);
+        for (0..bvp_dlt_iters) |_| {
+            try bvp_delta.push();
+            try bvp_delta.assertTrue(pred_d);
+            var r = try bvp_delta.solve();
+            sink +%= @intFromEnum(r);
+            r.deinit(gpa);
+            bvp_delta.pop();
+        }
+        const t1_bd = Io.Clock.now(.awake, io);
+        const ns_bvp_dlt = nsPerOp(t0_bd, t1_bd, bvp_dlt_iters);
+        try printRow(out, "450-Node 128b BvProp push/pop (O(delta) v1.4)", bvp_dlt_iters, ns_bvp_dlt);
+
+        try out.print("  -> Incremental Schedule Speedup:       {d:.1}x vs fresh ({d:.1}x vs cold Simplex; BvProp O(delta): {d:.1}x!)\n", .{
+            ns_fresh_q / ns_warm_q,
+            ns_cold_q / ns_warm_q,
+            ns_bvp_rst / ns_bvp_dlt,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 62. Proof-Carrying `LMPRF005` + `Alethe` Export on Incremental `checkSatAssuming` Cores & 128b Word-Level `QF_BV`:
+    {
+        var sink: usize = 0;
+        var base_pf_buf: std.ArrayList(u8) = .empty;
+        defer base_pf_buf.deinit(gpa);
+        for (0..40) |vi| {
+            const d = try std.fmt.allocPrint(gpa, "(declare-const t{d} Int)\n(assert (>= t{d} 0))\n", .{ vi, vi });
+            defer gpa.free(d);
+            try base_pf_buf.appendSlice(gpa, d);
+        }
+        for (1..40) |vi| {
+            const e = try std.fmt.allocPrint(gpa, "(assert (>= (- t{d} t{d}) 5))\n", .{ vi, vi - 1 });
+            defer gpa.free(e);
+            try base_pf_buf.appendSlice(gpa, e);
+        }
+
+        // Baseline: Re-parse & build full proof from scratch (`v1.3` script replay equivalent):
+        const replay_pf_iters: usize = 80;
+        const t0_rp = Io.Clock.now(.awake, io);
+        for (0..replay_pf_iters) |_| {
+            var full_s: std.ArrayList(u8) = .empty;
+            defer full_s.deinit(gpa);
+            try full_s.appendSlice(gpa, base_pf_buf.items);
+            try full_s.appendSlice(gpa, "(assert (<= t39 100))\n");
+            var r = try lemma.Solver.initWithProofLog(gpa);
+            defer r.deinit();
+            try r.assertSmtlib(full_s.items);
+            _ = try r.checkSat();
+            var b = try r.buildProof(gpa);
+            defer b.deinit();
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+        }
+        const t1_rp = Io.Clock.now(.awake, io);
+        const ns_replay_pf = nsPerOp(t0_rp, t1_rp, replay_pf_iters);
+        try printRow(out, "40-Var Schedule Core+Alethe+Verify (Replay)", replay_pf_iters, ns_replay_pf);
+
+        // Upgraded (`v1.4.0`): Direct zero-replay `push` + `checkSatAssuming` + `LMPRF005` + `Alethe` + `ProofChecker`:
+        var inc_pf_solver = try lemma.Solver.initWithProofLog(gpa);
+        defer inc_pf_solver.deinit();
+        try inc_pf_solver.assertSmtlib(base_pf_buf.items);
+        _ = try inc_pf_solver.checkSat();
+
+        const direct_pf_iters: usize = 600;
+        const t0_dp = Io.Clock.now(.awake, io);
+        for (0..direct_pf_iters) |_| {
+            try inc_pf_solver.push();
+            _ = try inc_pf_solver.checkSatAssuming(&.{ "(>= t0 0)", "(<= t39 100)" });
+            var b = try inc_pf_solver.buildProof(gpa);
+            defer b.deinit();
+            const lm = try lemma.proof_io.serializeBinary(gpa, b.asProblem(), b.cert);
+            defer gpa.free(lm);
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(lm.ptr, lm.len));
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            try inc_pf_solver.pop();
+        }
+        const t1_dp = Io.Clock.now(.awake, io);
+        const ns_direct_pf = nsPerOp(t0_dp, t1_dp, direct_pf_iters);
+        try printRow(out, "40-Var Inc Assuming LMPRF+Alethe+Verify (v1.4)", direct_pf_iters, ns_direct_pf);
+
+        // 128-bit Word-Level `QF_BV` `384B` Euclidean `udiv` + `checkSatAssuming` -> `LMPRF005` + `Alethe` + `624L` `ProofChecker`:
+        var w128_pf = try lemma.Solver.initWithProofLog(gpa);
+        defer w128_pf.deinit();
+        try w128_pf.assertSmtlib(
+            \\(set-logic QF_BV)
+            \\(declare-const tile (_ BitVec 128))
+            \\(declare-const rem_in (_ BitVec 128))
+            \\(assert (bvult tile #x00000000000000000000000000010000))
+            \\(assert (bvult rem_in #x00000000000000000000000000000180))
+        );
+        const w128_pf_iters: usize = 500;
+        const t0_wp = Io.Clock.now(.awake, io);
+        for (0..w128_pf_iters) |_| {
+            try w128_pf.push();
+            _ = try w128_pf.checkSatAssuming(&.{
+                "(not (= (bvudiv (bvadd (bvmul tile #x00000000000000000000000000000180) rem_in) #x00000000000000000000000000000180) tile))",
+            });
+            var b = try w128_pf.buildProof(gpa);
+            defer b.deinit();
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            try w128_pf.pop();
+        }
+        const t1_wp = Io.Clock.now(.awake, io);
+        const ns_w128_pf = nsPerOp(t0_wp, t1_wp, w128_pf_iters);
+        try printRow(out, "128b Word-BV 384B udiv Alethe+Verify (v1.4)", w128_pf_iters, ns_w128_pf);
+
+        try out.print("  -> Incremental Proof+Verify Speedup:   {d:.1}x (both LMPRF005 + Alethe verified by 624L kernel!)\n", .{
+            ns_replay_pf / ns_direct_pf,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

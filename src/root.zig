@@ -24,6 +24,7 @@ pub const portfolio = @import("portfolio.zig");
 // Phase 4 Arrays, Word-Level BV Opt / AIG Sweeping, MaxSMT/OMT & Nonlinear Arithmetic modules
 pub const arrays = @import("arrays.zig");
 pub const bv_opt = @import("bv_opt.zig");
+pub const word_bv_opt = @import("word_bv_opt.zig");
 pub const omt = @import("omt.zig");
 pub const nia = @import("nia.zig");
 
@@ -80,6 +81,9 @@ pub const BvBuilder = bv.BvBuilder;
 pub const BvVal = bv.BvVal;
 pub const SmtSolver = smt.SmtSolver;
 pub const SmtLibRunner = smtlib.SmtLibRunner;
+pub const Solver = smtlib.SmtLibRunner;
+pub const SparseTableau = simplex.SparseTableau;
+pub const ModResidue = word_bv_opt.ModResidue;
 
 pub const FpFormat = fp.FpFormat;
 pub const FpVal = fp.FpVal;

@@ -641,6 +641,30 @@ pub const SmtLibRunner = struct {
     }
 
     /// Incremental stateful push of `levels` assertion scopes (`O(1)` per scope, zero re-parsing).
+    pub fn push(self: *SmtLibRunner) SmtLibError!void {
+        return self.pushScopes(1);
+    }
+
+    pub fn pop(self: *SmtLibRunner) SmtLibError!void {
+        return self.popScopes(1);
+    }
+
+    pub fn checkSat(self: *SmtLibRunner) SmtLibError!smt_mod.SolveResult {
+        return self.checkSatDirect();
+    }
+
+    pub fn checkSatAssuming(self: *SmtLibRunner, assumption_strs: []const []const u8) SmtLibError!smt_mod.SolveResult {
+        return self.checkSatAssumingStrings(assumption_strs);
+    }
+
+    pub fn unsatCore(self: *const SmtLibRunner) []const []const u8 {
+        return self.last_unsat_core_names.items;
+    }
+
+    pub fn unsatCoreCount(self: *const SmtLibRunner) usize {
+        return self.last_unsat_core_names.items.len;
+    }
+
     pub fn pushScopes(self: *SmtLibRunner, levels: u32) SmtLibError!void {
         for (0..levels) |_| try self.smt.push();
     }
@@ -851,7 +875,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.3.0\")\n");
+                    try writer.writeAll("(:version \"1.4.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -3961,44 +3985,47 @@ pub const SmtLibRunner = struct {
     // --- `check-sat`, `check-sat-assuming`, Portfolio, QF_NRA, & UNSAT Core ---
 
     fn handleCheckSatAssuming(self: *SmtLibRunner, items: []const SExpr) SmtLibError!smt_mod.SolveResult {
-        const need_core = self.opt_produce_unsat_cores or self.opt_produce_proofs or self.smt.enable_proof_log;
         var assumps: std.ArrayList(sat.Lit) = .empty;
         defer assumps.deinit(self.allocator);
         try assumps.ensureTotalCapacity(self.allocator, items.len);
 
-        if (!need_core) {
-            for (items) |it| {
-                const lit = try self.evalBool(it);
-                self.smt.sat.freezeVar(sat.varOf(lit));
-                assumps.appendAssumeCapacity(lit);
-            }
-            return self.runCheckSatOrOptimize(assumps.items);
-        }
-
-        const LabelPair = struct { name: []u8, lit: sat.Lit };
-        var pairs: std.ArrayList(LabelPair) = .empty;
-        defer {
-            for (pairs.items) |p| self.allocator.free(p.name);
-            pairs.deinit(self.allocator);
-        }
-
         for (items) |it| {
-            var label_buf: std.ArrayList(u8) = .empty;
-            errdefer label_buf.deinit(self.allocator);
-            var lw = ListWriter{ .allocator = self.allocator, .list = &label_buf };
-            try writeSExpr(&lw, it);
-            const label = try label_buf.toOwnedSlice(self.allocator);
-            errdefer self.allocator.free(label);
-
             const lit = try self.evalBool(it);
             self.smt.sat.freezeVar(sat.varOf(lit));
             assumps.appendAssumeCapacity(lit);
-            try pairs.append(self.allocator, .{ .name = label, .lit = lit });
         }
 
         const res = try self.runCheckSatOrOptimize(assumps.items);
-        if (res == .unsat and pairs.items.len > 0) {
-            // Minimize `assumps` via QuickXplain (under the already-minimized `:named` core!)
+        if (res != .unsat or items.len == 0) {
+            return res;
+        }
+
+        // Fast conflict-driven core pruning via `sat.unsatCore()` (`analyzeFinal` — `0` extra solves!):
+        const raw_core = self.smt.sat.unsatCore();
+        var cand_assumps: std.ArrayList(sat.Lit) = .empty;
+        defer cand_assumps.deinit(self.allocator);
+        for (assumps.items) |al| {
+            var hit = (raw_core.len == 0);
+            for (raw_core) |cl| if (cl == al) {
+                hit = true;
+                break;
+            };
+            if (!hit) continue;
+            var dup = false;
+            for (cand_assumps.items) |prev| if (prev == al) {
+                dup = true;
+                break;
+            };
+            if (!dup) try cand_assumps.append(self.allocator, al);
+        }
+
+        var min_extra: std.ArrayList(sat.Lit) = .empty;
+        defer min_extra.deinit(self.allocator);
+
+        if (cand_assumps.items.len == 1 and raw_core.len == 1 and !self.smt.sat.unsat_at_root and self.named_assertions.items.len == 0) {
+            // Single conflict assumption from `analyzeFinal` at non-root level is provably 1-minimal (`0` extra solves!)!
+            try min_extra.append(self.allocator, cand_assumps.items[0]);
+        } else if (cand_assumps.items.len > 0) {
             var bg_named: std.ArrayList(sat.Lit) = .empty;
             defer bg_named.deinit(self.allocator);
             for (self.named_assertions.items) |na| {
@@ -4010,46 +4037,61 @@ pub const SmtLibRunner = struct {
                     }
                 }
             }
-
-            var cand_assumps: std.ArrayList(sat.Lit) = .empty;
-            defer cand_assumps.deinit(self.allocator);
-            for (assumps.items) |al| {
-                var dup = false;
-                for (cand_assumps.items) |prev| if (prev == al) {
-                    dup = true;
-                    break;
-                };
-                if (!dup) try cand_assumps.append(self.allocator, al);
-            }
-
-            var min_extra: std.ArrayList(sat.Lit) = .empty;
-            defer min_extra.deinit(self.allocator);
+            const saved_bv_conf = try self.allocator.dupe(smt_mod.BvPropNodeId, self.smt.last_bv_prop_conflict_nodes.items);
+            defer self.allocator.free(saved_bv_conf);
             if ((try self.runCheckSatRaw(bg_named.items)) != .unsat) {
-                try self.quickXplainRunnerRec(&bg_named, cand_assumps.items, &min_extra);
+                if (cand_assumps.items.len == 1) {
+                    try min_extra.append(self.allocator, cand_assumps.items[0]);
+                } else {
+                    try self.quickXplainRunnerRec(&bg_named, cand_assumps.items, &min_extra);
+                }
+            }
+            if (self.smt.last_bv_prop_conflict_nodes.items.len == 0 and saved_bv_conf.len > 0) {
+                try self.smt.last_bv_prop_conflict_nodes.appendSlice(self.allocator, saved_bv_conf);
+            }
+        }
+
+        // Format ONLY the assumptions that survived into `min_extra`!
+        self.smt.last_unsat_assumptions.clearRetainingCapacity();
+        for (min_extra.items) |ml| {
+            try self.smt.last_unsat_assumptions.append(self.allocator, ml);
+        }
+        for (items, 0..) |it, idx| {
+            const al = assumps.items[idx];
+            var in_core = false;
+            for (min_extra.items) |cl| if (cl == al) {
+                in_core = true;
+                break;
+            };
+            if (!in_core) continue;
+
+            var label_buf: std.ArrayList(u8) = .empty;
+            errdefer label_buf.deinit(self.allocator);
+            var lw = ListWriter{ .allocator = self.allocator, .list = &label_buf };
+            try writeSExpr(&lw, it);
+            const label = try label_buf.toOwnedSlice(self.allocator);
+            errdefer self.allocator.free(label);
+
+            var already_assumed = false;
+            for (self.last_assuming_core_texts.items) |ex| if (std.mem.eql(u8, ex, label)) {
+                already_assumed = true;
+                break;
+            };
+            if (!already_assumed) {
+                const copy_a = try self.allocator.dupe(u8, label);
+                errdefer self.allocator.free(copy_a);
+                try self.last_assuming_core_texts.append(self.allocator, copy_a);
             }
 
-            for (pairs.items) |p| {
-                var in_core = false;
-                for (min_extra.items) |cl| if (cl == p.lit) {
-                    in_core = true;
-                    break;
-                };
-                if (in_core) {
-                    const text_copy = try self.allocator.dupe(u8, p.name);
-                    errdefer self.allocator.free(text_copy);
-                    try self.last_assuming_core_texts.append(self.allocator, text_copy);
-
-                    var already = false;
-                    for (self.last_unsat_core_names.items) |ex| if (std.mem.eql(u8, ex, p.name)) {
-                        already = true;
-                        break;
-                    };
-                    if (!already) {
-                        const c = try self.allocator.dupe(u8, p.name);
-                        errdefer self.allocator.free(c);
-                        try self.last_unsat_core_names.append(self.allocator, c);
-                    }
-                }
+            var already_named = false;
+            for (self.last_unsat_core_names.items) |ex| if (std.mem.eql(u8, ex, label)) {
+                already_named = true;
+                break;
+            };
+            if (!already_named) {
+                try self.last_unsat_core_names.append(self.allocator, label);
+            } else {
+                self.allocator.free(label);
             }
         }
         return res;

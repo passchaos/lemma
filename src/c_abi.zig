@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.3.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.4.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.3.0";
+pub const version_cstr: [:0]const u8 = "1.4.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -521,4 +521,32 @@ pub export fn lemma_check_proof(proof_bytes: ?[*]const u8, proof_len: usize) c_i
 
 pub export fn lemma_verify_proof_buffer(proof_bytes: ?[*]const u8, proof_len: usize) c_int {
     return checkProofWithAllocator(std.heap.smp_allocator, proof_bytes, proof_len);
+}
+
+pub export fn lemma_solver_push(ctx_opt: ?*LemmaContext, levels: u32) c_int {
+    return lemma_push(ctx_opt, levels);
+}
+
+pub export fn lemma_solver_pop(ctx_opt: ?*LemmaContext, levels: u32) c_int {
+    return lemma_pop(ctx_opt, levels);
+}
+
+pub export fn lemma_solver_check_assuming(
+    ctx_opt: ?*LemmaContext,
+    assumptions_ptr: ?[*]const ?[*:0]const u8,
+    num_assumptions: usize,
+) c_int {
+    return lemma_check_sat_assuming(ctx_opt, assumptions_ptr, num_assumptions);
+}
+
+pub export fn lemma_solver_unsat_core(
+    ctx_opt: ?*LemmaContext,
+    out_count_opt: ?*usize,
+) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    const core_cstr = lemma_get_unsat_core(ctx) orelse return null;
+    if (out_count_opt) |oc| {
+        oc.* = ctx.runner.unsatCoreCount();
+    }
+    return core_cstr;
 }

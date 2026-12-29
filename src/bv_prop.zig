@@ -1,5 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const word_bv_opt = @import("word_bv_opt.zig");
+const proof_io = @import("proof_io.zig");
+pub const ModResidue = word_bv_opt.ModResidue;
 
 pub const NodeId = u32;
 
@@ -1549,7 +1552,10 @@ pub const BvPropSolver = struct {
     allocator: Allocator,
     enable_rewrites: bool = true,
     enable_backjumping: bool = true,
+    enable_modular_congruence: bool = true,
+    enable_incremental_scope: bool = true,
     nodes: std.ArrayList(PropNode) = .empty,
+    users: std.ArrayList(std.ArrayList(NodeId)) = .empty,
     intern: std.AutoHashMapUnmanaged(u128, NodeId) = .empty,
     var_nodes: std.ArrayList(NodeId) = .empty,
     assertions: std.ArrayList(NodeId) = .empty,
@@ -1557,9 +1563,32 @@ pub const BvPropSolver = struct {
     scope_lemma_marks: std.ArrayList(usize) = .empty,
 
     domains: std.ArrayList(BvAbsVal) = .empty,
+    residues: std.ArrayList(ModResidue) = .empty,
     trail_nodes: std.ArrayList(NodeId) = .empty,
     trail_prev: std.ArrayList(BvAbsVal) = .empty,
     level_marks: std.ArrayList(usize) = .empty,
+
+    // Zero-rebuild `O(delta)` scoped root undo trails (`push` / `pop`):
+    scope_dom_marks: std.ArrayList(usize) = .empty,
+    scope_dom_nodes: std.ArrayList(NodeId) = .empty,
+    scope_dom_prev: std.ArrayList(BvAbsVal) = .empty,
+    scope_res_marks: std.ArrayList(usize) = .empty,
+    scope_res_nodes: std.ArrayList(NodeId) = .empty,
+    scope_res_prev: std.ArrayList(ModResidue) = .empty,
+    scope_prop_marks: std.ArrayList(usize) = .empty,
+    scope_unsat_marks: std.ArrayList(bool) = .empty,
+    scope_live_marks: std.ArrayList(usize) = .empty,
+    scope_live_nodes: std.ArrayList(NodeId) = .empty,
+    node_live: std.ArrayList(bool) = .empty,
+    propagated_assertions: usize = 0,
+    propagated_lemmas: usize = 0,
+    propagated_nodes: usize = 0,
+    root_unsat: bool = false,
+    dirty_root_domains: bool = false,
+
+    dirty_queue: std.ArrayList(NodeId) = .empty,
+    dirty_in_queue: std.ArrayList(bool) = .empty,
+    track_dirty_worklist: bool = false,
 
     learned_lemmas: std.ArrayList(LearnedWordClause) = .empty,
     stats: Stats = .{},
@@ -1570,15 +1599,31 @@ pub const BvPropSolver = struct {
 
     pub fn deinit(self: *BvPropSolver) void {
         self.nodes.deinit(self.allocator);
+        for (self.users.items) |*ul| ul.deinit(self.allocator);
+        self.users.deinit(self.allocator);
         self.intern.deinit(self.allocator);
         self.var_nodes.deinit(self.allocator);
         self.assertions.deinit(self.allocator);
         self.scope_assertion_marks.deinit(self.allocator);
         self.scope_lemma_marks.deinit(self.allocator);
         self.domains.deinit(self.allocator);
+        self.residues.deinit(self.allocator);
         self.trail_nodes.deinit(self.allocator);
         self.trail_prev.deinit(self.allocator);
         self.level_marks.deinit(self.allocator);
+        self.scope_dom_marks.deinit(self.allocator);
+        self.scope_dom_nodes.deinit(self.allocator);
+        self.scope_dom_prev.deinit(self.allocator);
+        self.scope_res_marks.deinit(self.allocator);
+        self.scope_res_nodes.deinit(self.allocator);
+        self.scope_res_prev.deinit(self.allocator);
+        self.scope_prop_marks.deinit(self.allocator);
+        self.scope_unsat_marks.deinit(self.allocator);
+        self.scope_live_marks.deinit(self.allocator);
+        self.scope_live_nodes.deinit(self.allocator);
+        self.node_live.deinit(self.allocator);
+        self.dirty_queue.deinit(self.allocator);
+        self.dirty_in_queue.deinit(self.allocator);
         for (self.learned_lemmas.items) |lm| self.allocator.free(lm.lits);
         self.learned_lemmas.deinit(self.allocator);
     }
@@ -1587,30 +1632,99 @@ pub const BvPropSolver = struct {
         return self.scope_assertion_marks.items.len;
     }
 
+    pub fn getModResidue(self: *const BvPropSolver, id: NodeId) ModResidue {
+        return self.residues.items[id];
+    }
+
     pub fn push(self: *BvPropSolver) Allocator.Error!void {
         self.backtrackToLevel(0);
+        if (self.enable_incremental_scope and !self.root_unsat and
+            (self.propagated_assertions < self.assertions.items.len or self.dirty_root_domains))
+        {
+            if (!(try self.propagateFixpoint(24))) {
+                self.root_unsat = true;
+            }
+        }
         try self.scope_assertion_marks.append(self.allocator, self.assertions.items.len);
         errdefer _ = self.scope_assertion_marks.pop();
         try self.scope_lemma_marks.append(self.allocator, self.learned_lemmas.items.len);
+        errdefer _ = self.scope_lemma_marks.pop();
+        try self.scope_dom_marks.append(self.allocator, self.scope_dom_nodes.items.len);
+        errdefer _ = self.scope_dom_marks.pop();
+        try self.scope_res_marks.append(self.allocator, self.scope_res_nodes.items.len);
+        errdefer _ = self.scope_res_marks.pop();
+        try self.scope_prop_marks.append(self.allocator, self.propagated_assertions);
+        errdefer _ = self.scope_prop_marks.pop();
+        try self.scope_unsat_marks.append(self.allocator, self.root_unsat);
+        errdefer _ = self.scope_unsat_marks.pop();
+        try self.scope_live_marks.append(self.allocator, self.scope_live_nodes.items.len);
     }
 
     pub fn pop(self: *BvPropSolver) void {
         self.backtrackToLevel(0);
         const amark = self.scope_assertion_marks.pop() orelse return;
         const lmark = self.scope_lemma_marks.pop().?;
+        const dmark = self.scope_dom_marks.pop().?;
+        const rmark = self.scope_res_marks.pop().?;
+        const pmark = self.scope_prop_marks.pop().?;
+        const umark = self.scope_unsat_marks.pop().?;
+        const lvmark = self.scope_live_marks.pop().?;
+
         self.assertions.shrinkRetainingCapacity(amark);
         for (self.learned_lemmas.items[lmark..]) |lm| self.allocator.free(lm.lits);
         self.learned_lemmas.shrinkRetainingCapacity(lmark);
-        self.resetRootDomains();
+
+        if (self.enable_incremental_scope) {
+            while (self.scope_dom_nodes.items.len > dmark) {
+                const nid = self.scope_dom_nodes.pop().?;
+                const prev = self.scope_dom_prev.pop().?;
+                self.domains.items[nid] = prev;
+            }
+            while (self.scope_res_nodes.items.len > rmark) {
+                const nid = self.scope_res_nodes.pop().?;
+                const prev = self.scope_res_prev.pop().?;
+                self.residues.items[nid] = prev;
+            }
+            while (self.scope_live_nodes.items.len > lvmark) {
+                const nid = self.scope_live_nodes.pop().?;
+                if (nid < self.node_live.items.len) self.node_live.items[nid] = false;
+            }
+            self.propagated_assertions = pmark;
+            self.propagated_lemmas = self.learned_lemmas.items.len;
+            self.root_unsat = umark;
+            self.dirty_root_domains = false;
+        } else {
+            self.scope_dom_nodes.shrinkRetainingCapacity(dmark);
+            self.scope_dom_prev.shrinkRetainingCapacity(dmark);
+            self.scope_res_nodes.shrinkRetainingCapacity(rmark);
+            self.scope_res_prev.shrinkRetainingCapacity(rmark);
+            self.scope_live_nodes.shrinkRetainingCapacity(lvmark);
+            self.resetRootDomains();
+        }
     }
 
     pub fn resetRootDomains(self: *BvPropSolver) void {
         self.backtrackToLevel(0);
+        self.scope_dom_nodes.clearRetainingCapacity();
+        self.scope_dom_prev.clearRetainingCapacity();
+        self.scope_res_nodes.clearRetainingCapacity();
+        self.scope_res_prev.clearRetainingCapacity();
+        self.scope_live_nodes.clearRetainingCapacity();
+        self.node_live.clearRetainingCapacity();
+        self.propagated_assertions = 0;
+        self.propagated_lemmas = 0;
+        self.propagated_nodes = 0;
+        self.root_unsat = false;
+        self.dirty_root_domains = false;
         for (self.nodes.items, 0..) |nd, nidx| {
             self.domains.items[nidx] = if (nd.op == .const_)
                 BvAbsVal.constant(nd.width, nd.imm)
             else
                 BvAbsVal.top(nd.width);
+            self.residues.items[nidx] = if (nd.op == .const_)
+                ModResidue.constant(nd.width, nd.imm)
+            else
+                ModResidue.top(nd.width);
         }
     }
 
@@ -1698,18 +1812,80 @@ pub const BvPropSolver = struct {
                 BvAbsVal.constant(node.width, node.imm)
             else
                 BvAbsVal.top(node.width);
+            const init_res = if (node.op == .const_)
+                ModResidue.constant(node.width, node.imm)
+            else
+                ModResidue.top(node.width);
             try self.nodes.append(self.allocator, node);
             errdefer _ = self.nodes.pop();
+            try self.users.append(self.allocator, .empty);
+            errdefer _ = self.users.pop();
             try self.domains.append(self.allocator, init_abs);
             errdefer _ = self.domains.pop();
+            try self.residues.append(self.allocator, init_res);
+            errdefer _ = self.residues.pop();
+            try self.registerNodeUsers(id, node);
+            errdefer self.unregisterNodeUsers(id, node);
             try self.intern.put(self.allocator, h, id);
             return id;
         }
         const id: NodeId = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, node);
         errdefer _ = self.nodes.pop();
+        try self.users.append(self.allocator, .empty);
+        errdefer _ = self.users.pop();
         try self.domains.append(self.allocator, BvAbsVal.top(node.width));
+        errdefer _ = self.domains.pop();
+        try self.residues.append(self.allocator, ModResidue.top(node.width));
         return id;
+    }
+
+    fn registerNodeUsers(self: *BvPropSolver, id: NodeId, node: PropNode) Allocator.Error!void {
+        switch (node.op) {
+            .const_, .var_ => {},
+            .not_, .neg, .extract, .zext, .sext => {
+                try self.users.items[node.a].append(self.allocator, id);
+            },
+            .ite => {
+                try self.users.items[node.a].append(self.allocator, id);
+                errdefer _ = self.users.items[node.a].pop();
+                if (node.b != node.a) {
+                    try self.users.items[node.b].append(self.allocator, id);
+                }
+                errdefer if (node.b != node.a) {
+                    _ = self.users.items[node.b].pop();
+                };
+                if (node.c != node.a and node.c != node.b) {
+                    try self.users.items[node.c].append(self.allocator, id);
+                }
+            },
+            else => {
+                try self.users.items[node.a].append(self.allocator, id);
+                errdefer _ = self.users.items[node.a].pop();
+                if (node.b != node.a) {
+                    try self.users.items[node.b].append(self.allocator, id);
+                }
+            },
+        }
+    }
+
+    fn unregisterNodeUsers(self: *BvPropSolver, id: NodeId, node: PropNode) void {
+        _ = id;
+        switch (node.op) {
+            .const_, .var_ => {},
+            .not_, .neg, .extract, .zext, .sext => {
+                _ = self.users.items[node.a].pop();
+            },
+            .ite => {
+                if (node.c != node.a and node.c != node.b) _ = self.users.items[node.c].pop();
+                if (node.b != node.a) _ = self.users.items[node.b].pop();
+                _ = self.users.items[node.a].pop();
+            },
+            else => {
+                if (node.b != node.a) _ = self.users.items[node.b].pop();
+                _ = self.users.items[node.a].pop();
+            },
+        }
     }
 
     pub fn bvConst(self: *BvPropSolver, val: u128, width: u8) BvPropError!NodeId {
@@ -1723,7 +1899,9 @@ pub const BvPropSolver = struct {
         const id = try self.mkNode(.{ .op = .var_, .width = width, .imm = v_ord });
         errdefer {
             _ = self.nodes.pop();
+            _ = self.users.pop();
             _ = self.domains.pop();
+            _ = self.residues.pop();
         }
         try self.var_nodes.append(self.allocator, id);
         return id;
@@ -2106,7 +2284,106 @@ pub const BvPropSolver = struct {
             self.stats.rewrites_applied += 1;
             return self.bvSub(a, nb.a);
         }
+        if (self.enable_modular_congruence) {
+            if (try self.trySimplifyLinearPair(a, b, false)) |simp| return simp;
+        }
         return self.mkNode(.{ .op = .add, .width = w, .a = @min(a, b), .b = @max(a, b) });
+    }
+
+    fn isCompoundArithOrMaskNode(op: PropOp) bool {
+        return switch (op) {
+            .add, .sub, .neg, .not_, .shl, .mul, .and_, .or_, .xor => true,
+            else => false,
+        };
+    }
+
+    fn trySimplifyLinearPair(self: *BvPropSolver, a: NodeId, b: NodeId, is_sub: bool) BvPropError!?NodeId {
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if (!isCompoundArithOrMaskNode(na.op) and !isCompoundArithOrMaskNode(nb.op)) return null;
+
+        const pa = word_bv_opt.AffinePoly16.extract(self, a) orelse return null;
+        const pb = word_bv_opt.AffinePoly16.extract(self, b) orelse return null;
+        const w = pa.width;
+        const m = widthMask128(w);
+
+        var comb = pa;
+        if (is_sub) {
+            comb.addConst((0 -% pb.const_term) & m);
+            for (pb.terms[0..pb.len]) |t| comb.addTerm(t.node, (0 -% t.coeff) & m);
+        } else {
+            comb.addConst(pb.const_term);
+            for (pb.terms[0..pb.len]) |t| comb.addTerm(t.node, t.coeff);
+        }
+        if (comb.overflowed_cap) return null;
+
+        // Re-run complementary mask & bitwise-linear fusion on the combined sum!
+        const orig_terms = pa.len + pb.len;
+        if (comb.len == 0) {
+            self.stats.rewrites_applied += 1;
+            return try self.bvConst(comb.const_term, w);
+        }
+        // Check complementary masks `(x & m1) + (x & ~m1)` across `pa` and `pb` by building a temp node view:
+        if (comb.len == 2 and comb.terms[0].coeff == comb.terms[1].coeff) {
+            const t0 = comb.terms[0];
+            const t1 = comb.terms[1];
+            const n0 = self.nodes.items[t0.node];
+            const n1 = self.nodes.items[t1.node];
+            if (n0.op == .and_ and n1.op == .and_) {
+                const m0_opt: ?struct { base: NodeId, mask: u128 } = if (self.constValOf(n0.b)) |cm| .{ .base = n0.a, .mask = cm } else if (self.constValOf(n0.a)) |cm| .{ .base = n0.b, .mask = cm } else null;
+                const m1_opt: ?struct { base: NodeId, mask: u128 } = if (self.constValOf(n1.b)) |cm| .{ .base = n1.a, .mask = cm } else if (self.constValOf(n1.a)) |cm| .{ .base = n1.b, .mask = cm } else null;
+                if (m0_opt != null and m1_opt != null and m0_opt.?.base == m1_opt.?.base and (m0_opt.?.mask & m1_opt.?.mask) == 0) {
+                    const union_m = (m0_opt.?.mask | m1_opt.?.mask) & m;
+                    const fused_base = if (union_m == m) m0_opt.?.base else try self.bvAnd(m0_opt.?.base, try self.bvConst(union_m, w));
+                    self.stats.rewrites_applied += 1;
+                    const scaled = try self.scaleLinearAtom(fused_base, t0.coeff, w);
+                    return if (comb.const_term == 0) scaled else try self.mkNode(.{ .op = .add, .width = w, .a = @min(scaled, try self.bvConst(comb.const_term, w)), .b = @max(scaled, try self.bvConst(comb.const_term, w)) });
+                }
+            }
+            const same_xy = (n0.a == n1.a and n0.b == n1.b) or (n0.a == n1.b and n0.b == n1.a);
+            if (same_xy and ((n0.op == .and_ and n1.op == .or_) or (n0.op == .or_ and n1.op == .and_)) and t0.coeff == 1 and comb.const_term == 0) {
+                self.stats.rewrites_applied += 1;
+                return try self.bvAdd(n0.a, n0.b);
+            }
+        }
+        if (comb.len == 2 and comb.const_term == 0) {
+            const t0 = comb.terms[0];
+            const t1 = comb.terms[1];
+            const n0 = self.nodes.items[t0.node];
+            const n1 = self.nodes.items[t1.node];
+            const same_xy = (n0.a == n1.a and n0.b == n1.b) or (n0.a == n1.b and n0.b == n1.a);
+            if (same_xy) {
+                if (n0.op == .and_ and n1.op == .xor and t0.coeff == 2 and t1.coeff == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return try self.bvAdd(n0.a, n0.b);
+                }
+                if (n1.op == .and_ and n0.op == .xor and t1.coeff == 2 and t0.coeff == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return try self.bvAdd(n0.a, n0.b);
+                }
+            }
+        }
+
+        if (comb.len == 1 and (orig_terms >= 2 or (comb.const_term == 0 and (na.op == .add or na.op == .sub or nb.op == .add or nb.op == .sub)))) {
+            const t = comb.terms[0];
+            self.stats.rewrites_applied += 1;
+            const scaled = try self.scaleLinearAtom(t.node, t.coeff, w);
+            if (comb.const_term == 0) return scaled;
+            const cn = try self.bvConst(comb.const_term, w);
+            return try self.mkNode(.{ .op = .add, .width = w, .a = @min(scaled, cn), .b = @max(scaled, cn) });
+        }
+        return null;
+    }
+
+    fn scaleLinearAtom(self: *BvPropSolver, node: NodeId, coeff_in: u128, w: u8) BvPropError!NodeId {
+        const m = widthMask128(w);
+        const c = coeff_in & m;
+        if (c == 0) return self.bvConst(0, w);
+        if (c == 1) return node;
+        if (c == m) return self.bvNeg(node);
+        if (pow2Shift128(c)) |sh| return self.bvShl(node, try self.bvConst(sh, w));
+        const cn = try self.bvConst(c, w);
+        return self.mkNode(.{ .op = .mul, .width = w, .a = @min(node, cn), .b = @max(node, cn) });
     }
 
     pub fn bvSub(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
@@ -2203,7 +2480,38 @@ pub const BvPropSolver = struct {
                 return self.bvSub(na.a, nb.a);
             }
         }
+        if (self.enable_modular_congruence) {
+            if (try self.trySimplifyLinearPair(a, b, true)) |simp| return simp;
+        }
         return self.mkNode(.{ .op = .sub, .width = w, .a = a, .b = b });
+    }
+
+    /// Scope-invariant structural upper bound `widthMask(w) & ~structuralZeroMask(id)` (valid in ALL scopes!).
+    fn structuralMaxOf(self: *const BvPropSolver, id: NodeId) u128 {
+        const w = self.widthOf(id);
+        const m = widthMask128(w);
+        return m & ~self.structuralZeroMask(id, 0);
+    }
+
+    /// Extracts `(q, scale)` if `id` is structurally `q * scale` or `q << sh` (`scale = 2^sh`).
+    fn matchConstMultiple(self: *const BvPropSolver, id: NodeId) ?struct { q: NodeId, scale: u128 } {
+        const nd = self.nodes.items[id];
+        const m = widthMask128(nd.width);
+        switch (nd.op) {
+            .mul => {
+                if (self.constValOf(nd.b)) |cb| if (cb > 0) return .{ .q = nd.a, .scale = cb };
+                if (self.constValOf(nd.a)) |ca| if (ca > 0) return .{ .q = nd.b, .scale = ca };
+            },
+            .shl => {
+                if (self.constValOf(nd.b)) |sh| {
+                    if (sh < nd.width) {
+                        return .{ .q = nd.a, .scale = (@as(u128, 1) << @intCast(sh)) & m };
+                    }
+                }
+            },
+            else => {},
+        }
+        return null;
     }
 
     pub fn bvMul(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
@@ -2288,6 +2596,26 @@ pub const BvPropSolver = struct {
                     self.stats.rewrites_applied += 1;
                     return self.bvLshr(a, try self.bvConst(sh, w));
                 }
+                if (self.enable_modular_congruence) {
+                    if (self.matchConstMultiple(a)) |mc| {
+                        if ((mc.scale % cb) == 0 and self.structuralMaxOf(mc.q) <= m / mc.scale) {
+                            self.stats.rewrites_applied += 1;
+                            return self.bvMul(mc.q, try self.bvConst(mc.scale / cb, w));
+                        }
+                    }
+                    const na = self.nodes.items[a];
+                    if (na.op == .add) {
+                        inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                            if (self.matchConstMultiple(pair[0])) |mc| {
+                                const r_max = self.structuralMaxOf(pair[1]);
+                                if ((mc.scale % cb) == 0 and r_max < cb and self.structuralMaxOf(mc.q) <= (m - r_max) / mc.scale) {
+                                    self.stats.rewrites_applied += 1;
+                                    return self.bvMul(mc.q, try self.bvConst(mc.scale / cb, w));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         return self.mkNode(.{ .op = .udiv, .width = w, .a = a, .b = b });
@@ -2296,6 +2624,7 @@ pub const BvPropSolver = struct {
     pub fn bvUrem(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
         if (self.enable_rewrites) {
+            const m = widthMask128(w);
             if (self.constValOf(b)) |cb| {
                 if (cb == 0) {
                     self.stats.rewrites_applied += 1;
@@ -2312,6 +2641,26 @@ pub const BvPropSolver = struct {
                 if (pow2Shift128(cb)) |sh| {
                     self.stats.rewrites_applied += 1;
                     return self.bvAnd(a, try self.bvConst(lowMaskBelow(sh), w));
+                }
+                if (self.enable_modular_congruence) {
+                    if (self.matchConstMultiple(a)) |mc| {
+                        if ((mc.scale % cb) == 0 and self.structuralMaxOf(mc.q) <= m / mc.scale) {
+                            self.stats.rewrites_applied += 1;
+                            return self.bvConst(0, w);
+                        }
+                    }
+                    const na = self.nodes.items[a];
+                    if (na.op == .add) {
+                        inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                            if (self.matchConstMultiple(pair[0])) |mc| {
+                                const r_max = self.structuralMaxOf(pair[1]);
+                                if ((mc.scale % cb) == 0 and self.structuralMaxOf(mc.q) <= (m - r_max) / mc.scale) {
+                                    self.stats.rewrites_applied += 1;
+                                    return if (r_max < cb) pair[1] else try self.bvUrem(pair[1], b);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2777,9 +3126,57 @@ pub const BvPropSolver = struct {
                 return self.bvEq(na.a, nb.a);
             }
         }
+        if (na.op == .xor and (na.a == b or na.b == b)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvEq(if (na.a == b) na.b else na.a, try self.bvConst(0, w));
+        }
+        if (nb.op == .xor and (nb.a == a or nb.b == a)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvEq(if (nb.a == a) nb.b else nb.a, try self.bvConst(0, w));
+        }
         if ((na.op == .not_ and nb.op == .not_) or (na.op == .neg and nb.op == .neg)) {
             self.stats.rewrites_applied += 1;
             return self.bvEq(na.a, nb.a);
+        }
+        // Modular linear `Z / 2^w Z` equivalence & 2-adic Hensel normalization:
+        if (self.enable_modular_congruence and (isCompoundArithOrMaskNode(na.op) or isCompoundArithOrMaskNode(nb.op))) {
+            if (word_bv_opt.AffinePoly16.extract(self, a)) |pa| {
+                if (word_bv_opt.AffinePoly16.extract(self, b)) |pb| {
+                    var diff = pa;
+                    diff.addConst((0 -% pb.const_term) & m);
+                    for (pb.terms[0..pb.len]) |t| diff.addTerm(t.node, (0 -% t.coeff) & m);
+                    if (!diff.overflowed_cap) {
+                        if (diff.len == 0) {
+                            self.stats.rewrites_applied += 1;
+                            return self.bvConst(if (diff.const_term == 0) 1 else 0, 1);
+                        }
+                        // Scope-invariant 2-adic check using structural trailing zeros only!
+                        var min_v2: u8 = w;
+                        for (diff.terms[0..diff.len]) |t| {
+                            const s_zero = self.structuralZeroMask(t.node, 0);
+                            const tz_node: u8 = @min(w, @as(u8, @intCast(@ctz(~s_zero))));
+                            const tv2 = @min(w, word_bv_opt.valuation2(t.coeff, w) +| tz_node);
+                            if (tv2 < min_v2) min_v2 = tv2;
+                        }
+                        if ((diff.const_term & lowMaskBelow(min_v2)) != 0) {
+                            self.stats.rewrites_applied += 1;
+                            return self.bvConst(0, 1);
+                        }
+                        if (diff.len == 1) {
+                            const t = diff.terms[0];
+                            const v2 = word_bv_opt.valuation2(t.coeff, w);
+                            const neg_c0 = (0 -% diff.const_term) & m;
+                            if (v2 == 0) {
+                                const rhs_v = (neg_c0 *% word_bv_opt.oddInverse128(t.coeff)) & m;
+                                if (!(a == t.node and self.constValOf(b) == rhs_v)) {
+                                    self.stats.rewrites_applied += 1;
+                                    return self.bvEq(t.node, try self.bvConst(rhs_v, w));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return self.mkNode(.{ .op = .eq, .width = 1, .a = @min(a, b), .b = @max(a, b) });
     }
@@ -2942,17 +3339,67 @@ pub const BvPropSolver = struct {
         self.level_marks.shrinkRetainingCapacity(target_level);
     }
 
-    fn tightenNode(self: *BvPropSolver, id: NodeId, incoming: BvAbsVal) Allocator.Error!bool {
+    fn enqueueDirty(self: *BvPropSolver, id: NodeId) Allocator.Error!void {
+        if (!self.track_dirty_worklist) return;
+        if (id < self.dirty_in_queue.items.len and !self.dirty_in_queue.items[id]) {
+            self.dirty_in_queue.items[id] = true;
+            try self.dirty_queue.append(self.allocator, id);
+        }
+    }
+
+    pub fn tightenResidue(self: *BvPropSolver, id: NodeId, incoming: ModResidue) Allocator.Error!bool {
+        const cur = self.residues.items[id];
+        const next = ModResidue.meet(cur, incoming);
+        if (!ModResidue.eql(cur, next)) {
+            if (self.level_marks.items.len == 0 and self.scopeDepth() > 0 and self.enable_incremental_scope) {
+                try self.scope_res_nodes.append(self.allocator, id);
+                errdefer _ = self.scope_res_nodes.pop();
+                try self.scope_res_prev.append(self.allocator, cur);
+            }
+            if (self.level_marks.items.len == 0) {
+                self.residues.items[id] = next;
+            }
+            if (next.empty) return false;
+        }
+        if (next.modulus > 1) {
+            const refined = next.refineAbsVal(self.domains.items[id]);
+            if (refined.empty) return false;
+            return try self.tightenNode(id, refined);
+        }
+        return !self.domains.items[id].empty;
+    }
+
+    pub fn tightenNode(self: *BvPropSolver, id: NodeId, incoming: BvAbsVal) Allocator.Error!bool {
         const cur = self.domains.items[id];
-        const next = BvAbsVal.meet(cur, incoming);
+        var next = BvAbsVal.meet(cur, incoming);
+        if (!next.empty and self.enable_modular_congruence) {
+            const r = self.residues.items[id];
+            if (r.modulus > 1) {
+                next = r.refineAbsVal(next);
+            }
+        }
         if (BvAbsVal.eql(cur, next)) return !cur.empty;
         if (self.level_marks.items.len > 0) {
             try self.trail_nodes.append(self.allocator, id);
             errdefer _ = self.trail_nodes.pop();
             try self.trail_prev.append(self.allocator, cur);
+        } else {
+            if (self.scopeDepth() > 0 and self.enable_incremental_scope) {
+                try self.scope_dom_nodes.append(self.allocator, id);
+                errdefer _ = self.scope_dom_nodes.pop();
+                try self.scope_dom_prev.append(self.allocator, cur);
+            }
+            self.dirty_root_domains = true;
         }
         self.domains.items[id] = next;
         self.stats.propagations += 1;
+        if (self.track_dirty_worklist and !next.empty) {
+            try self.enqueueDirty(id);
+            for (self.users.items[id].items) |uid| {
+                if (uid < self.node_live.items.len and !self.node_live.items[uid]) continue;
+                try self.enqueueDirty(uid);
+            }
+        }
         return !next.empty;
     }
 
@@ -3424,7 +3871,7 @@ pub const BvPropSolver = struct {
                     if (!(try self.tightenNode(nd.a, common))) return false;
                     return try self.tightenNode(nd.b, common);
                 } else {
-                    if (nd.a == nd.b) return false;
+                    if (nd.a == nd.b or self.areNodesDynamicallyEqual(nd.a, nd.b)) return false;
                     if (!(try self.shaveDiseqConst(nd.a, nd.b))) return false;
                     return try self.shaveDiseqConst(nd.b, nd.a);
                 }
@@ -3444,6 +3891,54 @@ pub const BvPropSolver = struct {
                 return try self.refineSignedLt(nd.b, nd.a, true);
             },
         }
+    }
+
+    /// Checks whether `u` and `v` are guaranteed equal across the entire active abstract domain box
+    /// (e.g., non-wrapping Euclidean `(q * S + r) /u S == q` or `(q * S + r) %u S == r` when `q` and `r`
+    /// were bounded dynamically via assertions or assumptions!).
+    fn isNodeDynamicEuclideanOf(self: *const BvPropSolver, div_or_rem: NodeId, target: NodeId) bool {
+        if (!self.enable_modular_congruence) return false;
+        const nd = self.nodes.items[div_or_rem];
+        if (nd.op != .udiv and nd.op != .urem) return false;
+        const m = widthMask128(nd.width);
+        const cs = self.domains.items[nd.b].isConst() orelse return false;
+        if (cs < 2) return false;
+        if (nd.op == .udiv) {
+            if (self.matchConstMultiple(nd.a)) |mc| {
+                if (mc.scale == cs and mc.q == target and self.domains.items[mc.q].umax <= m / cs) return true;
+            }
+            const na = self.nodes.items[nd.a];
+            if (na.op == .add) {
+                inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                    if (self.matchConstMultiple(pair[0])) |mc| {
+                        const dr = self.domains.items[pair[1]];
+                        const dq = self.domains.items[mc.q];
+                        if (mc.scale == cs and mc.q == target and dr.umax < cs and dq.umax <= (m - dr.umax) / cs) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else {
+            const na = self.nodes.items[nd.a];
+            if (na.op == .add) {
+                inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                    if (self.matchConstMultiple(pair[0])) |mc| {
+                        const dr = self.domains.items[pair[1]];
+                        const dq = self.domains.items[mc.q];
+                        if ((mc.scale % cs) == 0 and pair[1] == target and dr.umax < cs and dq.umax <= (m - dr.umax) / mc.scale) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn areNodesDynamicallyEqual(self: *const BvPropSolver, a: NodeId, b: NodeId) bool {
+        if (a == b) return true;
+        return self.isNodeDynamicEuclideanOf(a, b) or self.isNodeDynamicEuclideanOf(b, a);
     }
 
     fn refineMulOperand(self: *BvPropSolver, width: u8, x_id: NodeId, s_id: NodeId, dt: BvAbsVal) Allocator.Error!bool {
@@ -3581,7 +4076,289 @@ pub const BvPropSolver = struct {
         return true;
     }
 
+    /// Propagates `ModResidue` congruences (`x === rem (mod stride)`) + dynamic non-wrapping
+    /// Euclidean `(q * C + r) /u S` and `(q * C + r) %u S` identities on `nid`!
+    fn propagateModularNode(self: *BvPropSolver, nid: NodeId) Allocator.Error!bool {
+        if (!self.enable_modular_congruence) return true;
+        const nd = self.nodes.items[nid];
+        const dom = self.domains.items[nid];
+        if (dom.empty) return false;
+
+        if (self.level_marks.items.len == 0) {
+            const from_dom = ModResidue.fromAbsVal(dom);
+            if (from_dom.modulus > 1) {
+                if (!(try self.tightenResidue(nid, from_dom))) return false;
+            }
+        }
+
+        switch (nd.op) {
+            .const_ => {
+                if (self.level_marks.items.len == 0) {
+                    if (!(try self.tightenResidue(nid, ModResidue.constant(nd.width, nd.imm)))) return false;
+                }
+            },
+            .add => {
+                if (self.level_marks.items.len == 0) {
+                    const fwd_r = ModResidue.evalAdd(
+                        self.residues.items[nd.a],
+                        self.residues.items[nd.b],
+                        self.domains.items[nd.a],
+                        self.domains.items[nd.b],
+                    );
+                    if (!(try self.tightenResidue(nid, fwd_r))) return false;
+                }
+            },
+            .sub => {
+                if (self.level_marks.items.len == 0) {
+                    const fwd_r = ModResidue.evalSub(
+                        self.residues.items[nd.a],
+                        self.residues.items[nd.b],
+                        self.domains.items[nd.a],
+                        self.domains.items[nd.b],
+                    );
+                    if (!(try self.tightenResidue(nid, fwd_r))) return false;
+                }
+            },
+            .mul => {
+                const da = self.domains.items[nd.a];
+                const db = self.domains.items[nd.b];
+                if (self.level_marks.items.len == 0) {
+                    if (db.isConst()) |cb| {
+                        if (!(try self.tightenResidue(nid, ModResidue.evalMulConst(self.residues.items[nd.a], da, cb)))) return false;
+                    } else if (da.isConst()) |ca| {
+                        if (!(try self.tightenResidue(nid, ModResidue.evalMulConst(self.residues.items[nd.b], db, ca)))) return false;
+                    }
+                }
+            },
+            .shl => {
+                const da = self.domains.items[nd.a];
+                const db = self.domains.items[nd.b];
+                if (self.level_marks.items.len == 0) {
+                    if (db.isConst()) |sh| {
+                        if (sh < nd.width) {
+                            const c: u128 = @as(u128, 1) << @intCast(sh);
+                            if (!(try self.tightenResidue(nid, ModResidue.evalMulConst(self.residues.items[nd.a], da, c)))) return false;
+                        }
+                    }
+                }
+            },
+            .zext => {
+                if (self.level_marks.items.len == 0) {
+                    const ra = self.residues.items[nd.a];
+                    if (ra.modulus > 1) {
+                        if (!(try self.tightenResidue(nid, ModResidue.fromStride(nd.width, ra.modulus, ra.rem)))) return false;
+                    }
+                }
+            },
+            .udiv => {
+                const m = widthMask128(nd.width);
+                const db = self.domains.items[nd.b];
+                if (db.isConst()) |cs| {
+                    if (cs >= 2) {
+                        if (self.matchConstMultiple(nd.a)) |mc| {
+                            const dq = self.domains.items[mc.q];
+                            if ((mc.scale % cs) == 0 and dq.umax <= m / mc.scale) {
+                                const k = mc.scale / cs;
+                                if (k == 1) {
+                                    if (!(try self.tightenNode(nid, dq))) return false;
+                                    if (!(try self.tightenNode(mc.q, self.domains.items[nid]))) return false;
+                                } else {
+                                    if (!(try self.tightenNode(nid, BvAbsVal.evalMul(dq, BvAbsVal.constant(nd.width, k))))) return false;
+                                }
+                            }
+                        }
+                        const na = self.nodes.items[nd.a];
+                        if (na.op == .add) {
+                            inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                                if (self.matchConstMultiple(pair[0])) |mc| {
+                                    const dq = self.domains.items[mc.q];
+                                    const dr = self.domains.items[pair[1]];
+                                    if ((mc.scale % cs) == 0 and dr.umax < cs and dq.umax <= (m - dr.umax) / mc.scale) {
+                                        const k = mc.scale / cs;
+                                        if (k == 1) {
+                                            if (!(try self.tightenNode(nid, dq))) return false;
+                                            if (!(try self.tightenNode(mc.q, self.domains.items[nid]))) return false;
+                                        } else {
+                                            if (!(try self.tightenNode(nid, BvAbsVal.evalMul(dq, BvAbsVal.constant(nd.width, k))))) return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .urem => {
+                const m = widthMask128(nd.width);
+                const db = self.domains.items[nd.b];
+                if (db.isConst()) |cs| {
+                    if (cs >= 2) {
+                        if (self.level_marks.items.len == 0) {
+                            const ra = self.residues.items[nd.a];
+                            if (!ra.empty and ra.modulus >= 2 and (ra.modulus % cs) == 0) {
+                                if (!(try self.tightenNode(nid, BvAbsVal.constant(nd.width, ra.rem % cs)))) return false;
+                            }
+                        }
+                        if (self.matchConstMultiple(nd.a)) |mc| {
+                            const dq = self.domains.items[mc.q];
+                            if ((mc.scale % cs) == 0 and dq.umax <= m / mc.scale) {
+                                if (!(try self.tightenNode(nid, BvAbsVal.constant(nd.width, 0)))) return false;
+                            }
+                        }
+                        const na = self.nodes.items[nd.a];
+                        if (na.op == .add) {
+                            inline for (.{ .{ na.a, na.b }, .{ na.b, na.a } }) |pair| {
+                                if (self.matchConstMultiple(pair[0])) |mc| {
+                                    const dq = self.domains.items[mc.q];
+                                    const dr = self.domains.items[pair[1]];
+                                    if ((mc.scale % cs) == 0 and dr.umax < cs and dq.umax <= (m - dr.umax) / mc.scale) {
+                                        if (!(try self.tightenNode(nid, dr))) return false;
+                                        if (!(try self.tightenNode(pair[1], self.domains.items[nid]))) return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .eq, .ne => {
+                if (self.level_marks.items.len == 0) {
+                    if (dom.isConst()) |cv| {
+                        const want_eq = (nd.op == .eq and cv == 1) or (nd.op == .ne and cv == 0);
+                        if (want_eq) {
+                            const common_r = ModResidue.meet(self.residues.items[nd.a], self.residues.items[nd.b]);
+                            if (common_r.empty) return false;
+                            if (!(try self.tightenResidue(nd.a, common_r))) return false;
+                            if (!(try self.tightenResidue(nd.b, common_r))) return false;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn seedScopedSubtree(self: *BvPropSolver, id: NodeId) Allocator.Error!bool {
+        if (id < self.propagated_nodes) return true;
+        if (self.node_live.items[id]) return true;
+        self.node_live.items[id] = true;
+        try self.scope_live_nodes.append(self.allocator, id);
+
+        const nd = self.nodes.items[id];
+        switch (nd.op) {
+            .const_, .var_ => {},
+            .not_, .neg, .extract, .zext, .sext => {
+                if (!(try self.seedScopedSubtree(nd.a))) return false;
+            },
+            .ite => {
+                if (!(try self.seedScopedSubtree(nd.a))) return false;
+                if (!(try self.seedScopedSubtree(nd.b))) return false;
+                if (!(try self.seedScopedSubtree(nd.c))) return false;
+            },
+            else => {
+                if (!(try self.seedScopedSubtree(nd.a))) return false;
+                if (!(try self.seedScopedSubtree(nd.b))) return false;
+            },
+        }
+        const fwd = self.evalForwardNode(id);
+        if (!(try self.tightenNode(id, fwd))) return false;
+        return try self.propagateModularNode(id);
+    }
+
+    fn clearDirtyWorklist(self: *BvPropSolver) void {
+        for (self.dirty_queue.items) |qid| {
+            if (qid < self.dirty_in_queue.items.len) self.dirty_in_queue.items[qid] = false;
+        }
+        self.dirty_queue.clearRetainingCapacity();
+    }
+
+    /// Event-driven `O(delta)` worklist propagation for incremental `push()` / `pop()` queries!
+    fn propagateDeltaWorklist(self: *BvPropSolver, max_rounds: usize) Allocator.Error!bool {
+        const n_nodes = self.nodes.items.len;
+        if (self.dirty_in_queue.items.len < n_nodes) {
+            try self.dirty_in_queue.appendNTimes(self.allocator, false, n_nodes - self.dirty_in_queue.items.len);
+        }
+        if (self.node_live.items.len < n_nodes) {
+            try self.node_live.appendNTimes(self.allocator, false, n_nodes - self.node_live.items.len);
+        }
+        self.clearDirtyWorklist();
+        self.track_dirty_worklist = true;
+        defer {
+            self.track_dirty_worklist = false;
+            self.clearDirtyWorklist();
+        }
+
+        const start_a = self.propagated_assertions;
+        var has_new_eq = false;
+        for (self.assertions.items[start_a..]) |aid| {
+            if (!(try self.seedScopedSubtree(aid))) return false;
+            if (self.nodes.items[aid].op == .eq) has_new_eq = true;
+            if (!(try self.tightenNode(aid, BvAbsVal.constant(1, 1)))) return false;
+            try self.enqueueDirty(aid);
+        }
+
+        const step_cap: usize = @max(@as(usize, 256), max_rounds * 64);
+        var steps: usize = 0;
+        var head: usize = 0;
+        while (head < self.dirty_queue.items.len and steps < step_cap) : (steps += 1) {
+            const nid = self.dirty_queue.items[head];
+            head += 1;
+            self.dirty_in_queue.items[nid] = false;
+
+            const fwd = self.evalForwardNode(nid);
+            if (!(try self.tightenNode(nid, fwd))) return false;
+            if (!(try self.propagateModularNode(nid))) return false;
+            if (!(try self.refineBackwardNode(nid))) return false;
+        }
+        self.dirty_queue.clearRetainingCapacity();
+
+        if (has_new_eq and self.enable_modular_congruence) {
+            if (!(try word_bv_opt.propagate2AdicLinearEqualities(self.allocator, self, self.assertions.items))) return false;
+            // Drain any tightenings produced by 2-adic elimination:
+            var h2: usize = 0;
+            while (h2 < self.dirty_queue.items.len and steps < step_cap) : (steps += 1) {
+                const nid = self.dirty_queue.items[h2];
+                h2 += 1;
+                self.dirty_in_queue.items[nid] = false;
+                const fwd = self.evalForwardNode(nid);
+                if (!(try self.tightenNode(nid, fwd))) return false;
+                if (!(try self.propagateModularNode(nid))) return false;
+                if (!(try self.refineBackwardNode(nid))) return false;
+            }
+            self.dirty_queue.clearRetainingCapacity();
+        }
+
+        if (!(try self.propagateLearnedLemmas())) return false;
+        self.propagated_assertions = self.assertions.items.len;
+        self.propagated_lemmas = self.learned_lemmas.items.len;
+        self.dirty_root_domains = false;
+        return true;
+    }
+
     pub fn propagateFixpoint(self: *BvPropSolver, max_rounds: usize) Allocator.Error!bool {
+        const at_root = (self.level_marks.items.len == 0);
+        if (at_root and self.enable_incremental_scope) {
+            if (self.root_unsat) return false;
+            if (self.propagated_lemmas < self.learned_lemmas.items.len) {
+                if (!(try self.propagateLearnedLemmas())) {
+                    self.root_unsat = true;
+                    return false;
+                }
+                self.propagated_lemmas = self.learned_lemmas.items.len;
+            }
+            if (self.propagated_assertions == self.assertions.items.len and !self.dirty_root_domains) {
+                return true;
+            }
+            if (self.propagated_assertions > 0 and self.propagated_assertions <= self.assertions.items.len and
+                !self.dirty_root_domains and self.scopeDepth() > 0)
+            {
+                const ok = try self.propagateDeltaWorklist(max_rounds);
+                if (!ok) self.root_unsat = true;
+                return ok;
+            }
+        }
+
         for (self.assertions.items) |aid| {
             if (!(try self.tightenNode(aid, BvAbsVal.constant(1, 1)))) return false;
         }
@@ -3593,14 +4370,35 @@ pub const BvPropSolver = struct {
                 const nid: NodeId = @intCast(idx);
                 const fwd = self.evalForwardNode(nid);
                 if (!(try self.tightenNode(nid, fwd))) return false;
+                if (!(try self.propagateModularNode(nid))) return false;
             }
             var rev: usize = n_nodes;
             while (rev > 0) {
                 rev -= 1;
                 if (!(try self.refineBackwardNode(@intCast(rev)))) return false;
+                if (!(try self.propagateModularNode(@intCast(rev)))) return false;
+            }
+            if (at_root and round == 0 and self.enable_modular_congruence) {
+                if (!(try word_bv_opt.propagate2AdicLinearEqualities(self.allocator, self, self.assertions.items))) {
+                    if (self.enable_incremental_scope) self.root_unsat = true;
+                    return false;
+                }
             }
             if (!(try self.propagateLearnedLemmas())) return false;
             if (self.stats.propagations == prev_props) break;
+        }
+
+        if (at_root and self.enable_incremental_scope) {
+            if (self.scopeDepth() == 0) {
+                if (self.node_live.items.len < n_nodes) {
+                    try self.node_live.appendNTimes(self.allocator, true, n_nodes - self.node_live.items.len);
+                }
+                @memset(self.node_live.items[0..n_nodes], true);
+                self.propagated_nodes = n_nodes;
+            }
+            self.propagated_assertions = self.assertions.items.len;
+            self.propagated_lemmas = self.learned_lemmas.items.len;
+            self.dirty_root_domains = false;
         }
         return true;
     }
@@ -4306,6 +5104,12 @@ pub const BvPropSolver = struct {
 
     pub fn solve(self: *BvPropSolver) Allocator.Error!BvPropResult {
         return self.solveWithBudget(4096, 512);
+    }
+
+    /// Synthesizes a `ProofChecker`-verifiable `LMPRF005` / `Alethe` `OwnedProofBundle`
+    /// for an `UNSAT` word-level `1..128`-bit `BvPropSolver` assertion set!
+    pub fn buildProof(self: *const BvPropSolver, allocator: Allocator) Allocator.Error!?proof_io.OwnedProofBundle {
+        return word_bv_opt.buildBvPropProof(allocator, self, self.assertions.items);
     }
 
     pub fn solveWithBudget(self: *BvPropSolver, sls_budget: usize, max_conflicts: u64) Allocator.Error!BvPropResult {

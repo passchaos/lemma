@@ -283,12 +283,20 @@ pub const SparseTableau = struct {
     col_rows: std.ArrayList(std.ArrayList(u32)) = .empty,
     row_norm_sq: std.ArrayList(f64) = .empty,
     undo: std.ArrayList(BoundUndo) = .empty,
+    scope_marks: std.ArrayList(ScopeMark) = .empty,
+    enable_incremental_basis: bool = true,
 
     // Reusable scatter-gather buffers (`len == num_nonbasic`) for O(nnz) row combination.
     work_coeff: std.ArrayList(Rat) = .empty,
     work_gen: std.ArrayList(u32) = .empty,
     work_cols: std.ArrayList(u32) = .empty,
     cur_gen: u32 = 1,
+
+    pub const ScopeMark = struct {
+        num_basic: u32,
+        total_vars: u32,
+        undo_len: usize,
+    };
 
     pub const CheckResult = union(enum) {
         feasible,
@@ -343,6 +351,7 @@ pub const SparseTableau = struct {
         self.col_rows.deinit(a);
         self.row_norm_sq.deinit(a);
         self.undo.deinit(a);
+        self.scope_marks.deinit(a);
         self.work_coeff.deinit(a);
         self.work_gen.deinit(a);
         self.work_cols.deinit(a);
@@ -535,6 +544,163 @@ pub const SparseTableau = struct {
             self.lo.items[var_idx] = .{ .val = bound_val, .constraint_idx = constraint_idx };
         }
         return null;
+    }
+
+    pub fn scopeDepth(self: *const SparseTableau) usize {
+        return self.scope_marks.items.len;
+    }
+
+    /// Dynamically extends original non-basic variables from `self.num_orig_vars` up to `new_orig_vars`
+    /// without rebuilding or invalidating the existing factored Simplex basis!
+    pub fn ensureOrigVars(self: *SparseTableau, new_orig_vars: u32) Error!void {
+        if (new_orig_vars <= self.num_orig_vars) return;
+        const a = self.allocator;
+        const add_n = new_orig_vars - self.num_orig_vars;
+
+        try self.nonbasic.ensureUnusedCapacity(a, add_n);
+        try self.pos.ensureUnusedCapacity(a, add_n);
+        try self.vals.ensureUnusedCapacity(a, add_n);
+        try self.lo.ensureUnusedCapacity(a, add_n);
+        try self.hi.ensureUnusedCapacity(a, add_n);
+        try self.col_rows.ensureUnusedCapacity(a, add_n);
+        try self.work_coeff.resize(a, self.num_nonbasic + add_n);
+        try self.work_gen.resize(a, self.num_nonbasic + add_n);
+        @memset(self.work_coeff.items[self.num_nonbasic..], Rat.zero);
+        @memset(self.work_gen.items[self.num_nonbasic..], 0);
+        try self.work_cols.ensureTotalCapacity(a, self.num_nonbasic + add_n);
+
+        var k: u32 = 0;
+        while (k < add_n) : (k += 1) {
+            const v_id = self.total_vars;
+            const col_id = self.num_nonbasic;
+            self.nonbasic.appendAssumeCapacity(v_id);
+            self.pos.appendAssumeCapacity(.{ .is_basic = false, .idx = col_id });
+            self.vals.appendAssumeCapacity(Rat.zero);
+            self.lo.appendAssumeCapacity(null);
+            self.hi.appendAssumeCapacity(null);
+            self.col_rows.appendAssumeCapacity(.empty);
+            self.total_vars += 1;
+            self.num_nonbasic += 1;
+        }
+        self.num_orig_vars = new_orig_vars;
+    }
+
+    /// Adds a permanent unconstrained slack variable `s = sum(terms)` (`lo = null`, `hi = null`)
+    /// and returns `s`'s variable ID so callers can activate/deactivate `s <= rhs` or `s >= rhs + 1`
+    /// in `O(1)` via `pushBound` / `popBoundsTo` while keeping the warm Simplex basis!
+    pub fn addUnboundedSlackRow(self: *SparseTableau, terms: []const Term) Error!u32 {
+        const slack_var = self.total_vars;
+        try self.addRow(terms, 0, 0);
+        self.hi.items[slack_var] = null;
+        return slack_var;
+    }
+
+    /// Saves an `O(1)` incremental checkpoint over bounds and transient rows (`push`).
+    pub fn push(self: *SparseTableau) Allocator.Error!void {
+        try self.scope_marks.append(self.allocator, .{
+            .num_basic = self.num_basic,
+            .total_vars = self.total_vars,
+            .undo_len = self.undo.items.len,
+        });
+    }
+
+    fn swapBasicRows(self: *SparseTableau, r1: u32, r2: u32) void {
+        if (r1 == r2) return;
+        for (self.rows.items[r1].items) |e| {
+            for (self.col_rows.items[e.col].items) |*rp| {
+                if (rp.* == r1) {
+                    rp.* = std.math.maxInt(u32);
+                    break;
+                }
+            }
+        }
+        for (self.rows.items[r2].items) |e| {
+            for (self.col_rows.items[e.col].items) |*rp| {
+                if (rp.* == r2) {
+                    rp.* = r1;
+                    break;
+                }
+            }
+        }
+        for (self.rows.items[r1].items) |e| {
+            for (self.col_rows.items[e.col].items) |*rp| {
+                if (rp.* == std.math.maxInt(u32)) {
+                    rp.* = r2;
+                    break;
+                }
+            }
+        }
+        std.mem.swap(std.ArrayList(RowEntry), &self.rows.items[r1], &self.rows.items[r2]);
+        std.mem.swap(u32, &self.basic.items[r1], &self.basic.items[r2]);
+        std.mem.swap(f64, &self.row_norm_sq.items[r1], &self.row_norm_sq.items[r2]);
+        self.pos.items[self.basic.items[r1]] = .{ .is_basic = true, .idx = r1 };
+        self.pos.items[self.basic.items[r2]] = .{ .is_basic = true, .idx = r2 };
+    }
+
+    /// Restores bounds and removes any transient rows added since the matching `push()` in `O(delta)`,
+    /// preserving the warm factored Simplex basis over all surviving variables!
+    pub fn pop(self: *SparseTableau) Error!void {
+        const mark = self.scope_marks.pop() orelse return;
+        self.popBoundsTo(mark.undo_len);
+        if (self.total_vars <= mark.total_vars) return;
+
+        // Steinitz exchange: pivot every non-basic transient slack `>= mark.total_vars` back into
+        // the basis by exchanging it with a basic permanent variable `< mark.total_vars`!
+        while (true) {
+            var pivot_pair: ?struct { row: u32, col: u32 } = null;
+            var sv: u32 = mark.total_vars;
+            outer: while (sv < self.total_vars) : (sv += 1) {
+                const vp = self.pos.items[sv];
+                if (vp.is_basic) continue;
+                const col = vp.idx;
+                for (self.col_rows.items[col].items) |r| {
+                    if (self.basic.items[r] < mark.total_vars) {
+                        pivot_pair = .{ .row = r, .col = col };
+                        break :outer;
+                    }
+                }
+            }
+            if (pivot_pair) |pp| {
+                const cur_bv_val = self.vals.items[self.basic.items[pp.row]];
+                try self.pivot(pp.row, pp.col, cur_bv_val);
+            } else {
+                break;
+            }
+        }
+
+        // Move all transient basic rows (`basic[r] >= mark.total_vars`) to tail `mark.num_basic .. num_basic`:
+        var r_low: u32 = 0;
+        var r_high: u32 = self.num_basic;
+        while (r_low < mark.num_basic) : (r_low += 1) {
+            if (self.basic.items[r_low] >= mark.total_vars) {
+                while (r_high > mark.num_basic) {
+                    r_high -= 1;
+                    if (self.basic.items[r_high] < mark.total_vars) {
+                        self.swapBasicRows(r_low, r_high);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Unlink and pop transient tail rows `mark.num_basic .. num_basic`:
+        while (self.num_basic > mark.num_basic) {
+            const top_r = self.num_basic - 1;
+            for (self.rows.items[top_r].items) |e| {
+                removeColRowLink(&self.col_rows.items[e.col], top_r);
+            }
+            var popped_row = self.rows.pop().?;
+            popped_row.deinit(self.allocator);
+            _ = self.basic.pop();
+            _ = self.row_norm_sq.pop();
+            self.num_basic -= 1;
+        }
+
+        self.pos.shrinkRetainingCapacity(mark.total_vars);
+        self.vals.shrinkRetainingCapacity(mark.total_vars);
+        self.lo.shrinkRetainingCapacity(mark.total_vars);
+        self.hi.shrinkRetainingCapacity(mark.total_vars);
+        self.total_vars = mark.total_vars;
     }
 
     pub fn popBoundsTo(self: *SparseTableau, mark: usize) void {

@@ -172,6 +172,11 @@ pub const Aig = struct {
     /// Returns a `sat.Lit` equivalent to `root` (or `null` if `root` is constant `aig_false`/`aig_true`,
     /// handled via `blastLit` helper).
     pub fn blastToSat(self: *Aig, solver: *sat.SatSolver, root: AigLit) sat.Error!sat.Lit {
+        // AIG Tseitin gate definitions (`sat_map`) are globally cached across `push()`/`pop()`
+        // scopes and form a conservative extension, so emit them unscoped at root!
+        const saved_scopes = solver.scope_lits.items.len;
+        solver.scope_lits.items.len = 0;
+        defer solver.scope_lits.items.len = saved_scopes;
         if (self.sat_map.items.len < self.nodes.items.len) {
             const old = self.sat_map.items.len;
             try self.sat_map.resize(self.allocator, self.nodes.items.len);

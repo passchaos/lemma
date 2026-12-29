@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const sat = @import("sat.zig");
 const euf_mod = @import("euf.zig");
 const lia_mod = @import("lia.zig");
+const simplex_mod = @import("simplex.zig");
 const bv_mod = @import("bv.zig");
 const fp_mod = @import("fp.zig");
 const proof = @import("proof.zig");
@@ -14,6 +15,7 @@ const arrays_mod = @import("arrays.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
 const bv_prop_mod = @import("bv_prop.zig");
+const word_bv_opt = @import("word_bv_opt.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
 pub const MbqiEngine = mbqi_mod.MbqiEngine;
 pub const ArraySolver = arrays_mod.ArraySolver;
@@ -123,9 +125,14 @@ pub const SmtSolver = struct {
     euf_atoms: std.ArrayList(EufAtom) = .empty,
     lia_atoms: std.ArrayList(LiaAtom) = .empty,
 
-    // Incremental backtracking LIA assertion trail
+    // Incremental backtracking LIA assertion trail + persistent warm `SparseTableau` (`v1.4.0`)
     lia_trail: std.ArrayList(LiaTrailEntry) = .empty,
     lia_var_count: u32 = 0,
+    enable_inc_simplex: bool = true,
+    inc_lia_tab: ?simplex_mod.SparseTableau = null,
+    inc_tab_level0_count: usize = 0,
+    lia_atom_slacks: std.ArrayList(?u32) = .empty,
+    last_unsat_assumptions: std.ArrayList(sat.Lit) = .empty,
 
     // Nelson-Oppen shared Int <-> EUF terms + cached interface equality atoms
     shared_int_terms: std.ArrayList(SharedIntTerm) = .empty,
@@ -146,6 +153,7 @@ pub const SmtSolver = struct {
     bv2nat_cache: std.AutoHashMapUnmanaged(BvPropNodeId, u32) = .empty,
     int2bv_cache: std.AutoHashMapUnmanaged(u64, BvPropNodeId) = .empty,
     last_bv_prop_model: ?[]u128 = null,
+    last_bv_prop_conflict_nodes: std.ArrayList(BvPropNodeId) = .empty,
     bv_prop_incomplete: bool = false,
 
     // Last SAT model from LIA (owned and freed on next solve / deinit)
@@ -208,6 +216,9 @@ pub const SmtSolver = struct {
         self.var_to_euf_atom.deinit(self.allocator);
         self.var_to_lia_atom.deinit(self.allocator);
         self.lia_trail.deinit(self.allocator);
+        if (self.inc_lia_tab) |*tab| tab.deinit();
+        self.lia_atom_slacks.deinit(self.allocator);
+        self.last_unsat_assumptions.deinit(self.allocator);
         self.shared_int_terms.deinit(self.allocator);
         self.euf_to_lia_var.deinit(self.allocator);
         self.interface_eq_map.deinit(self.allocator);
@@ -222,6 +233,7 @@ pub const SmtSolver = struct {
         self.bv_lia_bridges.deinit(self.allocator);
         self.bv2nat_cache.deinit(self.allocator);
         self.int2bv_cache.deinit(self.allocator);
+        self.last_bv_prop_conflict_nodes.deinit(self.allocator);
         for (self.smt_steps.items) |*st| st.deinit(self.allocator);
         self.smt_steps.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
@@ -1225,11 +1237,21 @@ pub const SmtSolver = struct {
         return self.checkSatWithAssumptions(&.{});
     }
 
+    pub fn checkSatAssuming(self: *SmtSolver, assumptions: []const sat.Lit) Error!SolveResult {
+        return self.checkSatWithAssumptions(assumptions);
+    }
+
+    pub fn getUnsatAssumptions(self: *const SmtSolver) []const sat.Lit {
+        return self.last_unsat_assumptions.items;
+    }
+
     pub fn checkSatWithAssumptions(self: *SmtSolver, assumptions: []const sat.Lit) Error!SolveResult {
         try self.syncVarTables();
         self.quant_rounds = 0;
         self.mbqi_incomplete = false;
         self.bv_prop_incomplete = false;
+        self.last_unsat_assumptions.clearRetainingCapacity();
+        self.last_bv_prop_conflict_nodes.clearRetainingCapacity();
         if (self.last_lia_model) |*m| {
             m.deinit();
             self.last_lia_model = null;
@@ -1256,6 +1278,14 @@ pub const SmtSolver = struct {
             error.UnsupportedExpr => return error.UnsupportedExpr,
             else => return error.ResourceLimit,
         };
+        if (res == .unsat and assumptions.len > 0) {
+            const raw_core = self.sat.unsatCore();
+            if (raw_core.len > 0) {
+                try self.last_unsat_assumptions.appendSlice(self.allocator, raw_core);
+            } else {
+                try self.last_unsat_assumptions.appendSlice(self.allocator, assumptions);
+            }
+        }
         if (res == .sat and (self.mbqi_incomplete or self.bv_prop_incomplete)) return .unknown;
         return res;
     }
@@ -1839,17 +1869,33 @@ pub const SmtSolver = struct {
         };
         errdefer bundle.deinit();
 
-        // 1. Original CNF clauses
-        if (self.sat.orig_clauses_log.items.len > 0) {
-            const cls = try allocator.alloc([]u32, self.sat.orig_clauses_log.items.len);
+        // 1. Original CNF clauses + active `push()` scope activation units + active `checkSatAssuming` core units
+        const n_orig = self.sat.orig_clauses_log.items.len;
+        const n_scope = self.sat.scope_lits.items.len;
+        const n_assump = self.last_unsat_assumptions.items.len;
+        const total_cls = n_orig + n_scope + n_assump;
+        if (total_cls > 0) {
+            const cls = try allocator.alloc([]u32, total_cls);
             var built: usize = 0;
             errdefer {
                 for (cls[0..built]) |c| allocator.free(c);
                 allocator.free(cls);
             }
-            for (self.sat.orig_clauses_log.items, 0..) |c, i| {
-                cls[i] = try allocator.dupe(u32, c);
-                built = i + 1;
+            for (self.sat.orig_clauses_log.items) |c| {
+                cls[built] = try allocator.dupe(u32, c);
+                built += 1;
+            }
+            for (self.sat.scope_lits.items) |sl| {
+                const u = try allocator.alloc(u32, 1);
+                u[0] = sl;
+                cls[built] = u;
+                built += 1;
+            }
+            for (self.last_unsat_assumptions.items) |al| {
+                const u = try allocator.alloc(u32, 1);
+                u[0] = al;
+                cls[built] = u;
+                built += 1;
             }
             bundle.clauses = cls;
         }
@@ -1903,9 +1949,27 @@ pub const SmtSolver = struct {
             bundle.smt_shared_ints = sis;
         }
 
-        // 4. Deep-clone recorded `smt_steps` (plus any pre-solve `sat.rup_steps` if `checkSat` short-circuited!)
+        // 4. Deep-clone recorded `smt_steps` (plus any pre-solve `sat.rup_steps` + final empty clause under scopes/assumptions!)
         {
-            const total_steps = self.sat.rup_steps.items.len + self.smt_steps.items.len;
+            const base_steps = self.sat.rup_steps.items.len + self.smt_steps.items.len;
+            const has_final_empty = blk: {
+                if (self.smt_steps.items.len > 0) {
+                    const last = self.smt_steps.items[self.smt_steps.items.len - 1];
+                    break :blk switch (last) {
+                        .rup_add => |l| l.len == 0,
+                        .euf_lemma => |el| el.clause.len == 0,
+                        .lia_lemma => |ll| ll.clause.len == 0,
+                        else => false,
+                    };
+                }
+                if (self.sat.rup_steps.items.len > 0) {
+                    const last = self.sat.rup_steps.items[self.sat.rup_steps.items.len - 1];
+                    break :blk (last == .add and last.add.len == 0);
+                }
+                break :blk false;
+            };
+            const append_empty = !has_final_empty and (n_scope > 0 or n_assump > 0 or base_steps > 0);
+            const total_steps = base_steps + @as(usize, if (append_empty) 1 else 0);
             const steps = try allocator.alloc(proof.SmtStep, total_steps);
             var s_built: usize = 0;
             errdefer {
@@ -1951,12 +2015,203 @@ pub const SmtSolver = struct {
                 };
                 s_built += 1;
             }
+            if (append_empty) {
+                steps[s_built] = .{ .rup_add = try allocator.alloc(u32, 0) };
+                s_built += 1;
+            }
             bundle.cert = .{ .smt = .{ .steps = steps } };
         }
         if (self.sat.enable_proof_trimming and bundle.cert.smt.steps.len > 0) {
             try proof_io.trimSmtBundleInPlace(&bundle);
         }
+        if (self.last_bv_prop_conflict_nodes.items.len > 0) {
+            if (!(try bundle.verifyChecked())) {
+                if (try word_bv_opt.buildBvPropProof(allocator, &self.bv_prop, self.last_bv_prop_conflict_nodes.items)) |bv_bundle| {
+                    bundle.deinit();
+                    return bv_bundle;
+                }
+            }
+        }
         return bundle;
+    }
+
+    /// Zero-rebuild warm-basis `SparseTableau` check for `QF_LIA` / `QF_LRA` incremental solving!
+    /// Returns:
+    /// - `.conflict` with exact minimal Farkas conflict & optional proof step if LP-infeasible;
+    /// - `.sat_integer` (populating `self.last_lia_model`) if LP-feasible at an exact integer vertex;
+    /// - `.need_cut_solver` if LP optimum is fractional (requiring MIR / Gomory / B&B cuts).
+    const WarmSimplexOutcome = union(enum) {
+        conflict: []const sat.Lit,
+        sat_integer,
+        need_cut_solver,
+    };
+
+    fn trySolveWarmSimplex(self: *SmtSolver, sat_solver: *SatSolver) Error!WarmSimplexOutcome {
+        if (self.inc_lia_tab == null) {
+            self.inc_lia_tab = try simplex_mod.SparseTableau.init(self.allocator, self.lia_var_count);
+        }
+        var tab = &self.inc_lia_tab.?;
+        try tab.ensureOrigVars(self.lia_var_count);
+
+        while (self.lia_atom_slacks.items.len < self.lia_atoms.items.len) {
+            const a_idx = self.lia_atom_slacks.items.len;
+            const atom = self.lia_atoms.items[a_idx];
+            try self.lia_atom_slacks.ensureUnusedCapacity(self.allocator, 1);
+            if (atom.terms.len == 0 or (atom.terms.len == 1 and (atom.terms[0].coeff == 1 or atom.terms[0].coeff == -1))) {
+                self.lia_atom_slacks.appendAssumeCapacity(null);
+            } else {
+                const sv = try tab.addUnboundedSlackRow(atom.terms);
+                self.lia_atom_slacks.appendAssumeCapacity(sv);
+            }
+        }
+
+        const DummySeq = struct { a: TermId, b: TermId, base_cidx: u32 };
+        const empty_seq: []const DummySeq = &.{};
+        const n_lia_trail: u32 = @intCast(self.lia_trail.items.len);
+
+        if (self.inc_tab_level0_count > self.lia_trail.items.len) {
+            // Defensive reset if trail ever shrank below cached level-0 prefix:
+            tab.popBoundsTo(0);
+            self.inc_tab_level0_count = 0;
+        }
+
+        const applyTrailEntry = struct {
+            fn apply(
+                s: *SmtSolver,
+                t: *simplex_mod.SparseTableau,
+                ss: *SatSolver,
+                entry: LiaTrailEntry,
+                t_idx: u32,
+                n_trail: u32,
+                eseq: []const DummySeq,
+            ) Error!?[]const sat.Lit {
+                const atom = s.lia_atoms.items[entry.atom_idx];
+                if (atom.terms.len == 0) {
+                    const eff_rhs = if (!entry.negated) atom.rhs else (expr.checkedSub(expr.checkedSub(0, atom.rhs) orelse return error.Overflow, 1) orelse return error.Overflow);
+                    if (eff_rhs < 0) {
+                        const fw = try s.allocator.alloc(proof.FarkasWeight, 1);
+                        fw[0] = .{ .constraint_idx = t_idx, .weight = 1 };
+                        var cert: proof.ProofCertificate = .{ .farkas = .{ .multipliers = fw } };
+                        defer cert.deinit(s.allocator);
+                        try s.extractMinimalLiaConflict(&cert, n_trail, eseq);
+                        if (s.enable_proof_log) {
+                            try s.recordLiaConflictWithProof(ss, &cert, n_trail, eseq);
+                        }
+                        return s.theory_conflict_buf.items;
+                    }
+                    return null;
+                }
+
+                const direct_fw_opt = if (s.lia_atom_slacks.items[entry.atom_idx]) |sv| blk: {
+                    if (!entry.negated) {
+                        break :blk try t.pushBound(sv, true, atom.rhs, t_idx);
+                    } else {
+                        const lb = expr.checkedAdd(atom.rhs, 1) orelse return error.Overflow;
+                        break :blk try t.pushBound(sv, false, lb, t_idx);
+                    }
+                } else blk: {
+                    const v = atom.terms[0].var_id;
+                    const c = atom.terms[0].coeff;
+                    if (!entry.negated) {
+                        if (c == 1) {
+                            break :blk try t.pushBound(v, true, atom.rhs, t_idx);
+                        } else {
+                            const lb = expr.checkedSub(0, atom.rhs) orelse return error.Overflow;
+                            break :blk try t.pushBound(v, false, lb, t_idx);
+                        }
+                    } else {
+                        const plus_one = expr.checkedAdd(atom.rhs, 1) orelse return error.Overflow;
+                        if (c == 1) {
+                            break :blk try t.pushBound(v, false, plus_one, t_idx);
+                        } else {
+                            const ub = expr.checkedSub(0, plus_one) orelse return error.Overflow;
+                            break :blk try t.pushBound(v, true, ub, t_idx);
+                        }
+                    }
+                };
+
+                if (direct_fw_opt) |fw| {
+                    var cert: proof.ProofCertificate = .{ .farkas = .{ .multipliers = fw } };
+                    defer cert.deinit(s.allocator);
+                    try s.extractMinimalLiaConflict(&cert, n_trail, eseq);
+                    if (s.enable_proof_log) {
+                        try s.recordLiaConflictWithProof(ss, &cert, n_trail, eseq);
+                    }
+                    return s.theory_conflict_buf.items;
+                }
+                return null;
+            }
+        }.apply;
+
+        // 1. Permanently pin new level-0 root bounds onto `inc_lia_tab` (`O(delta)` across queries!):
+        while (self.inc_tab_level0_count < self.lia_trail.items.len and
+            self.lia_trail.items[self.inc_tab_level0_count].level == 0)
+        {
+            const idx = self.inc_tab_level0_count;
+            if (try applyTrailEntry(self, tab, sat_solver, self.lia_trail.items[idx], @intCast(idx), n_lia_trail, empty_seq)) |clits| {
+                return .{ .conflict = clits };
+            }
+            self.inc_tab_level0_count += 1;
+        }
+
+        // 2. Push ONLY scoped / assumption bounds (`level >= 1`) and pop them on return!
+        const undo_mark = tab.undo.items.len;
+        defer tab.popBoundsTo(undo_mark);
+
+        for (self.lia_trail.items[self.inc_tab_level0_count..], self.inc_tab_level0_count..) |entry, idx| {
+            if (try applyTrailEntry(self, tab, sat_solver, entry, @intCast(idx), n_lia_trail, empty_seq)) |clits| {
+                return .{ .conflict = clits };
+            }
+        }
+
+        const check_res = tab.checkFeasible(16384) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .need_cut_solver,
+        };
+        switch (check_res) {
+            .unsat => |fw| {
+                var cert: proof.ProofCertificate = .{ .farkas = .{ .multipliers = fw } };
+                defer cert.deinit(self.allocator);
+                try self.extractMinimalLiaConflict(&cert, n_lia_trail, empty_seq);
+                if (self.enable_proof_log) {
+                    try self.recordLiaConflictWithProof(sat_solver, &cert, n_lia_trail, empty_seq);
+                }
+                return .{ .conflict = self.theory_conflict_buf.items };
+            },
+            .feasible => {
+                // Fast check whether current warm vertex is already all-integer before snapping:
+                var all_int = true;
+                for (tab.vals.items[0..self.lia_var_count]) |rv| {
+                    if (rv.den != 1) {
+                        all_int = false;
+                        break;
+                    }
+                }
+                if (!all_int) {
+                    tab.snapToExtremeVertex() catch {};
+                    all_int = true;
+                    for (tab.vals.items[0..self.lia_var_count]) |rv| {
+                        if (rv.den != 1) {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                }
+                if (!all_int) return .need_cut_solver;
+
+                var m: lia_mod.Model = .{ .allocator = self.allocator };
+                errdefer m.deinit();
+                for (0..self.lia_var_count) |vi| {
+                    const nv = tab.vals.items[vi].num;
+                    if (nv != 0) {
+                        try m.values.put(self.allocator, @intCast(vi), nv);
+                    }
+                }
+                if (self.last_lia_model) |*old| old.deinit();
+                self.last_lia_model = m;
+                return .sat_integer;
+            },
+        }
     }
 
     // --- CDCL(T) Theory Callbacks invoked by `SatSolver.solveWithTheory` ---
@@ -2358,10 +2613,16 @@ pub const SmtSolver = struct {
                                     self.bv_prop.pop();
                                     if (!still_conflict) keep[drop_idx] = true;
                                 }
+                                self.last_bv_prop_conflict_nodes.clearRetainingCapacity();
                                 for (active_lits.items, 0..) |al, k| {
-                                    if (keep[k]) try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
+                                    if (keep[k]) {
+                                        try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
+                                        try self.last_bv_prop_conflict_nodes.append(self.allocator, active_nodes.items[k]);
+                                    }
                                 }
                             } else {
+                                self.last_bv_prop_conflict_nodes.clearRetainingCapacity();
+                                try self.last_bv_prop_conflict_nodes.appendSlice(self.allocator, active_nodes.items);
                                 for (active_lits.items) |al| {
                                     try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
                                 }
@@ -2420,6 +2681,17 @@ pub const SmtSolver = struct {
             self.bv_lia_bridges.items.len == 0 and !self.strings.hasStrings())
         {
             return self.runMbqiFinalCheck(sat_solver);
+        }
+
+        const has_nontrivial_euf = (self.euf.app_terms.items.len > 0 or self.euf_atoms.items.len > 0);
+        if (self.enable_inc_simplex and (!has_nontrivial_euf or self.shared_int_terms.items.len == 0) and
+            self.bv_lia_bridges.items.len == 0 and !self.strings.hasStrings())
+        {
+            switch (try self.trySolveWarmSimplex(sat_solver)) {
+                .conflict => |clits| return .{ .conflict = clits },
+                .sat_integer => return self.runMbqiFinalCheck(sat_solver),
+                .need_cut_solver => {},
+            }
         }
 
         // Build LIA system: active LIA assertions + all EUF-entailed equalities between shared Int terms

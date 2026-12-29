@@ -1,5 +1,5 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI (`v1.3.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.4.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
  * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
  * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
@@ -21,6 +21,7 @@ extern "C" {
 
 /* Opaque incremental solver & proof-generation context */
 typedef struct LemmaContext LemmaContext;
+typedef LemmaContext LemmaSolver;
 
 /* Status & error codes */
 #define LEMMA_OK                 0
@@ -40,7 +41,7 @@ typedef struct LemmaContext LemmaContext;
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string ("1.3.0"). */
+/* Returns static NUL-terminated library version string ("1.4.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */
@@ -180,6 +181,24 @@ const char *lemma_get_proof_alethe(LemmaContext *ctx, size_t *out_len);
  */
 int lemma_check_proof(const uint8_t *proof_bytes, size_t proof_len);
 int lemma_verify_proof_buffer(const uint8_t *proof_bytes, size_t proof_len);
+
+/*
+ * Unified `v1.4.0` Incremental `Solver` C99 FFI (`O(delta)` `push`/`pop` across `CDCL(T)`,
+ * warm `SparseTableau` `QF_LIA`, `BvPropSolver` `QF_BV`, and `QF_FP`, plus assumption-driven
+ * minimal UNSAT core extraction):
+ * - `lemma_solver_push` / `lemma_solver_pop`: push/pop `levels` scopes in `O(delta)` without re-parsing.
+ * - `lemma_solver_check_assuming`: zero-reparse incremental solve under `num_assumptions` temporary formulas.
+ * - `lemma_solver_unsat_core`: returns borrowed `"(a1 a2 ...)"` core string and writes core cardinality
+ *   to `*out_count` when `out_count != NULL` (or returns `NULL` on error).
+ */
+int lemma_solver_push(LemmaSolver *solver, uint32_t levels);
+int lemma_solver_pop(LemmaSolver *solver, uint32_t levels);
+int lemma_solver_check_assuming(
+    LemmaSolver *solver,
+    const char *const *assumptions,
+    size_t num_assumptions
+);
+const char *lemma_solver_unsat_core(LemmaSolver *solver, size_t *out_count);
 
 #ifdef __cplusplus
 }

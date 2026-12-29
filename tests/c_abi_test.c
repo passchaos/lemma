@@ -13,9 +13,9 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check (v1.3.0 milestone) */
+    /* 1. Version check (v1.4.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.3.0") == 0, "lemma_version == 1.3.0");
+    require_true(ver != NULL && strcmp(ver, "1.4.0") == 0, "lemma_version == 1.4.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
@@ -309,6 +309,104 @@ int main(void) {
             "query int2bv bounds from LIA"
         );
         require_true(umin == 256ULL && umax == 511ULL, "int2bv propagated [256, 511] from LIA to BvProp");
+    }
+
+    /* 9. v1.4.0 Unified Incremental `LemmaSolver` FFI (`lemma_solver_push`, `lemma_solver_pop`,
+     *    `lemma_solver_check_assuming`, `lemma_solver_unsat_core`) + Word-Level `QF_BV` & Assumption Core Proofs */
+    {
+        require_true(lemma_solver_push(NULL, 1) == LEMMA_ERR_NULL_ARG, "null solver_push");
+        require_true(lemma_solver_pop(NULL, 1) == LEMMA_ERR_NULL_ARG, "null solver_pop");
+        require_true(lemma_solver_check_assuming(NULL, NULL, 0) == LEMMA_ERR_NULL_ARG, "null solver_check_assuming");
+        require_true(lemma_solver_unsat_core(NULL, NULL) == NULL, "null solver_unsat_core");
+
+        LemmaSolver *s = ctx;
+        require_true(lemma_reset(s) == LEMMA_OK, "lemma_reset v1.4 solver");
+        require_true(
+            lemma_assert_smtlib(
+                s,
+                "(declare-const x Int) (declare-const y Int) (declare-const z Int) "
+                "(>= (+ x y) 100) (>= z 0)"
+            ) == LEMMA_OK,
+            "assert v1.4 base LIA"
+        );
+
+        require_true(lemma_solver_push(s, 1) == LEMMA_OK, "lemma_solver_push 1");
+        require_true(lemma_assert_smtlib(s, "(<= x 40)") == LEMMA_OK, "scoped x <= 40");
+
+        const char *assumps_unsat[3] = {
+            "(<= z 500)",
+            "(<= y 50)",
+            "(>= z 1)"
+        };
+        require_true(
+            lemma_solver_check_assuming(s, assumps_unsat, 3) == LEMMA_UNSAT,
+            "lemma_solver_check_assuming LIA UNSAT"
+        );
+
+        size_t core_cnt = 99;
+        const char *core_s = lemma_solver_unsat_core(s, &core_cnt);
+        require_true(core_s != NULL, "lemma_solver_unsat_core non-null");
+        require_true(core_cnt == 1, "minimized assumption core has exact count 1");
+        require_true(strstr(core_s, "(<= y 50)") != NULL, "core contains (<= y 50)");
+        require_true(strstr(core_s, "(<= z 500)") == NULL, "core pruned decoy z <= 500");
+
+        /* Verify BOTH LMPRF005 binary and Alethe proofs directly from incremental check_assuming! */
+        const uint8_t *lm_bytes = NULL;
+        size_t lm_len = 0;
+        require_true(
+            lemma_emit_proof(s, LEMMA_PROOF_LMPRF, &lm_bytes, &lm_len) == LEMMA_OK && lm_len > 8,
+            "LMPRF005 emit on incremental check_assuming"
+        );
+        require_true(lemma_verify_proof_buffer(lm_bytes, lm_len) == 1, "LMPRF005 verified by 624L ProofChecker");
+
+        size_t al_len = 0;
+        const char *al_proof = lemma_get_proof_alethe(s, &al_len);
+        require_true(al_proof != NULL && al_len > 0, "Alethe emit on incremental check_assuming");
+        require_true(lemma_verify_proof_buffer((const uint8_t *)al_proof, al_len) == 1, "Alethe verified by 624L ProofChecker");
+
+        require_true(lemma_solver_pop(s, 1) == LEMMA_OK, "lemma_solver_pop 1");
+        const char *assumps_sat[1] = { "(<= y 50)" };
+        require_true(
+            lemma_solver_check_assuming(s, assumps_sat, 1) == LEMMA_SAT,
+            "SAT after popping x <= 40"
+        );
+
+        /* 64-bit Blackwell TMA 4096B/1024B/128B modular alignment VC + word-level proof export! */
+        require_true(lemma_reset(s) == LEMMA_OK, "lemma_reset v1.4 word BV");
+        require_true(lemma_set_bv_word_prop(s, 1) == LEMMA_OK, "enable v1.4 word prop");
+        require_true(
+            lemma_assert_smtlib(
+                s,
+                "(declare-const base (_ BitVec 64)) "
+                "(declare-const i (_ BitVec 64)) "
+                "(declare-const j (_ BitVec 64)) "
+                "(declare-const p1 (_ BitVec 64)) "
+                "(declare-const p2 (_ BitVec 64)) "
+                "(= p1 (bvadd base (bvshl i #x000000000000000c))) "
+                "(= p2 (bvadd base (bvadd (bvmul j #x0000000000000400) #x0000000000000080)))"
+            ) == LEMMA_OK,
+            "assert 64-bit TMA 4096B/1024B+128B pointers"
+        );
+        const char *bv_assumps[2] = {
+            "(bvult i #x0000000000010000)",
+            "(= p1 p2)"
+        };
+        require_true(
+            lemma_solver_check_assuming(s, bv_assumps, 2) == LEMMA_UNSAT,
+            "64-bit TMA modular alignment UNSAT"
+        );
+        size_t bv_core_cnt = 0;
+        const char *bv_core = lemma_solver_unsat_core(s, &bv_core_cnt);
+        require_true(bv_core != NULL && bv_core_cnt == 1, "64-bit TMA assumption core pruned i-bound decoy to 1");
+        require_true(strstr(bv_core, "(= p1 p2)") != NULL, "64-bit TMA core is (= p1 p2)");
+
+        require_true(
+            lemma_emit_proof(s, LEMMA_PROOF_LMPRF, &lm_bytes, &lm_len) == LEMMA_OK,
+            "LMPRF005 emit on 64-bit word-level QF_BV"
+        );
+        require_true(lemma_verify_proof_buffer(lm_bytes, lm_len) == 1, "64-bit word-level QF_BV LMPRF005 verified");
+        al_proof = lemma_get_proof_alethe(s, &al_len);
+        require_true(al_proof != NULL && lemma_verify_proof_buffer((const uint8_t *)al_proof, al_len) == 1, "64-bit word-level QF_BV Alethe verified");
     }
 
     lemma_free(ctx);

@@ -477,6 +477,12 @@ pub const SatSolver = struct {
     pub fn pop(self: *SatSolver) Error!void {
         const act_lit = self.scope_lits.pop() orelse return;
         self.backtrack(0);
+        if (!self.lock_orig_clauses and self.enable_proof_log) {
+            const unit_deact = try self.allocator.alloc(Lit, 1);
+            unit_deact[0] = neg(act_lit);
+            errdefer self.allocator.free(unit_deact);
+            try self.orig_clauses_log.append(self.allocator, unit_deact);
+        }
         if (!self.unsat_at_root) {
             if (self.litVal(neg(act_lit)) == .false_) {
                 self.unsat_at_root = true;
@@ -501,9 +507,14 @@ pub const SatSolver = struct {
             }
         }
 
-        if (!self.lock_orig_clauses and self.enable_proof_log and self.scope_lits.items.len == 0) {
-            const copy = try self.allocator.dupe(Lit, raw_lits);
+        if (!self.lock_orig_clauses and self.enable_proof_log) {
+            const has_sc = self.scope_lits.items.len > 0;
+            const copy = try self.allocator.alloc(Lit, raw_lits.len + @as(usize, if (has_sc) 1 else 0));
             errdefer self.allocator.free(copy);
+            @memcpy(copy[0..raw_lits.len], raw_lits);
+            if (has_sc) {
+                copy[raw_lits.len] = neg(self.scope_lits.items[self.scope_lits.items.len - 1]);
+            }
             try self.orig_clauses_log.append(self.allocator, copy);
         }
 
@@ -623,7 +634,7 @@ pub const SatSolver = struct {
 
         const has_assumptions = all_assumptions.items.len > 0;
         const is_pure_sat = (@TypeOf(theory) == *NoOpTheory) and !has_assumptions;
-        const log_rup = is_pure_sat or (self.proof_step_sink != null and !has_assumptions);
+        const log_rup = (@TypeOf(theory) == *NoOpTheory and self.enable_proof_log) or self.proof_step_sink != null or self.shared_rup_log != null;
 
         // Initial level-0 propagation.
         if ((try self.propagate()) != null) {

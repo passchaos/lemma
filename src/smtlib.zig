@@ -763,7 +763,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.0.0\")\n");
+                    try writer.writeAll("(:version \"1.1.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -2213,6 +2213,21 @@ pub const SmtLibRunner = struct {
             const nid = self.bv_prop_solver.bvSext(wn.node, extra) catch return error.OutOfMemory;
             return .{ .bv_wide = .{ .width = wn.width + extra, .node = nid } };
         }
+        if (std.mem.eql(u8, op, "re.^")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const cnt = std.fmt.parseInt(u32, idx_list[2].atom, 10) catch return error.ParseError;
+            if (cnt > 256) return error.UnsupportedTerm;
+            const sub_re = try self.evalRegex(args[0]);
+            return .{ .reglan = try self.smt.strings.re.rePower(sub_re, cnt) };
+        }
+        if (std.mem.eql(u8, op, "re.loop")) {
+            if (idx_list.len != 4 or args.len != 1 or idx_list[2] != .atom or idx_list[3] != .atom) return error.ParseError;
+            const lo = std.fmt.parseInt(u32, idx_list[2].atom, 10) catch return error.ParseError;
+            const hi = std.fmt.parseInt(u32, idx_list[3].atom, 10) catch return error.ParseError;
+            if (hi > 256) return error.UnsupportedTerm;
+            const sub_re = try self.evalRegex(args[0]);
+            return .{ .reglan = try self.smt.strings.re.reLoop(sub_re, lo, hi) };
+        }
         if (std.mem.eql(u8, op, "is")) {
             if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
             const fidx = self.funs.get(idx_list[2].atom) orelse return error.UnknownSymbol;
@@ -2458,6 +2473,10 @@ pub const SmtLibRunner = struct {
         if (std.mem.eql(u8, op, "re.comp")) {
             if (args.len != 1) return error.ArityMismatch;
             return .{ .reglan = try self.smt.strings.re.reComp(try self.evalRegex(args[0])) };
+        }
+        if (std.mem.eql(u8, op, "re.diff")) {
+            if (args.len != 2) return error.ArityMismatch;
+            return .{ .reglan = try self.smt.strings.re.reDiff(try self.evalRegex(args[0]), try self.evalRegex(args[1])) };
         }
         if (std.mem.eql(u8, op, "re.*")) {
             if (args.len != 1) return error.ArityMismatch;

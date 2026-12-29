@@ -2755,6 +2755,254 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 11 (v1.1.0): QF_BV Canonicalization/Backjumping, QF_SLIA DFA & Proof Trimming\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 51. QF_BV 128-Bit TMA Descriptor Slice + Multi-Component Conflict Backjumping (v1.0 vs v1.1.0):
+    {
+        var sink: usize = 0;
+        const setupTma128 = struct {
+            fn build(bp: *lemma.bv_prop.BvPropSolver) !void {
+                // 5 independent 64-bit TMA tile-flag decoy fields `f_0..f_4 in [0, 1]`
+                for (0..5) |_| {
+                    const f = try bp.bvVar(64);
+                    try bp.assertTrue(try bp.bvUle(f, try bp.bvConst(1, 64)));
+                }
+                // 128-bit TMA descriptor `desc = concat(hi64, lo64)` with symbolic stride cancellation
+                // `((desc + stride) - stride)` and Shannon mask recombination `(x & m) | (x & ~m)`:
+                const hi64 = try bp.bvVar(64);
+                const lo64 = try bp.bvVar(64);
+                const stride = try bp.bvVar(128);
+                const mask = try bp.bvVar(128);
+                try bp.assertTrue(try bp.bvUle(hi64, try bp.bvConst(3, 64)));
+                try bp.assertTrue(try bp.bvUle(lo64, try bp.bvConst(1, 64)));
+                try bp.assertTrue(try bp.bvUle(stride, try bp.bvConst(1, 128)));
+                try bp.assertTrue(try bp.bvUle(mask, try bp.bvConst(1, 128)));
+
+                const desc = try bp.bvConcat(hi64, lo64);
+                const shifted = try bp.bvSub(try bp.bvAdd(desc, stride), stride);
+                const recomb = try bp.bvOr(try bp.bvAnd(shifted, mask), try bp.bvAnd(shifted, try bp.bvNot(mask)));
+                const box_dim = try bp.bvExtract(recomb, 95, 64);
+
+                try bp.assertTrue(try bp.bvUle(box_dim, try bp.bvConst(3, 32)));
+                const sq = try bp.bvMul(box_dim, box_dim);
+                try bp.assertTrue(try bp.bvEq(sq, try bp.bvConst(2, 32)));
+            }
+        }.build;
+
+        const bv_raw_iters: usize = 40;
+        const t0_bvr = Io.Clock.now(.awake, io);
+        for (0..bv_raw_iters) |_| {
+            var bp = lemma.bv_prop.BvPropSolver.init(gpa);
+            defer bp.deinit();
+            bp.enable_rewrites = false;
+            bp.enable_backjumping = false;
+            try setupTma128(&bp);
+            var r = try bp.solveWithBudget(8, 2048);
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_bvr = Io.Clock.now(.awake, io);
+        const ns_bv_raw = nsPerOp(t0_bvr, t1_bvr, bv_raw_iters);
+        try printRow(out, "QF_BV 128b TMA Descriptor Verify (v1.0 BvProp)", bv_raw_iters, ns_bv_raw);
+
+        const bv_opt_iters: usize = 5_000;
+        const t0_bvo = Io.Clock.now(.awake, io);
+        for (0..bv_opt_iters) |_| {
+            var bp = lemma.bv_prop.BvPropSolver.init(gpa);
+            defer bp.deinit();
+            bp.enable_rewrites = true;
+            bp.enable_backjumping = true;
+            try setupTma128(&bp);
+            var r = try bp.solveWithBudget(8, 2048);
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_bvo = Io.Clock.now(.awake, io);
+        const ns_bv_opt = nsPerOp(t0_bvo, t1_bvo, bv_opt_iters);
+        try printRow(out, "QF_BV 128b TMA Descriptor Verify (v1.1 Canon+BJ)", bv_opt_iters, ns_bv_opt);
+        try out.print("  -> QF_BV 128b BvProp v1.1 speedup:     {d:.1}x (algebraic slicing + non-chrono backjump)\n", .{
+            ns_bv_raw / ns_bv_opt,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 52. QF_SLIA String-Length LIA Coupling + Memoized Brzozowski DFA Acceleration (v1.0 vs v1.1.0):
+    {
+        var sink: usize = 0;
+        const slia_parity_script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const s String)
+            \\(declare-const k Int)
+            \\(assert (and (>= k 3) (<= k 30)))
+            \\(assert (str.in_re s (re.++ (str.to_re "hdr_") (re.+ (re.union (str.to_re "ab") (str.to_re "cd"))))))
+            \\(assert (= (str.len s) (+ (* 2 k) 1)))
+            \\(check-sat)
+        ;
+
+        const sl_raw_iters: usize = 50;
+        const t0_slr = Io.Clock.now(.awake, io);
+        for (0..sl_raw_iters) |_| {
+            var runner = try lemma.smtlib.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.smt.strings.re.enable_dfa_acceleration = false;
+            const res = try runner.execToString(slia_parity_script);
+            sink +%= res.len;
+            gpa.free(res);
+        }
+        const t1_slr = Io.Clock.now(.awake, io);
+        const ns_sl_raw = nsPerOp(t0_slr, t1_slr, sl_raw_iters);
+        try printRow(out, "QF_SLIA Regex+Length Parity (v1.0 Enum Loop)", sl_raw_iters, ns_sl_raw);
+
+        const sl_opt_iters: usize = 1_000;
+        const t0_slo = Io.Clock.now(.awake, io);
+        for (0..sl_opt_iters) |_| {
+            var runner = try lemma.smtlib.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.smt.strings.re.enable_dfa_acceleration = true;
+            const res = try runner.execToString(slia_parity_script);
+            sink +%= res.len;
+            gpa.free(res);
+        }
+        const t1_slo = Io.Clock.now(.awake, io);
+        const ns_sl_opt = nsPerOp(t0_slo, t1_slo, sl_opt_iters);
+        try printRow(out, "QF_SLIA Regex+Length Parity (v1.1 Brzozowski DFA)", sl_opt_iters, ns_sl_opt);
+
+        const slia_sat_script =
+            \\(set-logic QF_SLIA)
+            \\(declare-const name String)
+            \\(assert (str.in_re name (re.++ (str.to_re "model.layers.") ((_ re.^ 2) (re.range "0" "9")) (str.to_re ".mlp.down_proj.weight"))))
+            \\(assert (not (str.contains name "00")))
+            \\(check-sat)
+        ;
+        const sl_sat_iters: usize = 500;
+        const t0_sls = Io.Clock.now(.awake, io);
+        for (0..sl_sat_iters) |_| {
+            var runner = try lemma.smtlib.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            const res = try runner.execToString(slia_sat_script);
+            sink +%= res.len;
+            gpa.free(res);
+        }
+        const t1_sls = Io.Clock.now(.awake, io);
+        const ns_sl_sat = nsPerOp(t0_sls, t1_sls, sl_sat_iters);
+        try printRow(out, "QF_SLIA 36B Safetensors Witness (v1.1 SlotProp)", sl_sat_iters, ns_sl_sat);
+
+        try out.print("  -> QF_SLIA Brzozowski DFA speedup:     {d:.1}x (1-shot Hermite GCD vs 28 length splits)\n", .{
+            ns_sl_raw / ns_sl_opt,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 53. Backward-Cone DRAT/RUP Proof Trimming (`LMPRF005` + `Alethe` + 624-Line `ProofChecker`):
+    {
+        var sink: usize = 0;
+        const buildProofBenchCnf = struct {
+            fn setup(s: *lemma.SatSolver) !void {
+                var dvars: [5][5]u32 = undefined;
+                for (0..5) |p| {
+                    var alo: [5]lemma.sat.Lit = undefined;
+                    for (0..5) |h| {
+                        dvars[p][h] = try s.newVar();
+                        alo[h] = lemma.sat.posLit(dvars[p][h]);
+                    }
+                    try s.addClause(&alo);
+                }
+                for (0..5) |h| {
+                    for (0..5) |p1| {
+                        for (p1 + 1..5) |p2| {
+                            try s.addClause(&.{ lemma.sat.negLit(dvars[p1][h]), lemma.sat.negLit(dvars[p2][h]) });
+                        }
+                    }
+                }
+                var extra: [100]u32 = undefined;
+                for (0..100) |i| extra[i] = try s.newVar();
+                for (0..96) |i| {
+                    try s.addClause(&.{ lemma.sat.negLit(extra[i]), lemma.sat.posLit(extra[i + 1]), lemma.sat.posLit(extra[i + 2]) });
+                    try s.addClause(&.{ lemma.sat.posLit(extra[i]), lemma.sat.negLit(extra[i + 1]), lemma.sat.posLit(extra[i + 2]) });
+                    try s.addClause(&.{ lemma.sat.posLit(extra[i]), lemma.sat.posLit(extra[i + 1]), lemma.sat.negLit(extra[i + 2]) });
+                }
+                // PHP(5, 4) UNSAT core (`20` vars, `45` clauses) inside 340-clause background module:
+                var vars: [5][4]u32 = undefined;
+                for (0..5) |p| {
+                    var alo: [4]lemma.sat.Lit = undefined;
+                    for (0..4) |h| {
+                        vars[p][h] = try s.newVar();
+                        alo[h] = lemma.sat.posLit(vars[p][h]);
+                    }
+                    try s.addClause(&alo);
+                }
+                for (0..4) |h| {
+                    for (0..5) |p1| {
+                        for (p1 + 1..5) |p2| {
+                            try s.addClause(&.{ lemma.sat.negLit(vars[p1][h]), lemma.sat.negLit(vars[p2][h]) });
+                        }
+                    }
+                }
+            }
+        }.setup;
+
+        var s_raw = lemma.SatSolver.init(gpa);
+        defer s_raw.deinit();
+        s_raw.enable_proof_log = true;
+        s_raw.enable_proof_trimming = false;
+        try buildProofBenchCnf(&s_raw);
+        _ = try s_raw.solve();
+        var bun_raw = try s_raw.buildProofBundle(gpa);
+        defer bun_raw.deinit();
+        const bin_raw = try lemma.proof_io.serializeBinary(gpa, bun_raw.asProblem(), bun_raw.cert);
+        defer gpa.free(bin_raw);
+        const ale_raw = try lemma.proof_io.serializeAlethe(gpa, bun_raw.asProblem(), bun_raw.cert);
+        defer gpa.free(ale_raw);
+
+        var s_trim = lemma.SatSolver.init(gpa);
+        defer s_trim.deinit();
+        s_trim.enable_proof_log = true;
+        s_trim.enable_proof_trimming = true;
+        try buildProofBenchCnf(&s_trim);
+        _ = try s_trim.solve();
+        var bun_trim = try s_trim.buildProofBundle(gpa);
+        defer bun_trim.deinit();
+        const bin_trim = try lemma.proof_io.serializeBinary(gpa, bun_trim.asProblem(), bun_trim.cert);
+        defer gpa.free(bin_trim);
+        const ale_trim = try lemma.proof_io.serializeAlethe(gpa, bun_trim.asProblem(), bun_trim.cert);
+        defer gpa.free(ale_trim);
+
+        const ver_iters: usize = 500;
+        const t0_vr = Io.Clock.now(.awake, io);
+        for (0..ver_iters) |_| {
+            const ok = try lemma.ProofChecker.verifyChecked(gpa, bun_raw.asProblem(), bun_raw.cert);
+            sink +%= @intFromBool(ok);
+        }
+        const t1_vr = Io.Clock.now(.awake, io);
+        const ns_ver_raw = nsPerOp(t0_vr, t1_vr, ver_iters);
+        try printRow(out, "ProofChecker PHP(5,4)+BG (v1.0 Untrimmed)", ver_iters, ns_ver_raw);
+
+        const t0_vt = Io.Clock.now(.awake, io);
+        for (0..ver_iters) |_| {
+            const ok = try lemma.ProofChecker.verifyChecked(gpa, bun_trim.asProblem(), bun_trim.cert);
+            sink +%= @intFromBool(ok);
+        }
+        const t1_vt = Io.Clock.now(.awake, io);
+        const ns_ver_trim = nsPerOp(t0_vt, t1_vt, ver_iters);
+        try printRow(out, "ProofChecker PHP(5,4)+BG (v1.1 Cone-Trimmed)", ver_iters, ns_ver_trim);
+
+        try out.print(
+            "  -> Proof Trimming: LMPRF005 {d}B -> {d}B ({d:.2}x) | Alethe {d}B -> {d}B ({d:.2}x) | Verify {d:.2}x faster!\n",
+            .{
+                bin_raw.len,
+                bin_trim.len,
+                @as(f64, @floatFromInt(bin_raw.len)) / @as(f64, @floatFromInt(bin_trim.len)),
+                ale_raw.len,
+                ale_trim.len,
+                @as(f64, @floatFromInt(ale_raw.len)) / @as(f64, @floatFromInt(ale_trim.len)),
+                ns_ver_raw / ns_ver_trim,
+            },
+        );
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

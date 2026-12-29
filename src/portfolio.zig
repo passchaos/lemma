@@ -143,22 +143,7 @@ pub const PortfolioSolver = struct {
     }
 
     fn exportWorkerProofBundle(allocator: Allocator, solver: *const sat.SatSolver) Allocator.Error!proof_io.OwnedProofBundle {
-        const orig_clauses = try allocator.alloc([]u32, solver.orig_clauses_log.items.len);
-        var built_orig: usize = 0;
-        errdefer {
-            for (orig_clauses[0..built_orig]) |c| allocator.free(c);
-            allocator.free(orig_clauses);
-        }
-        for (solver.orig_clauses_log.items, 0..) |cl, idx| {
-            orig_clauses[idx] = try allocator.dupe(u32, cl);
-            built_orig = idx + 1;
-        }
-        const cert = try solver.buildRupProof(allocator);
-        return .{
-            .allocator = allocator,
-            .clauses = orig_clauses,
-            .cert = cert,
-        };
+        return solver.buildProofBundle(allocator);
     }
 
     fn solveInternal(

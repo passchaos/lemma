@@ -1185,15 +1185,46 @@ pub const SmtSolver = struct {
             return lit;
         }
 
-        // Propagate structural `[min_len, max_len]` bounds into LIA under `lit`!
-        const bnds = self.strings.re.lengthBounds(regex_id);
-        if (bnds.min_len > 0) {
-            const ge_min = try self.mkLiaGe(&.{.{ .var_id = s_lv, .coeff = 1 }}, bnds.min_len);
+        // Propagate exact memoized Brzozowski DFA `[min_len, max_len]` + periodicity bounds into LIA
+        // for BOTH `lit` (`s in R`) and `~lit` (`s in comp(R)`)!
+        const sum = try self.strings.re.dfaSummary(regex_id);
+        if (sum.is_empty) {
+            try self.assertLit(sat.neg(lit));
+            return lit;
+        }
+        if (sum.min_len > 0) {
+            const ge_min = try self.mkLiaGe(&.{.{ .var_id = s_lv, .coeff = 1 }}, sum.min_len);
             try self.assertClause(&.{ sat.neg(lit), ge_min });
         }
-        if (bnds.max_len) |mx| {
+        if (sum.max_len) |mx| {
             const le_max = try self.mkLiaLe(&.{.{ .var_id = s_lv, .coeff = 1 }}, mx);
             try self.assertClause(&.{ sat.neg(lit), le_max });
+        }
+        if (sum.period_gcd >= 2) {
+            const q_var = try self.newIntVar();
+            try self.assertLit(try self.mkLiaGe(&.{.{ .var_id = q_var, .coeff = 1 }}, 0));
+            const mod_eq = try self.mkLiaEq(&.{
+                .{ .var_id = s_lv, .coeff = 1 },
+                .{ .var_id = q_var, .coeff = -@as(i128, sum.period_gcd) },
+            }, sum.min_len);
+            try self.assertClause(&.{ sat.neg(lit), mod_eq });
+        }
+
+        if (self.strings.re.enable_dfa_acceleration) {
+            const comp_id = try self.strings.re.reComp(regex_id);
+            const csum = try self.strings.re.dfaSummary(comp_id);
+            if (csum.is_empty) {
+                try self.assertLit(lit);
+                return lit;
+            }
+            if (csum.min_len > 0) {
+                const c_ge_min = try self.mkLiaGe(&.{.{ .var_id = s_lv, .coeff = 1 }}, csum.min_len);
+                try self.assertClause(&.{ lit, c_ge_min });
+            }
+            if (csum.max_len) |cmx| {
+                const c_le_max = try self.mkLiaLe(&.{.{ .var_id = s_lv, .coeff = 1 }}, cmx);
+                try self.assertClause(&.{ lit, c_le_max });
+            }
         }
 
         try self.strings.regex_atoms.append(self.allocator, .{
@@ -1286,53 +1317,58 @@ pub const SmtSolver = struct {
         }
 
         // 4. Deep-clone recorded `smt_steps` (plus any pre-solve `sat.rup_steps` if `checkSat` short-circuited!)
-        const total_steps = self.sat.rup_steps.items.len + self.smt_steps.items.len;
-        const steps = try allocator.alloc(proof.SmtStep, total_steps);
-        var s_built: usize = 0;
-        errdefer {
-            for (steps[0..s_built]) |*st| st.deinit(allocator);
-            allocator.free(steps);
+        {
+            const total_steps = self.sat.rup_steps.items.len + self.smt_steps.items.len;
+            const steps = try allocator.alloc(proof.SmtStep, total_steps);
+            var s_built: usize = 0;
+            errdefer {
+                for (steps[0..s_built]) |*st| st.deinit(allocator);
+                allocator.free(steps);
+            }
+            for (self.sat.rup_steps.items) |rst| {
+                steps[s_built] = switch (rst) {
+                    .add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
+                    .delete => |l| .{ .rup_del = try allocator.dupe(u32, l) },
+                };
+                s_built += 1;
+            }
+            for (self.smt_steps.items) |st| {
+                steps[s_built] = switch (st) {
+                    .rup_add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
+                    .rup_del => |l| .{ .rup_del = try allocator.dupe(u32, l) },
+                    .euf_lemma => |el| blk: {
+                        const cl = try allocator.dupe(u32, el.clause);
+                        errdefer allocator.free(cl);
+                        const csteps = try allocator.alloc(proof.CongruenceStep, el.cert.steps.len);
+                        var cb: usize = 0;
+                        errdefer {
+                            for (csteps[0..cb]) |cs| if (cs == .cong) allocator.free(cs.cong.arg_steps);
+                            allocator.free(csteps);
+                        }
+                        for (el.cert.steps, 0..) |cs, ci| {
+                            csteps[ci] = switch (cs) {
+                                .cong => |cg| .{ .cong = .{ .lhs_node = cg.lhs_node, .rhs_node = cg.rhs_node, .arg_steps = try allocator.dupe(u32, cg.arg_steps) } },
+                                else => cs,
+                            };
+                            cb = ci + 1;
+                        }
+                        break :blk .{ .euf_lemma = .{ .clause = cl, .cert = .{ .steps = csteps } } };
+                    },
+                    .lia_lemma => |ll| blk: {
+                        const cl = try allocator.dupe(u32, ll.clause);
+                        errdefer allocator.free(cl);
+                        const pb = try proof_io.clonePresburgerNode(allocator, &ll.cert);
+                        break :blk .{ .lia_lemma = .{ .clause = cl, .cert = pb } };
+                    },
+                    .no_bridge => |nb| .{ .no_bridge = nb },
+                };
+                s_built += 1;
+            }
+            bundle.cert = .{ .smt = .{ .steps = steps } };
         }
-        for (self.sat.rup_steps.items) |rst| {
-            steps[s_built] = switch (rst) {
-                .add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
-                .delete => |l| .{ .rup_del = try allocator.dupe(u32, l) },
-            };
-            s_built += 1;
+        if (self.sat.enable_proof_trimming and bundle.cert.smt.steps.len > 0) {
+            try proof_io.trimSmtBundleInPlace(&bundle);
         }
-        for (self.smt_steps.items) |st| {
-            steps[s_built] = switch (st) {
-                .rup_add => |l| .{ .rup_add = try allocator.dupe(u32, l) },
-                .rup_del => |l| .{ .rup_del = try allocator.dupe(u32, l) },
-                .euf_lemma => |el| blk: {
-                    const cl = try allocator.dupe(u32, el.clause);
-                    errdefer allocator.free(cl);
-                    const csteps = try allocator.alloc(proof.CongruenceStep, el.cert.steps.len);
-                    var cb: usize = 0;
-                    errdefer {
-                        for (csteps[0..cb]) |cs| if (cs == .cong) allocator.free(cs.cong.arg_steps);
-                        allocator.free(csteps);
-                    }
-                    for (el.cert.steps, 0..) |cs, ci| {
-                        csteps[ci] = switch (cs) {
-                            .cong => |cg| .{ .cong = .{ .lhs_node = cg.lhs_node, .rhs_node = cg.rhs_node, .arg_steps = try allocator.dupe(u32, cg.arg_steps) } },
-                            else => cs,
-                        };
-                        cb = ci + 1;
-                    }
-                    break :blk .{ .euf_lemma = .{ .clause = cl, .cert = .{ .steps = csteps } } };
-                },
-                .lia_lemma => |ll| blk: {
-                    const cl = try allocator.dupe(u32, ll.clause);
-                    errdefer allocator.free(cl);
-                    const pb = try proof_io.clonePresburgerNode(allocator, &ll.cert);
-                    break :blk .{ .lia_lemma = .{ .clause = cl, .cert = pb } };
-                },
-                .no_bridge => |nb| .{ .no_bridge = nb },
-            };
-            s_built += 1;
-        }
-        bundle.cert = .{ .smt = .{ .steps = steps } };
         return bundle;
     }
 

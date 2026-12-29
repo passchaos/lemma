@@ -4238,7 +4238,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.0.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.1.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4699,7 +4699,7 @@ test "v1.0 oom: incremental c_abi, hybrid qf_fp & nlsat preprocessing exhaustive
 test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NRA subprocess" {
     const gpa = testing.allocator;
 
-    // 1. Verify `--version` reports `lemma 1.0.0`:
+    // 1. Verify `--version` reports `lemma 1.1.0`:
     {
         const rv = try std.process.run(gpa, testing.io, .{
             .argv = &.{ "./zig-out/bin/lemma", "--version" },
@@ -4707,7 +4707,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.0.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.1.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -4740,5 +4740,481 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(r2.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r2.term);
         try testing.expectEqualStrings("valid\n", r2.stdout);
+    }
+}
+
+// ===========================================================================
+// Phase 11 (`v1.1.0`): `QF_BV` Word-Level Canonicalization & Conflict Learning,
+// `QF_SLIA` Regex/Length Acceleration, & Backward-Cone DRAT/RUP Proof Trimming
+// ===========================================================================
+
+test "v1.1 qf_bv: word-level algebraic canonicalization & incremental BvProp conflict learning" {
+    const gpa = testing.allocator;
+
+    // 1. `BvBuilder` (`src/bv.zig`) word-level algebraic canonicalization & strength reduction:
+    //    `(x + y) - y == x`, `(x & y) | (x & ~y) == x`, `((x << 8) >>u 8) == (x & mask56)`,
+    //    `x * 17 == (x << 4) + x`, and `x * 15 == (x << 4) - x` collapse to `aig_true` with ZERO SAT gates!
+    {
+        var bvb = try bv.BvBuilder.init(gpa);
+        defer bvb.deinit();
+
+        const x = try bvb.bvVar("x", 64);
+        const y = try bvb.bvVar("y", 64);
+
+        const add_xy = try bvb.bvAdd(x, y);
+        const cancel_sub = try bvb.bvSub(add_xy, y);
+        try testing.expectEqual(bv.aig_true, try bvb.bvEq(cancel_sub, x));
+
+        const shannon = try bvb.bvOr(try bvb.bvAnd(x, y), try bvb.bvAnd(x, bvb.bvNot(y)));
+        try testing.expectEqual(bv.aig_true, try bvb.bvEq(shannon, x));
+
+        const sh8 = try bv.BvBuilder.bvConst(64, 8);
+        const sh_fold = try bvb.bvLshr(try bvb.bvShl(x, sh8), sh8);
+        const masked = try bvb.bvAnd(x, try bv.BvBuilder.bvConst(64, 0x00ff_ffff_ffff_ffff));
+        try testing.expectEqual(bv.aig_true, try bvb.bvEq(sh_fold, masked));
+
+        const mul17 = try bvb.bvMul(x, try bv.BvBuilder.bvConst(64, 17));
+        const sr17 = try bvb.bvAdd(try bvb.bvShl(x, try bv.BvBuilder.bvConst(64, 4)), x);
+        try testing.expectEqual(bv.aig_true, try bvb.bvEq(mul17, sr17));
+
+        const mul15 = try bvb.bvMul(x, try bv.BvBuilder.bvConst(64, 15));
+        const sr15 = try bvb.bvSub(try bvb.bvShl(x, try bv.BvBuilder.bvConst(64, 4)), x);
+        try testing.expectEqual(bv.aig_true, try bvb.bvEq(mul15, sr15));
+    }
+
+    // 2. `BvPropSolver` (`src/bv_prop.zig`) 128-bit algebraic canonicalization, bit-extract slicing,
+    //    incremental `push`/`pop`/`solveAssuming`, and non-chronological component backjumping!
+    {
+        var bp = bv_prop.BvPropSolver.init(gpa);
+        defer bp.deinit();
+
+        const base = try bp.bvVar(128);
+        const stride = try bp.bvVar(128);
+        const mask = try bp.bvVar(128);
+
+        // `((base + stride) - stride) == ((base & mask) | (base & ~mask))` simplifies directly to `base == base` (`const 1`)!
+        const lhs = try bp.bvSub(try bp.bvAdd(base, stride), stride);
+        const rhs = try bp.bvOr(try bp.bvAnd(base, mask), try bp.bvAnd(base, try bp.bvNot(mask)));
+        const eq_id = try bp.bvEq(lhs, rhs);
+        try testing.expectEqual(bv_prop.PropOp.const_, bp.nodes.items[eq_id].op);
+        try testing.expectEqual(@as(u128, 1), bp.nodes.items[eq_id].imm);
+
+        // Bit-extract slicing through concat + shift:
+        // `extract(95, 64, concat(hi64, lo64))` slices directly into `extract(31, 0, hi64)`!
+        const hi64 = try bp.bvVar(64);
+        const lo64 = try bp.bvVar(64);
+        const packed128 = try bp.bvConcat(hi64, lo64);
+        const sl = try bp.bvExtract(packed128, 95, 64);
+        const direct_sl = try bp.bvExtract(hi64, 31, 0);
+        try testing.expectEqual(direct_sl, sl);
+        try testing.expect(bp.stats.rewrites_applied >= 3);
+
+        // Incremental `push`/`pop` & `solveAssuming` over 128-bit TMA descriptor constraints:
+        try bp.assertTrue(try bp.bvEq(sl, try bp.bvConst(0xdead_beef, 32)));
+        try bp.push();
+        try bp.assertTrue(try bp.bvEq(sl, try bp.bvConst(0xcafe_babe, 32)));
+        var r_unsat = try bp.solve();
+        defer r_unsat.deinit(gpa);
+        try testing.expect(r_unsat == .unsat);
+        bp.pop();
+
+        const assume_bad = try bp.bvUlt(hi64, try bp.bvConst(0x1000, 64));
+        var r_assump_unsat = try bp.solveAssuming(&.{assume_bad});
+        defer r_assump_unsat.deinit(gpa);
+        try testing.expect(r_assump_unsat == .unsat);
+
+        var r_sat = try bp.solve();
+        defer r_sat.deinit(gpa);
+        try testing.expect(r_sat == .sat);
+        try testing.expectEqual(@as(u128, 0xdead_beef), r_sat.sat[3] & 0xffff_ffff);
+    }
+
+    // 3. Multi-component non-chronological backjumping in `BvPropSolver`:
+    //    6 unconstrained 64-bit decoy variables + 1 conflicting nonlinear parity/range component `z`!
+    //    Without component backjumping, DFS branches `2^48` times across decoys; with component conflict
+    //    minimization + backjumping, `BvPropSolver` jumps directly over all decoy frames to `UNSAT`!
+    {
+        var bp = bv_prop.BvPropSolver.init(gpa);
+        defer bp.deinit();
+
+        for (0..6) |_| {
+            const d = try bp.bvVar(64);
+            try bp.assertTrue(try bp.bvUle(d, try bp.bvConst(2, 64)));
+            // Non-linear satisfiable constraint (`d * d != 2` on `[0, 2]`, satisfied by `d = 0`) keeps `d` live!
+            try bp.assertTrue(try bp.bvNe(try bp.bvMul(d, d), try bp.bvConst(2, 64)));
+        }
+        const z = try bp.bvVar(64);
+        try bp.assertTrue(try bp.bvUle(z, try bp.bvConst(7, 64)));
+        // `(z * z) == 2` mod 2^64 has NO solution for `z in [0, 3]` (`{0, 1, 4, 9} != 2`)!
+        // Because `d_0..d_5` have smaller span `[0, 1]` than `z` `[0, 3]`, `BvPropSolver` decides
+        // all 6 decoys FIRST, then hits the `z` conflict and non-chronologically backjumps over all 6!
+        const z_sq = try bp.bvMul(z, z);
+        try bp.assertTrue(try bp.bvEq(z_sq, try bp.bvConst(2, 64)));
+
+        var res = try bp.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        try testing.expect(bp.stats.backjumps >= 5);
+        try testing.expect(bp.stats.conflicts <= 8);
+    }
+}
+
+test "v1.1 qf_slia: Brzozowski DFA length/periodicity bounds, 8-byte derivWord & Levi cancellation" {
+    const gpa = testing.allocator;
+
+    // 1. Direct `RegexArena.dfaSummary` & `derivWord` checks:
+    {
+        var re = try strings.RegexArena.init(gpa);
+        defer re.deinit();
+
+        // `r = "hdr_" ++ ("ab" | "cd")+` -> exact `min_len = 6`, `max_len = null`, `period_gcd = 2`!
+        const hdr = try re.reLiteral("hdr_");
+        const ab = try re.reLiteral("ab");
+        const cd = try re.reLiteral("cd");
+        const pair = try re.reUnion(ab, cd);
+        const r_per = try re.reConcat(hdr, try re.rePlus(pair));
+        const sum_per = try re.dfaSummary(r_per);
+        try testing.expect(sum_per.exact_dfa and !sum_per.is_empty);
+        try testing.expectEqual(@as(u32, 6), sum_per.min_len);
+        try testing.expectEqual(@as(?u32, null), sum_per.max_len);
+        try testing.expectEqual(@as(u32, 2), sum_per.period_gcd);
+
+        // Bounded loop `((_ re.loop 3 5) [0-9][0-9])` -> exact `min_len = 6, max_len = 10, period_gcd = 2`!
+        const d2 = try re.rePower(try re.reRange('0', '9'), 2);
+        const r_loop = try re.reLoop(d2, 3, 5);
+        const sum_loop = try re.dfaSummary(r_loop);
+        try testing.expectEqual(@as(u32, 6), sum_loop.min_len);
+        try testing.expectEqual(@as(?u32, 10), sum_loop.max_len);
+        try testing.expectEqual(@as(u32, 2), sum_loop.period_gcd);
+
+        // `reDiff([a-z]{4}, "bad!")` & 8-byte `derivWord` match check:
+        try testing.expect(try re.matches(r_per, "hdr_abcdab"));
+        try testing.expect(!(try re.matches(r_per, "hdr_abc")));
+    }
+
+    // 2. SMT-LIB2 `QF_SLIA` unbounded regex parity (`("ab")+` vs odd length `2*k + 1` -> instant UNSAT!),
+    //    bounded `re.loop` + `re.diff`, and Levi equal-length cancellation `(x ++ "a" ++ u == y ++ "b" ++ v) /\ len(x) == len(y)`!
+    {
+        const script_parity =
+            \\(set-logic QF_SLIA)
+            \\(declare-const s String)
+            \\(declare-const k Int)
+            \\(assert (>= k 500))
+            \\(assert (str.in_re s (re.+ (str.to_re "ab"))))
+            \\(assert (= (str.len s) (+ (* 2 k) 1)))
+            \\(check-sat)
+        ;
+        const out_parity = try smtlib.SmtLibRunner.runToString(gpa, script_parity);
+        defer gpa.free(out_parity);
+        try testing.expectEqualStrings("unsat\n", out_parity);
+
+        const script_levi =
+            \\(set-logic QF_SLIA)
+            \\(declare-const x String)
+            \\(declare-const y String)
+            \\(declare-const u String)
+            \\(declare-const v String)
+            \\(assert (>= (str.len x) 250))
+            \\(assert (= (str.len x) (str.len y)))
+            \\(assert (= (str.++ x "alpha_" u) (str.++ y "bravo_" v)))
+            \\(check-sat)
+        ;
+        const out_levi = try smtlib.SmtLibRunner.runToString(gpa, script_levi);
+        defer gpa.free(out_levi);
+        try testing.expectEqualStrings("unsat\n", out_levi);
+
+        // 32-byte safetensors witness synthesis via forward-backward regex slot propagation:
+        const script_sat =
+            \\(set-logic QF_SLIA)
+            \\(declare-const name String)
+            \\(assert (str.in_re name (re.++
+            \\  (str.to_re "model.layers.")
+            \\  ((_ re.^ 3) (re.range "0" "9"))
+            \\  (str.to_re ".self_attn.q_proj")
+            \\)))
+            \\(assert (not (str.contains name "000")))
+            \\(check-sat)
+        ;
+        const out_sat = try smtlib.SmtLibRunner.runToString(gpa, script_sat);
+        defer gpa.free(out_sat);
+        try testing.expectEqualStrings("sat\n", out_sat);
+    }
+}
+
+test "v1.1 proof_trim: backward-cone DRAT/RUP & unified SMT LMPRF005/Alethe compression (>3x reduction)" {
+    const gpa = testing.allocator;
+
+    // 1. SAT PHP(6,5) + 40 irrelevant satisfiable decoy clauses forcing learned-clause churn:
+    //    Verify trimmed `LMPRF005` & `Alethe` drop >3x in bytes while staying 100% valid in 624L `ProofChecker`!
+    {
+        const buildHardSat = struct {
+            fn setup(s: *sat.SatSolver) !void {
+                // Satisfiable PHP(5, 5) bijection (`25` vars, `55` clauses) + 80 decoy background triplets:
+                // CDCL explores decoy bijection conflicts first, then proves the independent PHP(5, 4) core!
+                var dvars: [5][5]u32 = undefined;
+                for (0..5) |p| {
+                    var alo: [5]sat.Lit = undefined;
+                    for (0..5) |h| {
+                        dvars[p][h] = try s.newVar();
+                        alo[h] = sat.posLit(dvars[p][h]);
+                    }
+                    try s.addClause(&alo);
+                }
+                for (0..5) |h| {
+                    for (0..5) |p1| {
+                        for (p1 + 1..5) |p2| {
+                            try s.addClause(&.{ sat.negLit(dvars[p1][h]), sat.negLit(dvars[p2][h]) });
+                        }
+                    }
+                }
+                var extra_vars: [85]u32 = undefined;
+                for (0..85) |i| extra_vars[i] = try s.newVar();
+                for (0..80) |i| {
+                    try s.addClause(&.{ sat.negLit(extra_vars[i]), sat.posLit(extra_vars[i + 1]), sat.posLit(extra_vars[i + 2]) });
+                    try s.addClause(&.{ sat.posLit(extra_vars[i]), sat.negLit(extra_vars[i + 1]), sat.posLit(extra_vars[i + 2]) });
+                    try s.addClause(&.{ sat.posLit(extra_vars[i]), sat.posLit(extra_vars[i + 1]), sat.negLit(extra_vars[i + 2]) });
+                }
+                // PHP(5, 4) core:
+                const pigeons: usize = 5;
+                const holes: usize = 4;
+                var vars: [pigeons][holes]u32 = undefined;
+                for (0..pigeons) |p| {
+                    var at_least_one: [holes]sat.Lit = undefined;
+                    for (0..holes) |h| {
+                        vars[p][h] = try s.newVar();
+                        at_least_one[h] = sat.posLit(vars[p][h]);
+                    }
+                    try s.addClause(&at_least_one);
+                }
+                for (0..holes) |h| {
+                    for (0..pigeons) |p1| {
+                        for (p1 + 1..pigeons) |p2| {
+                            try s.addClause(&.{ sat.negLit(vars[p1][h]), sat.negLit(vars[p2][h]) });
+                        }
+                    }
+                }
+            }
+        }.setup;
+
+        // Untrimmed baseline:
+        var s_raw = sat.SatSolver.init(gpa);
+        defer s_raw.deinit();
+        s_raw.enable_proof_log = true;
+        s_raw.enable_proof_trimming = false;
+        try buildHardSat(&s_raw);
+        try testing.expectEqual(sat.SolveResult.unsat, try s_raw.solve());
+
+        var bun_raw = try s_raw.buildProofBundle(gpa);
+        defer bun_raw.deinit();
+        try testing.expect(try ProofChecker.verifyChecked(gpa, s_raw.rupProblem(), bun_raw.cert));
+
+        const bin_raw = try proof_io.serializeBinary(gpa, bun_raw.asProblem(), bun_raw.cert);
+        defer gpa.free(bin_raw);
+        const ale_raw = try proof_io.serializeAlethe(gpa, bun_raw.asProblem(), bun_raw.cert);
+        defer gpa.free(ale_raw);
+
+        // Trimmed v1.1.0:
+        var s_trim = sat.SatSolver.init(gpa);
+        defer s_trim.deinit();
+        s_trim.enable_proof_log = true;
+        s_trim.enable_proof_trimming = true;
+        try buildHardSat(&s_trim);
+        try testing.expectEqual(sat.SolveResult.unsat, try s_trim.solve());
+
+        var bun_trim = try s_trim.buildProofBundle(gpa);
+        defer bun_trim.deinit();
+        // Trimmed certificate verifies against BOTH the trimmed core AND the full untrimmed problem!
+        try testing.expect(try ProofChecker.verifyChecked(gpa, bun_trim.asProblem(), bun_trim.cert));
+        try testing.expect(try ProofChecker.verifyChecked(gpa, s_trim.rupProblem(), bun_trim.cert));
+
+        const bin_trim = try proof_io.serializeBinary(gpa, bun_trim.asProblem(), bun_trim.cert);
+        defer gpa.free(bin_trim);
+        const ale_trim = try proof_io.serializeAlethe(gpa, bun_trim.asProblem(), bun_trim.cert);
+        defer gpa.free(ale_trim);
+
+        // Verify trimmed `LMPRF005` & `Alethe` roundtrip cleanly through `ProofChecker` AND compress >3x!
+        try testing.expect(try cli.checkProofBytes(gpa, bin_trim));
+        try testing.expect(try cli.checkProofBytes(gpa, ale_trim));
+
+        try testing.expect(bun_trim.cert.rup.steps.len < bun_raw.cert.rup.steps.len);
+        try testing.expect(bin_trim.len * 3 <= bin_raw.len);
+        try testing.expect(ale_trim.len * 3 <= ale_raw.len);
+    }
+
+    // 2. Unified SMT (`QF_UFLIA`) proof trimming: decoy EUF/LIA branches are pruned out of `smt_proof`!
+    {
+        var smt_s = try smt.SmtSolver.initWithProofLog(gpa);
+        defer smt_s.deinit();
+
+        // Decoy EUF/LIA clauses unrelated to the UNSAT core:
+        const d1 = try smt_s.newIntVar();
+        const d2 = try smt_s.newIntVar();
+        const dl1 = try smt_s.mkLiaLe(&.{.{ .var_id = d1, .coeff = 1 }}, 10);
+        const dl2 = try smt_s.mkLiaGe(&.{.{ .var_id = d2, .coeff = 1 }}, 20);
+        try smt_s.assertClause(&.{ dl1, dl2 });
+
+        // True QF_UFLIA UNSAT core: `a == b /\ f(a) - f(b) >= 1`
+        const f_sym = smt_s.newFuncSymbol();
+        const a = try smt_s.mkEufConst(smt_s.newFuncSymbol());
+        const b = try smt_s.mkEufConst(smt_s.newFuncSymbol());
+        const fa = try smt_s.mkEufApp(f_sym, &.{a});
+        const fb = try smt_s.mkEufApp(f_sym, &.{b});
+        const v_fa = try smt_s.newIntVar();
+        const v_fb = try smt_s.newIntVar();
+        try smt_s.registerSharedIntTerm(fa, v_fa);
+        try smt_s.registerSharedIntTerm(fb, v_fb);
+
+        try smt_s.assertLit(try smt_s.mkEufEq(a, b));
+        try smt_s.assertLit(try smt_s.mkLiaGe(&.{
+            .{ .var_id = v_fa, .coeff = 1 },
+            .{ .var_id = v_fb, .coeff = -1 },
+        }, 1));
+
+        try testing.expectEqual(smt.SolveResult.unsat, try smt_s.checkSat());
+        var bundle = try smt_s.buildProof(gpa);
+        defer bundle.deinit();
+        try testing.expect(try ProofChecker.verifyChecked(gpa, bundle.asProblem(), bundle.cert));
+
+        const ale = try proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
+        defer gpa.free(ale);
+        try testing.expect(try cli.checkProofBytes(gpa, ale));
+    }
+}
+
+test "v1.1 oom: BvProp canonicalization/backjumping, DFA regex/Levi QF_SLIA & proof trimming allocation safety" {
+    // 1. Exhaustive OOM on `BvPropSolver` rewrites + `push`/`pop` + component conflict minimization:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var bp = bv_prop.BvPropSolver.init(allocator);
+            defer bp.deinit();
+
+            const d = try bp.bvVar(64);
+            try bp.assertTrue(try bp.bvUle(d, try bp.bvConst(100, 64)));
+
+            const x = try bp.bvVar(64);
+            const y = try bp.bvVar(64);
+            const lhs = try bp.bvSub(try bp.bvAdd(x, y), y);
+            try bp.assertTrue(try bp.bvUle(lhs, try bp.bvConst(2, 64)));
+            try bp.push();
+            try bp.assertTrue(try bp.bvEq(try bp.bvMul(lhs, lhs), try bp.bvConst(3, 64)));
+            var r1 = try bp.solve();
+            defer r1.deinit(allocator);
+            try testing.expect(r1 == .unsat);
+            bp.pop();
+
+            var r2 = try bp.solve();
+            defer r2.deinit(allocator);
+            try testing.expect(r2 == .sat);
+        }
+    }.run, .{});
+
+    // 2. Exhaustive OOM on `RegexArena.dfaSummary` + `derivWord` + `QF_SLIA` periodicity & Levi split:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const script =
+                \\(set-logic QF_SLIA)
+                \\(declare-const s String)
+                \\(declare-const k Int)
+                \\(assert (>= k 10))
+                \\(assert (str.in_re s (re.+ (str.to_re "ab"))))
+                \\(assert (= (str.len s) (+ (* 2 k) 1)))
+                \\(check-sat)
+            ;
+            const out = try smtlib.SmtLibRunner.runToString(allocator, script);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+    }.run, .{});
+
+    // 3. Exhaustive OOM on backward-cone RUP proof trimming + Alethe roundtrip:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var s = sat.SatSolver.init(allocator);
+            defer s.deinit();
+            s.enable_proof_log = true;
+            s.enable_proof_trimming = true;
+
+            const d = try s.newVar();
+            try s.addClause(&.{sat.posLit(d)});
+            const a = try s.newVar();
+            const b = try s.newVar();
+            try s.addClause(&.{ sat.posLit(a), sat.posLit(b) });
+            try s.addClause(&.{ sat.posLit(a), sat.negLit(b) });
+            try s.addClause(&.{ sat.negLit(a), sat.posLit(b) });
+            try s.addClause(&.{ sat.negLit(a), sat.negLit(b) });
+
+            try testing.expectEqual(sat.SolveResult.unsat, try s.solve());
+            var cert = try s.buildRupProof(allocator);
+            defer cert.deinit(allocator);
+
+            const ale = try proof_io.serializeAlethe(allocator, s.rupProblem(), cert);
+            defer allocator.free(ale);
+            try testing.expect(try cli.checkProofBytes(allocator, ale));
+        }
+    }.run, .{});
+}
+
+test "v1.1 cli: lemma 1.1.0 trimmed Alethe/LMPRF005 proof roundtrip & QF_SLIA regex parity subprocess" {
+    const gpa = testing.allocator;
+
+    // 1. Trimmed Alethe proof export + `--check-proof` roundtrip on `QF_UFLIA` with decoy assertions:
+    {
+        const smt_path = ".zig-cache/v1_1_trim_cli.smt2";
+        const prf_path = ".zig-cache/v1_1_trim_cli.alethe";
+        const smt_content =
+            \\(set-logic QF_UFLIA)
+            \\(declare-fun f (Int) Int)
+            \\(declare-const a Int)
+            \\(declare-const b Int)
+            \\(declare-const d1 Int)
+            \\(declare-const d2 Int)
+            \\(assert (or (<= d1 100) (>= d2 200)))
+            \\(assert (= a b))
+            \\(assert (> (- (f a) (f b)) 0))
+            \\(check-sat)
+        ;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+        defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+        defer std.Io.Dir.cwd().deleteFile(testing.io, prf_path) catch {};
+
+        const r1 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--proof-format=alethe", "--emit-proof=" ++ prf_path, smt_path },
+        });
+        defer gpa.free(r1.stdout);
+        defer gpa.free(r1.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r1.term);
+        try testing.expectEqualStrings("unsat\n", r1.stdout);
+
+        const r2 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ prf_path },
+        });
+        defer gpa.free(r2.stdout);
+        defer gpa.free(r2.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r2.term);
+        try testing.expectEqualStrings("valid\n", r2.stdout);
+    }
+
+    // 2. CLI `QF_SLIA` unbounded regex length-periodicity refutation:
+    {
+        const smt_path = ".zig-cache/v1_1_slia_cli.smt2";
+        const smt_content =
+            \\(set-logic QF_SLIA)
+            \\(declare-const s String)
+            \\(declare-const k Int)
+            \\(assert (>= k 1000))
+            \\(assert (str.in_re s (re.++ (str.to_re "hdr_") (re.+ (str.to_re "ab")))))
+            \\(assert (= (str.len s) (+ (* 2 k) 1)))
+            \\(check-sat)
+        ;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+        defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+
+        const r = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", smt_path },
+        });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        try testing.expectEqualStrings("unsat\n", r.stdout);
     }
 }

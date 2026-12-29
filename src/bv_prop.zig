@@ -1112,14 +1112,20 @@ pub const BvPropSolver = struct {
         decisions: u64 = 0,
         conflicts: u64 = 0,
         learned_lemmas: u64 = 0,
+        backjumps: u64 = 0,
+        rewrites_applied: u64 = 0,
         sls_steps: u64 = 0,
     };
 
     allocator: Allocator,
+    enable_rewrites: bool = true,
+    enable_backjumping: bool = true,
     nodes: std.ArrayList(PropNode) = .empty,
     intern: std.AutoHashMapUnmanaged(u128, NodeId) = .empty,
     var_nodes: std.ArrayList(NodeId) = .empty,
     assertions: std.ArrayList(NodeId) = .empty,
+    scope_assertion_marks: std.ArrayList(usize) = .empty,
+    scope_lemma_marks: std.ArrayList(usize) = .empty,
 
     domains: std.ArrayList(BvAbsVal) = .empty,
     trail_nodes: std.ArrayList(NodeId) = .empty,
@@ -1138,12 +1144,45 @@ pub const BvPropSolver = struct {
         self.intern.deinit(self.allocator);
         self.var_nodes.deinit(self.allocator);
         self.assertions.deinit(self.allocator);
+        self.scope_assertion_marks.deinit(self.allocator);
+        self.scope_lemma_marks.deinit(self.allocator);
         self.domains.deinit(self.allocator);
         self.trail_nodes.deinit(self.allocator);
         self.trail_prev.deinit(self.allocator);
         self.level_marks.deinit(self.allocator);
         for (self.learned_lemmas.items) |lm| self.allocator.free(lm.lits);
         self.learned_lemmas.deinit(self.allocator);
+    }
+
+    pub fn scopeDepth(self: *const BvPropSolver) usize {
+        return self.scope_assertion_marks.items.len;
+    }
+
+    pub fn push(self: *BvPropSolver) Allocator.Error!void {
+        self.backtrackToLevel(0);
+        try self.scope_assertion_marks.append(self.allocator, self.assertions.items.len);
+        errdefer _ = self.scope_assertion_marks.pop();
+        try self.scope_lemma_marks.append(self.allocator, self.learned_lemmas.items.len);
+    }
+
+    pub fn pop(self: *BvPropSolver) void {
+        self.backtrackToLevel(0);
+        const amark = self.scope_assertion_marks.pop() orelse return;
+        const lmark = self.scope_lemma_marks.pop().?;
+        self.assertions.shrinkRetainingCapacity(amark);
+        for (self.learned_lemmas.items[lmark..]) |lm| self.allocator.free(lm.lits);
+        self.learned_lemmas.shrinkRetainingCapacity(lmark);
+        self.resetRootDomains();
+    }
+
+    pub fn resetRootDomains(self: *BvPropSolver) void {
+        self.backtrackToLevel(0);
+        for (self.nodes.items, 0..) |nd, nidx| {
+            self.domains.items[nidx] = if (nd.op == .const_)
+                BvAbsVal.constant(nd.width, nd.imm)
+            else
+                BvAbsVal.top(nd.width);
+        }
     }
 
     fn validateWidth(width: u8) BvPropError!void {
@@ -1158,6 +1197,59 @@ pub const BvPropSolver = struct {
         return self.domains.items[id];
     }
 
+    inline fn constValOf(self: *const BvPropSolver, id: NodeId) ?u128 {
+        const nd = self.nodes.items[id];
+        return if (nd.op == .const_) (nd.imm & widthMask128(nd.width)) else null;
+    }
+
+    inline fn pow2Shift128(v: u128) ?u8 {
+        if (v == 0 or (v & (v - 1)) != 0) return null;
+        return @intCast(@ctz(v));
+    }
+
+    /// Conservative structural known-zero bitmask (`1` where bit is structurally guaranteed `0`).
+    fn structuralZeroMask(self: *const BvPropSolver, id: NodeId, depth: u8) u128 {
+        const nd = self.nodes.items[id];
+        const m = widthMask128(nd.width);
+        if (depth >= 4) return 0;
+        return switch (nd.op) {
+            .const_ => (~nd.imm) & m,
+            .zext => (~widthMask128(self.widthOf(nd.a))) & m,
+            .and_ => (self.structuralZeroMask(nd.a, depth + 1) | self.structuralZeroMask(nd.b, depth + 1)) & m,
+            .or_, .xor => (self.structuralZeroMask(nd.a, depth + 1) & self.structuralZeroMask(nd.b, depth + 1)) & m,
+            .shl => if (self.constValOf(nd.b)) |sh|
+                if (sh >= nd.width) m else ((self.structuralZeroMask(nd.a, depth + 1) << @intCast(sh)) | lowMaskBelow(@intCast(sh))) & m
+            else
+                0,
+            .lshr => if (self.constValOf(nd.b)) |sh|
+                if (sh >= nd.width) m else ((self.structuralZeroMask(nd.a, depth + 1) >> @intCast(sh)) | (~(m >> @intCast(sh)))) & m
+            else
+                0,
+            .concat => blk: {
+                const wl = self.widthOf(nd.b);
+                break :blk ((self.structuralZeroMask(nd.a, depth + 1) << @intCast(wl)) | self.structuralZeroMask(nd.b, depth + 1)) & m;
+            },
+            else => 0,
+        };
+    }
+
+    fn isComplementNode(self: *const BvPropSolver, x: NodeId, y: NodeId) bool {
+        const nx = self.nodes.items[x];
+        const ny = self.nodes.items[y];
+        return (nx.op == .not_ and nx.a == y) or (ny.op == .not_ and ny.a == x);
+    }
+
+    fn isCheapSliceable(self: *const BvPropSolver, id: NodeId) bool {
+        return switch (self.nodes.items[id].op) {
+            .const_, .concat, .zext, .extract => true,
+            .shl, .lshr => |op| blk: {
+                _ = op;
+                break :blk self.constValOf(self.nodes.items[id].b) != null;
+            },
+            else => false,
+        };
+    }
+
     fn mkNode(self: *BvPropSolver, node: PropNode) Allocator.Error!NodeId {
         if (node.op != .var_) {
             var h: u128 = (@as(u128, @intFromEnum(node.op)) << 120) |
@@ -1166,12 +1258,10 @@ pub const BvPropSolver = struct {
                 (@as(u128, node.b) << 48) |
                 (@as(u128, node.c) << 16);
             h ^= node.imm *% 0x9e3779b97f4a7c15_f39cc0605cedc835;
-            if (node.op != .const_) {
-                if (self.intern.get(h)) |existing| {
-                    const e = self.nodes.items[existing];
-                    if (e.op == node.op and e.width == node.width and e.a == node.a and e.b == node.b and e.c == node.c and e.imm == node.imm) {
-                        return existing;
-                    }
+            if (self.intern.get(h)) |existing| {
+                const e = self.nodes.items[existing];
+                if (e.op == node.op and e.width == node.width and e.a == node.a and e.b == node.b and e.c == node.c and e.imm == node.imm) {
+                    return existing;
                 }
             }
             const id: NodeId = @intCast(self.nodes.items.len);
@@ -1183,9 +1273,7 @@ pub const BvPropSolver = struct {
             errdefer _ = self.nodes.pop();
             try self.domains.append(self.allocator, init_abs);
             errdefer _ = self.domains.pop();
-            if (node.op != .const_) {
-                try self.intern.put(self.allocator, h, id);
-            }
+            try self.intern.put(self.allocator, h, id);
             return id;
         }
         const id: NodeId = @intCast(self.nodes.items.len);
@@ -1216,6 +1304,35 @@ pub const BvPropSolver = struct {
         const na = self.nodes.items[a];
         if (na.op == .const_) return self.bvConst(~na.imm, na.width);
         if (na.op == .not_) return na.a;
+        if (self.enable_rewrites and na.width == 1) {
+            switch (na.op) {
+                .eq => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvNe(na.a, na.b);
+                },
+                .ne => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.a, na.b);
+                },
+                .ult => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvUle(na.b, na.a);
+                },
+                .ule => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvUlt(na.b, na.a);
+                },
+                .slt => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvSle(na.b, na.a);
+                },
+                .sle => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvSlt(na.b, na.a);
+                },
+                else => {},
+            }
+        }
         return self.mkNode(.{ .op = .not_, .width = na.width, .a = a });
     }
 
@@ -1223,6 +1340,10 @@ pub const BvPropSolver = struct {
         const na = self.nodes.items[a];
         if (na.op == .const_) return self.bvConst(0 -% na.imm, na.width);
         if (na.op == .neg) return na.a;
+        if (self.enable_rewrites and na.op == .sub) {
+            self.stats.rewrites_applied += 1;
+            return self.bvSub(na.b, na.a);
+        }
         return self.mkNode(.{ .op = .neg, .width = na.width, .a = a });
     }
 
@@ -1232,62 +1353,632 @@ pub const BvPropSolver = struct {
         return wa;
     }
 
-    pub fn bvAnd(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        const w = try self.checkSameWidth(a, b);
-        if (a == b) return a;
+    pub fn bvAnd(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (a_in == b_in) return a_in;
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .and_, .width = w, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(ca & cb, w);
+            }
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(0, w);
+            }
+            if (cb == m) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            const kz_a = self.structuralZeroMask(a, 0);
+            if ((kz_a & cb) == cb) {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(0, w);
+            }
+            if ((kz_a | cb) == m) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .and_) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAnd(na.a, try self.bvConst(c1 & cb, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAnd(na.b, try self.bvConst(c1 & cb, w));
+                }
+            }
+        }
+
+        if (self.isComplementNode(a, b)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvConst(0, w);
+        }
+
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if (na.op == .and_ and (na.a == b or na.b == b)) {
+            self.stats.rewrites_applied += 1;
+            return a;
+        }
+        if (nb.op == .and_ and (nb.a == a or nb.b == a)) {
+            self.stats.rewrites_applied += 1;
+            return b;
+        }
+        if (na.op == .or_ and (na.a == b or na.b == b)) {
+            self.stats.rewrites_applied += 1;
+            return b;
+        }
+        if (nb.op == .or_ and (nb.a == a or nb.b == a)) {
+            self.stats.rewrites_applied += 1;
+            return a;
+        }
+        // Dual Shannon absorption: `(x | y) & (x | ~y) -> x`:
+        if (na.op == .or_ and nb.op == .or_) {
+            if (na.a == nb.a and self.isComplementNode(na.b, nb.b)) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+            if (na.a == nb.b and self.isComplementNode(na.b, nb.a)) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+            if (na.b == nb.a and self.isComplementNode(na.a, nb.b)) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+            if (na.b == nb.b and self.isComplementNode(na.a, nb.a)) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+        }
         return self.mkNode(.{ .op = .and_, .width = w, .a = @min(a, b), .b = @max(a, b) });
     }
 
-    pub fn bvOr(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        const w = try self.checkSameWidth(a, b);
-        if (a == b) return a;
+    pub fn bvOr(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (a_in == b_in) return a_in;
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .or_, .width = w, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(ca | cb, w);
+            }
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            if (cb == m) {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(m, w);
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .or_) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvOr(na.a, try self.bvConst(c1 | cb, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvOr(na.b, try self.bvConst(c1 | cb, w));
+                }
+            }
+        }
+
+        if (self.isComplementNode(a, b)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvConst(m, w);
+        }
+
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if (na.op == .or_ and (na.a == b or na.b == b)) {
+            self.stats.rewrites_applied += 1;
+            return a;
+        }
+        if (nb.op == .or_ and (nb.a == a or nb.b == a)) {
+            self.stats.rewrites_applied += 1;
+            return b;
+        }
+        if (na.op == .and_ and (na.a == b or na.b == b)) {
+            self.stats.rewrites_applied += 1;
+            return b;
+        }
+        if (nb.op == .and_ and (nb.a == a or nb.b == a)) {
+            self.stats.rewrites_applied += 1;
+            return a;
+        }
+        // Shannon complement factoring: `(x & y) | (x & ~y) -> x`:
+        if (na.op == .and_ and nb.op == .and_) {
+            if (na.a == nb.a and self.isComplementNode(na.b, nb.b)) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+            if (na.a == nb.b and self.isComplementNode(na.b, nb.a)) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+            if (na.b == nb.a and self.isComplementNode(na.a, nb.b)) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+            if (na.b == nb.b and self.isComplementNode(na.a, nb.a)) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+        }
         return self.mkNode(.{ .op = .or_, .width = w, .a = @min(a, b), .b = @max(a, b) });
     }
 
-    pub fn bvXor(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        const w = try self.checkSameWidth(a, b);
-        if (a == b) return self.bvConst(0, w);
+    pub fn bvXor(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (a_in == b_in) return self.bvConst(0, w);
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .xor, .width = w, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(ca ^ cb, w);
+            }
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            if (cb == m) {
+                self.stats.rewrites_applied += 1;
+                return self.bvNot(a);
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .xor) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.a, try self.bvConst(c1 ^ cb, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvXor(na.b, try self.bvConst(c1 ^ cb, w));
+                }
+            }
+        }
+        if (self.isComplementNode(a, b)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvConst(m, w);
+        }
+        const na = self.nodes.items[a];
+        if (na.op == .xor) {
+            if (na.a == b) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+            if (na.b == b) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+        }
+        const nb = self.nodes.items[b];
+        if (nb.op == .xor) {
+            if (nb.a == a) {
+                self.stats.rewrites_applied += 1;
+                return nb.b;
+            }
+            if (nb.b == a) {
+                self.stats.rewrites_applied += 1;
+                return nb.a;
+            }
+        }
         return self.mkNode(.{ .op = .xor, .width = w, .a = @min(a, b), .b = @max(a, b) });
     }
 
-    pub fn bvAdd(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        const w = try self.checkSameWidth(a, b);
+    pub fn bvAdd(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .add, .width = w, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst((ca +% cb) & m, w);
+            }
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .add) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAdd(na.a, try self.bvConst((c1 +% cb) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAdd(na.b, try self.bvConst((c1 +% cb) & m, w));
+                }
+            } else if (na.op == .sub) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAdd(na.a, try self.bvConst((cb -% c1) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvSub(try self.bvConst((c1 +% cb) & m, w), na.b);
+                }
+            }
+        }
+
+        if (a == b) {
+            self.stats.rewrites_applied += 1;
+            return self.bvShl(a, try self.bvConst(1, w));
+        }
+
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if (na.op == .sub and na.b == b) {
+            self.stats.rewrites_applied += 1;
+            return na.a;
+        }
+        if (nb.op == .sub and nb.b == a) {
+            self.stats.rewrites_applied += 1;
+            return nb.a;
+        }
+        if (na.op == .neg) {
+            self.stats.rewrites_applied += 1;
+            return self.bvSub(b, na.a);
+        }
+        if (nb.op == .neg) {
+            self.stats.rewrites_applied += 1;
+            return self.bvSub(a, nb.a);
+        }
         return self.mkNode(.{ .op = .add, .width = w, .a = @min(a, b), .b = @max(a, b) });
     }
 
     pub fn bvSub(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(0, w);
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .sub, .width = w, .a = a, .b = b });
+        }
+
+        const m = widthMask128(w);
+        if (self.constValOf(a)) |ca| {
+            if (self.constValOf(b)) |cb| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst((ca -% cb) & m, w);
+            }
+            if (ca == 0) {
+                self.stats.rewrites_applied += 1;
+                return self.bvNeg(b);
+            }
+        }
+        if (self.constValOf(b)) |cb| {
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .add) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAdd(na.a, try self.bvConst((c1 -% cb) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAdd(na.b, try self.bvConst((c1 -% cb) & m, w));
+                }
+            } else if (na.op == .sub) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvSub(na.a, try self.bvConst((c1 +% cb) & m, w));
+                }
+            }
+        }
+
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if (na.op == .add) {
+            if (na.a == b) {
+                self.stats.rewrites_applied += 1;
+                return na.b;
+            }
+            if (na.b == b) {
+                self.stats.rewrites_applied += 1;
+                return na.a;
+            }
+        }
+        if (na.op == .sub and na.a == b) {
+            self.stats.rewrites_applied += 1;
+            return self.bvNeg(na.b);
+        }
+        if (nb.op == .neg) {
+            self.stats.rewrites_applied += 1;
+            return self.bvAdd(a, nb.a);
+        }
+        if (nb.op == .sub and nb.a == a) {
+            self.stats.rewrites_applied += 1;
+            return nb.b;
+        }
+        if (nb.op == .add) {
+            if (nb.a == a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvNeg(nb.b);
+            }
+            if (nb.b == a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvNeg(nb.a);
+            }
+        }
+        // `(x + z) - (y + z) -> x - y`:
+        if (na.op == .add and nb.op == .add) {
+            if (na.a == nb.a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvSub(na.b, nb.b);
+            }
+            if (na.a == nb.b) {
+                self.stats.rewrites_applied += 1;
+                return self.bvSub(na.b, nb.a);
+            }
+            if (na.b == nb.a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvSub(na.a, nb.b);
+            }
+            if (na.b == nb.b) {
+                self.stats.rewrites_applied += 1;
+                return self.bvSub(na.a, nb.a);
+            }
+        }
         return self.mkNode(.{ .op = .sub, .width = w, .a = a, .b = b });
     }
 
-    pub fn bvMul(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        const w = try self.checkSameWidth(a, b);
+    pub fn bvMul(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .mul, .width = w, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst((ca *% cb) & m, w);
+            }
+            if (cb == 0) {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(0, w);
+            }
+            if (cb == 1) {
+                self.stats.rewrites_applied += 1;
+                return a;
+            }
+            if (cb == m) {
+                self.stats.rewrites_applied += 1;
+                return self.bvNeg(a);
+            }
+            if (pow2Shift128(cb)) |sh| {
+                self.stats.rewrites_applied += 1;
+                return self.bvShl(a, try self.bvConst(sh, w));
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .mul) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvMul(na.a, try self.bvConst((c1 *% cb) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvMul(na.b, try self.bvConst((c1 *% cb) & m, w));
+                }
+            }
+            // Note: keep odd `x * cb` as single invertible `.mul` when `a` is atomic so 2-adic Newton `invertMul`
+            // applies in 1 step, while distributing `(x + c1) * cb -> (x * cb) + (c1 * cb)` so affine offsets cancel!
+            if (na.op == .add) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    const mx = try self.bvMul(na.a, b);
+                    return self.bvAdd(mx, try self.bvConst((c1 *% cb) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    const mx = try self.bvMul(na.b, b);
+                    return self.bvAdd(mx, try self.bvConst((c1 *% cb) & m, w));
+                }
+            }
+        }
         return self.mkNode(.{ .op = .mul, .width = w, .a = @min(a, b), .b = @max(a, b) });
     }
 
     pub fn bvUdiv(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(b)) |cb| {
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(m, w);
+                }
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(ca / cb, w);
+                }
+                if (cb == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (pow2Shift128(cb)) |sh| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvLshr(a, try self.bvConst(sh, w));
+                }
+            }
+        }
         return self.mkNode(.{ .op = .udiv, .width = w, .a = a, .b = b });
     }
 
     pub fn bvUrem(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            if (self.constValOf(b)) |cb| {
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(ca % cb, w);
+                }
+                if (cb == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+                if (pow2Shift128(cb)) |sh| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvAnd(a, try self.bvConst(lowMaskBelow(sh), w));
+                }
+            }
+        }
         return self.mkNode(.{ .op = .urem, .width = w, .a = a, .b = b });
     }
 
     pub fn bvShl(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(b)) |sh| {
+                if (sh == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (sh >= w) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst((ca << @intCast(sh)) & m, w);
+                }
+                const na = self.nodes.items[a];
+                if (na.op == .shl) {
+                    if (self.constValOf(na.b)) |sh1| {
+                        self.stats.rewrites_applied += 1;
+                        if (sh1 + sh >= w) return self.bvConst(0, w);
+                        return self.bvShl(na.a, try self.bvConst(sh1 + sh, w));
+                    }
+                }
+                // `((x >>u k) << k) -> x & ~((1 << k) - 1)`:
+                if (na.op == .lshr) {
+                    if (self.constValOf(na.b)) |sh1| {
+                        if (sh1 == sh) {
+                            self.stats.rewrites_applied += 1;
+                            const hi_mask = m & ~lowMaskBelow(@intCast(sh));
+                            return self.bvAnd(na.a, try self.bvConst(hi_mask, w));
+                        }
+                    }
+                }
+            } else if (self.constValOf(a)) |ca| {
+                if (ca == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+            }
+        }
         return self.mkNode(.{ .op = .shl, .width = w, .a = a, .b = b });
     }
 
     pub fn bvLshr(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            if (self.constValOf(b)) |sh| {
+                if (sh == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (sh >= w) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(ca >> @intCast(sh), w);
+                }
+                const na = self.nodes.items[a];
+                if (na.op == .lshr) {
+                    if (self.constValOf(na.b)) |sh1| {
+                        self.stats.rewrites_applied += 1;
+                        if (sh1 + sh >= w) return self.bvConst(0, w);
+                        return self.bvLshr(na.a, try self.bvConst(sh1 + sh, w));
+                    }
+                }
+                // `((x << k) >>u k) -> x & ((1 << (w - k)) - 1)`:
+                if (na.op == .shl) {
+                    if (self.constValOf(na.b)) |sh1| {
+                        if (sh1 == sh) {
+                            self.stats.rewrites_applied += 1;
+                            const keep_w: u8 = w - @as(u8, @intCast(sh));
+                            return self.bvAnd(na.a, try self.bvConst(widthMask128(keep_w), w));
+                        }
+                    }
+                }
+            } else if (self.constValOf(a)) |ca| {
+                if (ca == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, w);
+                }
+            }
+        }
         return self.mkNode(.{ .op = .lshr, .width = w, .a = a, .b = b });
     }
 
     pub fn bvAshr(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         const w = try self.checkSameWidth(a, b);
+        if (self.enable_rewrites) {
+            if (self.constValOf(b)) |sh| {
+                if (sh == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return a;
+                }
+                if (self.constValOf(a)) |ca| {
+                    self.stats.rewrites_applied += 1;
+                    const sa = sext128(ca, w);
+                    const res_u = if (sh >= w)
+                        (if (sa < 0) widthMask128(w) else @as(u128, 0))
+                    else
+                        fromSigned128(sa >> @intCast(sh), w);
+                    return self.bvConst(res_u, w);
+                }
+            }
+        }
         return self.mkNode(.{ .op = .ashr, .width = w, .a = a, .b = b });
     }
 
@@ -1296,16 +1987,133 @@ pub const BvPropSolver = struct {
         const wl = self.widthOf(lo_part);
         const total: u16 = @as(u16, wh) + @as(u16, wl);
         if (total > 128) return error.InvalidWidth;
-        return self.mkNode(.{ .op = .concat, .width = @intCast(total), .a = hi_part, .b = lo_part });
+        const out_w: u8 = @intCast(total);
+        if (self.enable_rewrites) {
+            if (self.constValOf(hi_part)) |ch| {
+                if (self.constValOf(lo_part)) |cl| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst((ch << @intCast(wl)) | cl, out_w);
+                }
+                if (ch == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvZext(lo_part, wh);
+                }
+            }
+            const nh = self.nodes.items[hi_part];
+            const nl = self.nodes.items[lo_part];
+            // Adjacent slice fusion: `concat(extract(hi1, lo1, x), extract(hi2, lo2, x)) -> extract(hi1, lo2, x)`:
+            if (nh.op == .extract and nl.op == .extract and nh.a == nl.a) {
+                const hi1: u8 = @intCast(nh.c >> 8);
+                const lo1: u8 = @intCast(nh.c & 0xff);
+                const hi2: u8 = @intCast(nl.c >> 8);
+                const lo2: u8 = @intCast(nl.c & 0xff);
+                if (lo1 == hi2 + 1) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvExtract(nh.a, hi1, lo2);
+                }
+            }
+        }
+        return self.mkNode(.{ .op = .concat, .width = out_w, .a = hi_part, .b = lo_part });
     }
 
     pub fn bvExtract(self: *BvPropSolver, a: NodeId, hi: u8, lo: u8) BvPropError!NodeId {
         const wa = self.widthOf(a);
         if (hi < lo or hi >= wa) return error.InvalidExtractRange;
-        if (lo == 0 and hi + 1 == wa) return a;
+        const out_w: u8 = hi - lo + 1;
+        if (lo == 0 and out_w == wa) return a;
+
+        if (self.enable_rewrites) {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst((ca >> @intCast(lo)) & widthMask128(out_w), out_w);
+            }
+            const na = self.nodes.items[a];
+            switch (na.op) {
+                .extract => {
+                    const inner_lo: u8 = @intCast(na.c & 0xff);
+                    self.stats.rewrites_applied += 1;
+                    return self.bvExtract(na.a, inner_lo + hi, inner_lo + lo);
+                },
+                .zext => {
+                    const inner_w = self.widthOf(na.a);
+                    self.stats.rewrites_applied += 1;
+                    if (lo >= inner_w) return self.bvConst(0, out_w);
+                    if (hi < inner_w) return self.bvExtract(na.a, hi, lo);
+                    const low_slice = try self.bvExtract(na.a, inner_w - 1, lo);
+                    return self.bvZext(low_slice, hi + 1 - inner_w);
+                },
+                .concat => {
+                    const wl = self.widthOf(na.b);
+                    self.stats.rewrites_applied += 1;
+                    if (hi < wl) return self.bvExtract(na.b, hi, lo);
+                    if (lo >= wl) return self.bvExtract(na.a, hi - wl, lo - wl);
+                    const hi_s = try self.bvExtract(na.a, hi - wl, 0);
+                    const lo_s = try self.bvExtract(na.b, wl - 1, lo);
+                    return self.bvConcat(hi_s, lo_s);
+                },
+                .shl => {
+                    if (self.constValOf(na.b)) |sh_u| {
+                        const sh: u8 = @intCast(@min(@as(u128, wa), sh_u));
+                        self.stats.rewrites_applied += 1;
+                        if (hi < sh) return self.bvConst(0, out_w);
+                        if (lo >= sh) return self.bvExtract(na.a, hi - sh, lo - sh);
+                        const top_part = try self.bvExtract(na.a, hi - sh, 0);
+                        const z_low = try self.bvConst(0, sh - lo);
+                        return self.bvConcat(top_part, z_low);
+                    }
+                },
+                .lshr => {
+                    if (self.constValOf(na.b)) |sh_u| {
+                        if (sh_u >= wa or @as(u128, lo) + sh_u >= wa) {
+                            self.stats.rewrites_applied += 1;
+                            return self.bvConst(0, out_w);
+                        }
+                        const sh: u8 = @intCast(sh_u);
+                        self.stats.rewrites_applied += 1;
+                        if (@as(u16, hi) + sh < wa) {
+                            return self.bvExtract(na.a, hi + sh, lo + sh);
+                        }
+                        const valid = try self.bvExtract(na.a, wa - 1, lo + sh);
+                        return self.bvZext(valid, @intCast(@as(u16, hi) + sh + 1 - wa));
+                    }
+                },
+                .not_ => {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvNot(try self.bvExtract(na.a, hi, lo));
+                },
+                .and_, .or_, .xor => {
+                    if (self.isCheapSliceable(na.a) or self.isCheapSliceable(na.b)) {
+                        self.stats.rewrites_applied += 1;
+                        const sa = try self.bvExtract(na.a, hi, lo);
+                        const sb = try self.bvExtract(na.b, hi, lo);
+                        return switch (na.op) {
+                            .and_ => self.bvAnd(sa, sb),
+                            .or_ => self.bvOr(sa, sb),
+                            .xor => self.bvXor(sa, sb),
+                            else => unreachable,
+                        };
+                    }
+                },
+                .add, .sub, .mul => {
+                    if (lo == 0) {
+                        self.stats.rewrites_applied += 1;
+                        const sa = try self.bvExtract(na.a, hi, 0);
+                        const sb = try self.bvExtract(na.b, hi, 0);
+                        return switch (na.op) {
+                            .add => self.bvAdd(sa, sb),
+                            .sub => self.bvSub(sa, sb),
+                            .mul => self.bvMul(sa, sb),
+                            else => unreachable,
+                        };
+                    }
+                },
+                else => {},
+            }
+        }
+
         return self.mkNode(.{
             .op = .extract,
-            .width = hi - lo + 1,
+            .width = out_w,
             .a = a,
             .c = (@as(u32, hi) << 8) | @as(u32, lo),
         });
@@ -1315,44 +2123,210 @@ pub const BvPropSolver = struct {
         if (extra == 0) return a;
         const wa = self.widthOf(a);
         if (@as(u16, wa) + @as(u16, extra) > 128) return error.InvalidWidth;
-        return self.mkNode(.{ .op = .zext, .width = wa + extra, .a = a, .imm = extra });
+        const out_w = wa + extra;
+        if (self.enable_rewrites) {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(ca, out_w);
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .zext) {
+                self.stats.rewrites_applied += 1;
+                return self.bvZext(na.a, @as(u8, @intCast(na.imm)) + extra);
+            }
+        }
+        return self.mkNode(.{ .op = .zext, .width = out_w, .a = a, .imm = extra });
     }
 
     pub fn bvSext(self: *BvPropSolver, a: NodeId, extra: u8) BvPropError!NodeId {
         if (extra == 0) return a;
         const wa = self.widthOf(a);
         if (@as(u16, wa) + @as(u16, extra) > 128) return error.InvalidWidth;
-        return self.mkNode(.{ .op = .sext, .width = wa + extra, .a = a, .imm = extra });
+        const out_w = wa + extra;
+        if (self.enable_rewrites) {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(fromSigned128(sext128(ca, wa), out_w), out_w);
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .sext) {
+                self.stats.rewrites_applied += 1;
+                return self.bvSext(na.a, @as(u8, @intCast(na.imm)) + extra);
+            }
+        }
+        return self.mkNode(.{ .op = .sext, .width = out_w, .a = a, .imm = extra });
     }
 
     pub fn bvIte(self: *BvPropSolver, cond: NodeId, t_br: NodeId, f_br: NodeId) BvPropError!NodeId {
         if (self.widthOf(cond) != 1) return error.WidthMismatch;
         const w = try self.checkSameWidth(t_br, f_br);
         if (t_br == f_br) return t_br;
+        if (self.enable_rewrites) {
+            if (self.constValOf(cond)) |cc| {
+                self.stats.rewrites_applied += 1;
+                return if (cc == 1) t_br else f_br;
+            }
+        }
         return self.mkNode(.{ .op = .ite, .width = w, .a = cond, .b = t_br, .c = f_br });
     }
 
-    pub fn bvEq(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        _ = try self.checkSameWidth(a, b);
-        if (a == b) return self.bvConst(1, 1);
+    pub fn bvEq(self: *BvPropSolver, a_in: NodeId, b_in: NodeId) BvPropError!NodeId {
+        const w = try self.checkSameWidth(a_in, b_in);
+        if (a_in == b_in) return self.bvConst(1, 1);
+        if (!self.enable_rewrites) {
+            return self.mkNode(.{ .op = .eq, .width = 1, .a = @min(a_in, b_in), .b = @max(a_in, b_in) });
+        }
+
+        const m = widthMask128(w);
+        var a = a_in;
+        var b = b_in;
+        if (self.constValOf(a) != null and self.constValOf(b) == null) std.mem.swap(NodeId, &a, &b);
+
+        if (self.constValOf(b)) |cb| {
+            if (self.constValOf(a)) |ca| {
+                self.stats.rewrites_applied += 1;
+                return self.bvConst(if (ca == cb) 1 else 0, 1);
+            }
+            const na = self.nodes.items[a];
+            if (na.op == .add) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.a, try self.bvConst((cb -% c1) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.b, try self.bvConst((cb -% c1) & m, w));
+                }
+            } else if (na.op == .sub) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.a, try self.bvConst((cb +% c1) & m, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.b, try self.bvConst((c1 -% cb) & m, w));
+                }
+            } else if (na.op == .xor) {
+                if (self.constValOf(na.b)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.a, try self.bvConst(cb ^ c1, w));
+                }
+                if (self.constValOf(na.a)) |c1| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(na.b, try self.bvConst(cb ^ c1, w));
+                }
+            } else if (na.op == .zext) {
+                const iw = self.widthOf(na.a);
+                const im = widthMask128(iw);
+                self.stats.rewrites_applied += 1;
+                if ((cb & ~im) != 0) return self.bvConst(0, 1);
+                return self.bvEq(na.a, try self.bvConst(cb & im, iw));
+            }
+        }
+
+        if (self.isComplementNode(a, b)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvConst(0, 1);
+        }
+
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if ((na.op == .add and nb.op == .add) or (na.op == .xor and nb.op == .xor)) {
+            if (na.a == nb.a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvEq(na.b, nb.b);
+            }
+            if (na.a == nb.b) {
+                self.stats.rewrites_applied += 1;
+                return self.bvEq(na.b, nb.a);
+            }
+            if (na.b == nb.a) {
+                self.stats.rewrites_applied += 1;
+                return self.bvEq(na.a, nb.b);
+            }
+            if (na.b == nb.b) {
+                self.stats.rewrites_applied += 1;
+                return self.bvEq(na.a, nb.a);
+            }
+        }
+        if ((na.op == .not_ and nb.op == .not_) or (na.op == .neg and nb.op == .neg)) {
+            self.stats.rewrites_applied += 1;
+            return self.bvEq(na.a, nb.a);
+        }
         return self.mkNode(.{ .op = .eq, .width = 1, .a = @min(a, b), .b = @max(a, b) });
     }
 
     pub fn bvNe(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
         _ = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(0, 1);
+        if (self.enable_rewrites) {
+            const eq_n = try self.bvEq(a, b);
+            if (self.constValOf(eq_n)) |ce| {
+                return self.bvConst(ce ^ 1, 1);
+            }
+            const neq = self.nodes.items[eq_n];
+            if (neq.op == .eq and (neq.a != @min(a, b) or neq.b != @max(a, b))) {
+                return self.mkNode(.{ .op = .ne, .width = 1, .a = neq.a, .b = neq.b });
+            }
+        }
         return self.mkNode(.{ .op = .ne, .width = 1, .a = @min(a, b), .b = @max(a, b) });
     }
 
     pub fn bvUlt(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        _ = try self.checkSameWidth(a, b);
+        const w = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(0, 1);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(a)) |ca| {
+                if (self.constValOf(b)) |cb| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(if (ca < cb) 1 else 0, 1);
+                }
+                if (ca == m) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, 1);
+                }
+            }
+            if (self.constValOf(b)) |cb| {
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(0, 1);
+                }
+                if (cb == 1) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(a, try self.bvConst(0, w));
+                }
+            }
+        }
         return self.mkNode(.{ .op = .ult, .width = 1, .a = a, .b = b });
     }
 
     pub fn bvUle(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        _ = try self.checkSameWidth(a, b);
+        const w = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(1, 1);
+        if (self.enable_rewrites) {
+            const m = widthMask128(w);
+            if (self.constValOf(a)) |ca| {
+                if (self.constValOf(b)) |cb| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(if (ca <= cb) 1 else 0, 1);
+                }
+                if (ca == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(1, 1);
+                }
+            }
+            if (self.constValOf(b)) |cb| {
+                if (cb == m) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(1, 1);
+                }
+                if (cb == 0) {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvEq(a, try self.bvConst(0, w));
+                }
+            }
+        }
         return self.mkNode(.{ .op = .ule, .width = 1, .a = a, .b = b });
     }
 
@@ -1365,14 +2339,30 @@ pub const BvPropSolver = struct {
     }
 
     pub fn bvSlt(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        _ = try self.checkSameWidth(a, b);
+        const w = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(0, 1);
+        if (self.enable_rewrites) {
+            if (self.constValOf(a)) |ca| {
+                if (self.constValOf(b)) |cb| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(if (sext128(ca, w) < sext128(cb, w)) 1 else 0, 1);
+                }
+            }
+        }
         return self.mkNode(.{ .op = .slt, .width = 1, .a = a, .b = b });
     }
 
     pub fn bvSle(self: *BvPropSolver, a: NodeId, b: NodeId) BvPropError!NodeId {
-        _ = try self.checkSameWidth(a, b);
+        const w = try self.checkSameWidth(a, b);
         if (a == b) return self.bvConst(1, 1);
+        if (self.enable_rewrites) {
+            if (self.constValOf(a)) |ca| {
+                if (self.constValOf(b)) |cb| {
+                    self.stats.rewrites_applied += 1;
+                    return self.bvConst(if (sext128(ca, w) <= sext128(cb, w)) 1 else 0, 1);
+                }
+            }
+        }
         return self.mkNode(.{ .op = .sle, .width = 1, .a = a, .b = b });
     }
 
@@ -1439,12 +2429,16 @@ pub const BvPropSolver = struct {
     }
 
     fn evalForwardNode(self: *const BvPropSolver, id: NodeId) BvAbsVal {
+        return self.evalForwardNodeOnSlice(id, self.domains.items);
+    }
+
+    fn evalForwardNodeOnSlice(self: *const BvPropSolver, id: NodeId, doms: []const BvAbsVal) BvAbsVal {
         const nd = self.nodes.items[id];
-        const da = self.domains.items[nd.a];
-        const db = self.domains.items[nd.b];
+        const da = doms[nd.a];
+        const db = doms[nd.b];
         return switch (nd.op) {
             .const_ => BvAbsVal.constant(nd.width, nd.imm),
-            .var_ => self.domains.items[id],
+            .var_ => doms[id],
             .not_ => BvAbsVal.evalNot(da),
             .neg => BvAbsVal.evalNeg(da),
             .and_ => BvAbsVal.evalAnd(da, db),
@@ -1463,7 +2457,7 @@ pub const BvPropSolver = struct {
             .zext => BvAbsVal.evalZext(da, @intCast(nd.imm)),
             .sext => BvAbsVal.evalSext(da, @intCast(nd.imm)),
             .ite => blk: {
-                const dc = self.domains.items[nd.c];
+                const dc = doms[nd.c];
                 if (da.isConst()) |cv| break :blk if (cv == 1) db else dc;
                 if (db.empty) break :blk dc;
                 if (dc.empty) break :blk db;
@@ -2319,10 +3313,13 @@ pub const BvPropSolver = struct {
         return out;
     }
 
-    fn chooseBranchVar(self: *const BvPropSolver) ?NodeId {
+    fn chooseBranchVar(self: *const BvPropSolver, live_nodes: ?[]const bool) ?NodeId {
         var best_var: ?NodeId = null;
         var best_span: u128 = std.math.maxInt(u128);
         for (self.var_nodes.items) |vid| {
+            if (live_nodes) |lv| {
+                if (!lv[vid]) continue;
+            }
             const d = self.domains.items[vid];
             if (d.umin < d.umax) {
                 const span = d.umax - d.umin;
@@ -2335,19 +3332,244 @@ pub const BvPropSolver = struct {
         return best_var;
     }
 
-    fn recordConflictLemma(self: *BvPropSolver, active_decisions: []const DecisionBranch) Allocator.Error!void {
-        if (active_decisions.len == 0 or self.learned_lemmas.items.len >= 512) return;
-        const lits = try self.allocator.alloc(LearnedWordClause.Lit, active_decisions.len);
-        errdefer self.allocator.free(lits);
-        for (active_decisions, 0..) |br, idx| {
-            lits[idx] = .{
-                .node = br.node,
-                .forbid_lo = br.lo,
-                .forbid_hi = br.hi,
-            };
+    /// Computes the live assertion cone (`live_out`: excluding assertions already universally entailed `[1, 1]`
+    /// on the root domain box!) and connected components (`parent`) over live nodes!
+    fn buildLiveConeAndComponents(self: *const BvPropSolver, live_out: []bool) Allocator.Error![]u32 {
+        const n = self.nodes.items.len;
+        const parent = try self.allocator.alloc(u32, n);
+        errdefer self.allocator.free(parent);
+        for (0..n) |i| parent[i] = @intCast(i);
+
+        if (!self.enable_backjumping) {
+            @memset(live_out, true);
+            @memset(parent, 0);
+            return parent;
         }
-        try self.learned_lemmas.append(self.allocator, .{ .lits = lits });
-        self.stats.learned_lemmas += 1;
+
+        // Bottom-up box evaluation `box_abs` purely from root variable domains `D_root(vars)`!
+        const box_abs = try self.allocator.alloc(BvAbsVal, n);
+        defer self.allocator.free(box_abs);
+        for (0..n) |idx| {
+            const nid: NodeId = @intCast(idx);
+            box_abs[idx] = if (self.nodes.items[idx].op == .var_)
+                self.domains.items[idx]
+            else
+                self.evalForwardNodeOnSlice(nid, box_abs);
+        }
+
+        @memset(live_out, false);
+        var stack: std.ArrayList(NodeId) = .empty;
+        defer stack.deinit(self.allocator);
+
+        for (self.assertions.items) |aid| {
+            const fwd = box_abs[aid];
+            // Monotonicity of `BvAbsVal`: if bottom-up `box_abs[aid]` is `[1, 1]` across the entire
+            // root variable box, `aid` evaluates to `1` for EVERY concrete point inside the root box!
+            if (!fwd.empty and fwd.umin == 1 and fwd.umax == 1) continue;
+            if (!live_out[aid]) {
+                live_out[aid] = true;
+                try stack.append(self.allocator, aid);
+            }
+        }
+
+        while (stack.pop()) |uid| {
+            const nd = self.nodes.items[uid];
+            switch (nd.op) {
+                .const_, .var_ => {},
+                .not_, .neg, .extract, .zext, .sext => {
+                    if (!live_out[nd.a]) {
+                        live_out[nd.a] = true;
+                        try stack.append(self.allocator, nd.a);
+                    }
+                },
+                .ite => {
+                    for ([3]NodeId{ nd.a, nd.b, nd.c }) |ch| {
+                        if (!live_out[ch]) {
+                            live_out[ch] = true;
+                            try stack.append(self.allocator, ch);
+                        }
+                    }
+                },
+                else => {
+                    for ([2]NodeId{ nd.a, nd.b }) |ch| {
+                        if (!live_out[ch]) {
+                            live_out[ch] = true;
+                            try stack.append(self.allocator, ch);
+                        }
+                    }
+                },
+            }
+        }
+
+        const findRoot = struct {
+            fn find(p: []u32, x_in: u32) u32 {
+                var x = x_in;
+                while (p[x] != x) {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                return x;
+            }
+            fn unite(p: []u32, a: u32, b: u32) void {
+                const ra = find(p, a);
+                const rb = find(p, b);
+                if (ra != rb) p[rb] = ra;
+            }
+        };
+
+        for (self.nodes.items, 0..) |nd, idx| {
+            if (!live_out[idx]) continue;
+            const u: u32 = @intCast(idx);
+            switch (nd.op) {
+                .const_, .var_ => {},
+                .not_, .neg, .extract, .zext, .sext => findRoot.unite(parent, u, nd.a),
+                .ite => {
+                    findRoot.unite(parent, u, nd.a);
+                    findRoot.unite(parent, u, nd.b);
+                    findRoot.unite(parent, u, nd.c);
+                },
+                else => {
+                    findRoot.unite(parent, u, nd.a);
+                    findRoot.unite(parent, u, nd.b);
+                },
+            }
+        }
+        for (0..n) |i| _ = findRoot.find(parent, @intCast(i));
+        return parent;
+    }
+
+    /// Minimizes `active_decisions` into a small conflict core (`core_out`) and returns the highest
+    /// ancestor stack index `< active_decisions.len - 1` appearing in the minimized core (or `null` if unit!).
+    fn minimizeAndRecordConflict(
+        self: *BvPropSolver,
+        active_decisions: []const DecisionBranch,
+        comp_of: []const u32,
+    ) Allocator.Error!?usize {
+        if (active_decisions.len == 0) return null;
+        const last_idx = active_decisions.len - 1;
+        const last_br = active_decisions[last_idx];
+        const target_comp = comp_of[last_br.node];
+
+        var keep = try self.allocator.alloc(bool, active_decisions.len);
+        defer self.allocator.free(keep);
+        var kept_count: usize = 0;
+        for (active_decisions, 0..) |br, idx| {
+            if (idx == last_idx or comp_of[br.node] == target_comp) {
+                keep[idx] = true;
+                kept_count += 1;
+            } else {
+                keep[idx] = false;
+            }
+        }
+
+        // QuickXplain greedy elimination of irrelevant ancestor decisions when depth <= 16:
+        if (kept_count >= 2 and active_decisions.len <= 16) {
+            self.backtrackToLevel(0);
+            try self.pushDecisionLevel();
+            // Widen `last_br` to prefix `[0, hi]` or suffix `[lo, mask]` if it still conflicts,
+            // making the learned bound independent of intermediate tightenings on `last_br.node`!
+            var eff_last = last_br;
+            {
+                const w = self.widthOf(last_br.node);
+                const m = widthMask128(w);
+                if (last_br.lo > 0 and last_br.hi < m) {
+                    // Check if `[0, hi]` alone (with kept ancestors) still conflicts:
+                    self.backtrackToLevel(0);
+                    try self.pushDecisionLevel();
+                    var still_conf = false;
+                    for (active_decisions[0..last_idx], 0..) |br, k| {
+                        if (!keep[k]) continue;
+                        if (!(try self.tightenNode(br.node, BvAbsVal.fromUnsignedRange(self.widthOf(br.node), br.lo, br.hi)))) {
+                            still_conf = true;
+                            break;
+                        }
+                    }
+                    if (!still_conf) {
+                        still_conf = !((try self.tightenNode(last_br.node, BvAbsVal.fromUnsignedRange(w, 0, last_br.hi))) and
+                            (try self.propagateFixpoint(8)));
+                    }
+                    if (still_conf) eff_last.lo = 0;
+                }
+            }
+
+            var probe_idx: usize = 0;
+            while (probe_idx < last_idx) : (probe_idx += 1) {
+                if (!keep[probe_idx]) continue;
+                keep[probe_idx] = false;
+                self.backtrackToLevel(0);
+                try self.pushDecisionLevel();
+                var conflicted = false;
+                for (active_decisions[0..last_idx], 0..) |br, k| {
+                    if (!keep[k]) continue;
+                    if (!(try self.tightenNode(br.node, BvAbsVal.fromUnsignedRange(self.widthOf(br.node), br.lo, br.hi)))) {
+                        conflicted = true;
+                        break;
+                    }
+                }
+                if (!conflicted) {
+                    const lw = self.widthOf(eff_last.node);
+                    conflicted = !((try self.tightenNode(eff_last.node, BvAbsVal.fromUnsignedRange(lw, eff_last.lo, eff_last.hi))) and
+                        (try self.propagateFixpoint(8)));
+                }
+                if (!conflicted) {
+                    keep[probe_idx] = true; // Needed for conflict!
+                } else {
+                    kept_count -= 1;
+                }
+            }
+            self.backtrackToLevel(0);
+
+            if (self.learned_lemmas.items.len < 512) {
+                const lits = try self.allocator.alloc(LearnedWordClause.Lit, kept_count);
+                errdefer self.allocator.free(lits);
+                var out_i: usize = 0;
+                var max_anc: ?usize = null;
+                for (active_decisions, 0..) |br, idx| {
+                    if (!keep[idx]) continue;
+                    const use_br = if (idx == last_idx) eff_last else br;
+                    if (idx < last_idx) max_anc = idx;
+                    lits[out_i] = .{
+                        .node = use_br.node,
+                        .forbid_lo = use_br.lo,
+                        .forbid_hi = use_br.hi,
+                    };
+                    out_i += 1;
+                }
+                try self.learned_lemmas.append(self.allocator, .{ .lits = lits });
+                self.stats.learned_lemmas += 1;
+                return max_anc;
+            }
+        }
+
+        // Fast fallback using connected-component core `keep`:
+        var max_anc: ?usize = null;
+        for (0..last_idx) |idx| {
+            if (keep[idx]) max_anc = idx;
+        }
+        if (self.learned_lemmas.items.len < 512) {
+            const lits = try self.allocator.alloc(LearnedWordClause.Lit, kept_count);
+            errdefer self.allocator.free(lits);
+            var out_i: usize = 0;
+            for (active_decisions, 0..) |br, idx| {
+                if (!keep[idx]) continue;
+                lits[out_i] = .{
+                    .node = br.node,
+                    .forbid_lo = br.lo,
+                    .forbid_hi = br.hi,
+                };
+                out_i += 1;
+            }
+            try self.learned_lemmas.append(self.allocator, .{ .lits = lits });
+            self.stats.learned_lemmas += 1;
+        }
+        return max_anc;
+    }
+
+    pub fn solveAssuming(self: *BvPropSolver, assumptions: []const NodeId) BvPropError!BvPropResult {
+        try self.push();
+        defer self.pop();
+        for (assumptions) |pred| try self.assertTrue(pred);
+        return self.solve();
     }
 
     pub fn solve(self: *BvPropSolver) Allocator.Error!BvPropResult {
@@ -2379,10 +3601,17 @@ pub const BvPropSolver = struct {
             }
         }
 
+        const live_nodes = try self.allocator.alloc(bool, self.nodes.items.len);
+        defer self.allocator.free(live_nodes);
+        const comp_of = try self.buildLiveConeAndComponents(live_nodes);
+        defer self.allocator.free(comp_of);
+
         const Frame = struct {
             node: NodeId,
+            orig_lo: u128,
             mid: u128,
             orig_hi: u128,
+            left_max_anc: ?usize = null,
             tried_right: bool,
         };
         var stack: std.ArrayList(Frame) = .empty;
@@ -2391,9 +3620,26 @@ pub const BvPropSolver = struct {
         defer active_branches.deinit(self.allocator);
         defer self.backtrackToLevel(0);
 
+        const replayActiveStack = struct {
+            fn run(s: *BvPropSolver, branches: []const DecisionBranch) Allocator.Error!bool {
+                s.backtrackToLevel(0);
+                if (!(try s.propagateFixpoint(12))) return false;
+                for (branches) |br| {
+                    try s.pushDecisionLevel();
+                    const w = s.widthOf(br.node);
+                    if (!((try s.tightenNode(br.node, BvAbsVal.fromUnsignedRange(w, br.lo, br.hi))) and
+                        (try s.propagateFixpoint(8))))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }.run;
+
         var search_conflicts: u64 = 0;
         while (search_conflicts < max_conflicts) {
-            if (self.chooseBranchVar()) |bvar| {
+            if (self.chooseBranchVar(live_nodes)) |bvar| {
                 if (stack.items.len >= 48) {
                     if (self.tryPropWitness128(vals, 64, search_conflicts + 17)) {
                         return .{ .sat = try self.extractModelSlice(vals) };
@@ -2404,6 +3650,7 @@ pub const BvPropSolver = struct {
                 const mid = dom.umin + ((dom.umax - dom.umin) >> 1);
                 try stack.append(self.allocator, .{
                     .node = bvar,
+                    .orig_lo = dom.umin,
                     .mid = mid,
                     .orig_hi = dom.umax,
                     .tried_right = false,
@@ -2419,7 +3666,8 @@ pub const BvPropSolver = struct {
                 const ok = (try self.tightenNode(bvar, BvAbsVal.fromUnsignedRange(dom.width, dom.umin, mid))) and
                     (try self.propagateFixpoint(12));
                 if (ok) {
-                    if (self.tryPropWitness128(vals, 24, self.stats.decisions + 3)) {
+                    const br_sls = @min(@as(usize, 24), @max(@as(usize, 2), sls_budget / 16));
+                    if (self.tryPropWitness128(vals, br_sls, self.stats.decisions + 3)) {
                         return .{ .sat = try self.extractModelSlice(vals) };
                     }
                     continue;
@@ -2432,17 +3680,17 @@ pub const BvPropSolver = struct {
 
             self.stats.conflicts += 1;
             search_conflicts += 1;
-            try self.recordConflictLemma(active_branches.items);
+            var cur_anc = try self.minimizeAndRecordConflict(active_branches.items, comp_of);
 
             var backtracked = false;
             while (stack.items.len > 0) {
                 const top_idx = stack.items.len - 1;
                 const fr = stack.items[top_idx];
-                self.backtrackToLevel(top_idx);
                 _ = active_branches.pop();
 
                 if (!fr.tried_right) {
                     stack.items[top_idx].tried_right = true;
+                    stack.items[top_idx].left_max_anc = cur_anc;
                     const w = self.widthOf(fr.node);
                     const right_lo = fr.mid + 1;
                     try active_branches.append(self.allocator, .{
@@ -2450,13 +3698,11 @@ pub const BvPropSolver = struct {
                         .lo = right_lo,
                         .hi = fr.orig_hi,
                     });
-                    try self.pushDecisionLevel();
                     self.stats.decisions += 1;
 
-                    const ok_r = (try self.tightenNode(fr.node, BvAbsVal.fromUnsignedRange(w, right_lo, fr.orig_hi))) and
-                        (try self.propagateFixpoint(12));
-                    if (ok_r) {
-                        if (self.tryPropWitness128(vals, 24, self.stats.decisions + 99)) {
+                    if (try replayActiveStack(self, active_branches.items)) {
+                        const br_sls = @min(@as(usize, 24), @max(@as(usize, 2), sls_budget / 16));
+                        if (self.tryPropWitness128(vals, br_sls, self.stats.decisions + 99)) {
                             return .{ .sat = try self.extractModelSlice(vals) };
                         }
                         backtracked = true;
@@ -2464,7 +3710,56 @@ pub const BvPropSolver = struct {
                     } else {
                         self.stats.conflicts += 1;
                         search_conflicts += 1;
-                        try self.recordConflictLemma(active_branches.items);
+                        const right_anc = try self.minimizeAndRecordConflict(active_branches.items, comp_of);
+                        // Both `[orig_lo, mid]` and `[mid+1, orig_hi]` conflicted!
+                        // If `[orig_lo, orig_hi]` was unconstrained by intermediate levels (`orig_lo == 0` and `orig_hi == mask`),
+                        // we can non-chronologically backjump to `max(left_max_anc, right_anc)`!
+                        if (!self.enable_backjumping) {
+                            _ = active_branches.pop();
+                            _ = stack.pop();
+                            cur_anc = if (top_idx > 0) top_idx - 1 else null;
+                            continue;
+                        }
+                        const wm = widthMask128(w);
+                        const joint_anc: ?usize = if (fr.left_max_anc != null and right_anc != null)
+                            @max(fr.left_max_anc.?, right_anc.?)
+                        else
+                            (fr.left_max_anc orelse right_anc);
+                        if (fr.orig_lo == 0 and fr.orig_hi == wm) {
+                            _ = active_branches.pop();
+                            _ = stack.pop();
+                            if (joint_anc == null) {
+                                return .unsat;
+                            }
+                            while (stack.items.len > joint_anc.? + 1) {
+                                _ = stack.pop();
+                                _ = active_branches.pop();
+                                self.stats.backjumps += 1;
+                            }
+                            cur_anc = joint_anc;
+                            continue;
+                        } else {
+                            // Even when fr was tightened by root/same-component ancestors, any intermediate
+                            // frames from strictly disjoint connected components can be safely backjumped over!
+                            _ = active_branches.pop();
+                            _ = stack.pop();
+                            const fcomp = comp_of[fr.node];
+                            while (stack.items.len > (if (joint_anc) |ja| ja + 1 else 0) and
+                                comp_of[stack.items[stack.items.len - 1].node] != fcomp)
+                            {
+                                _ = stack.pop();
+                                _ = active_branches.pop();
+                                self.stats.backjumps += 1;
+                            }
+                            if (stack.items.len == 0 and joint_anc == null) {
+                                return .unsat;
+                            }
+                            cur_anc = if (stack.items.len > 0) stack.items.len - 1 else null;
+                            continue;
+                        }
+                        _ = active_branches.pop();
+                        _ = stack.pop();
+                        cur_anc = if (top_idx > 0) top_idx - 1 else null;
                     }
                 } else {
                     _ = stack.pop();

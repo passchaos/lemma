@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.0.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.1.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.0.0";
+pub const version_cstr: [:0]const u8 = "1.1.0";
 
 const empty_cstr: [:0]const u8 = "";
 

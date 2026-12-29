@@ -15,7 +15,7 @@ static void require_true(int cond, const char *msg) {
 int main(void) {
     /* 1. Version check (v1.0.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.0.0") == 0, "lemma_version == 1.0.0");
+    require_true(ver != NULL && strcmp(ver, "1.1.0") == 0, "lemma_version == 1.1.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);

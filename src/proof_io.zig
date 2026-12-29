@@ -1106,7 +1106,7 @@ pub fn serializeAlethe(allocator: Allocator, problem: proof.Problem, cert: proof
                 },
             };
 
-            const track_premises = (problem.clauses.len + r.steps.len) <= 1024;
+            const track_premises = (problem.clauses.len + r.steps.len) <= 4096;
             var active: std.ArrayList(ActiveAletheClause) = .empty;
             defer active.deinit(allocator);
             if (track_premises) {
@@ -1209,13 +1209,16 @@ pub fn serializeAlethe(allocator: Allocator, problem: proof.Problem, cert: proof
                 },
             };
 
+            const track_premises = (problem.clauses.len + s.steps.len) <= 2048;
             var active: std.ArrayList(ActiveAletheClause) = .empty;
             defer active.deinit(allocator);
-            for (problem.clauses, 0..) |c, idx| {
-                try active.append(allocator, .{
-                    .lits = c,
-                    .label = .{ .is_step = false, .id = @intCast(idx) },
-                });
+            if (track_premises) {
+                for (problem.clauses, 0..) |c, idx| {
+                    try active.append(allocator, .{
+                        .lits = c,
+                        .label = .{ .is_step = false, .id = @intCast(idx) },
+                    });
+                }
             }
 
             var bridge_storage: std.ArrayList([3]u32) = .empty;
@@ -1240,17 +1243,22 @@ pub fn serializeAlethe(allocator: Allocator, problem: proof.Problem, cert: proof
             var step_id: u32 = 0;
             for (s.steps) |st| switch (st) {
                 .rup_del => |del_lits| {
-                    for (active.items, 0..) |ac, idx| {
-                        if (std.mem.eql(u32, ac.lits, del_lits)) {
-                            _ = active.swapRemove(idx);
-                            break;
+                    if (track_premises) {
+                        for (active.items, 0..) |ac, idx| {
+                            if (std.mem.eql(u32, ac.lits, del_lits)) {
+                                _ = active.swapRemove(idx);
+                                break;
+                            }
                         }
                     }
                 },
                 .rup_add => |clause| {
-                    const visited_active = try allocator.alloc(bool, @max(1, active.items.len));
-                    defer allocator.free(visited_active);
-                    try collectRupPremises(allocator, active.items, clause, assigns, reason_idx, visited_var, visited_active, &premises);
+                    premises.clearRetainingCapacity();
+                    if (track_premises) {
+                        const visited_active = try allocator.alloc(bool, @max(1, active.items.len));
+                        defer allocator.free(visited_active);
+                        try collectRupPremises(allocator, active.items, clause, assigns, reason_idx, visited_var, visited_active, &premises);
+                    }
 
                     try appendFmt(allocator, &out, "(step t{d} ", .{step_id});
                     try formatAletheClauseBody(allocator, &out, clause, &euf_map, &lia_map);
@@ -1609,4 +1617,809 @@ pub fn deserializeAlethe(allocator: Allocator, text: []const u8) Error!OwnedProo
         .clauses = owned_clauses,
         .cert = .{ .rup = .{ .steps = owned_steps } },
     };
+}
+
+// ===========================================================================
+// Phase 11 (`v1.1.0`): 2-Watched-Literal Backward-Cone DRAT/RUP Proof Trimming
+// ===========================================================================
+
+const TrimClauseMeta = struct {
+    off: u32,
+    len: u32,
+    owner_step: u32, // `orig_owner` for `orig_clauses`, or `0 .. num_cand_steps - 1`
+    enabled: bool = true,
+};
+
+const orig_flag: u32 = 0x8000_0000;
+const reason_none: u32 = std.math.maxInt(u32);
+const reason_assump: u32 = std.math.maxInt(u32) - 1;
+
+const CandStepKind = enum(u8) {
+    rup_add,
+    theory_axiom,
+};
+
+const CandStepView = struct {
+    kind: CandStepKind,
+    raw_idx: usize,
+    rup_lits: []const u32 = &.{},
+};
+
+const BackwardRupTrimmer = struct {
+    allocator: Allocator,
+    lits_pool: std.ArrayList(u32) = .empty,
+    clauses: std.ArrayList(TrimClauseMeta) = .empty,
+    watches: []std.ArrayList(u32) = &.{},
+    unit_cids: std.ArrayList(u32) = .empty,
+    empty_cids: std.ArrayList(u32) = .empty,
+
+    assigns: []u8 = &.{}, // 0 = unassigned, 1 = pos true, 2 = neg true
+    reason_cid: []u32 = &.{},
+    trail: std.ArrayList(u32) = .empty,
+    visited_var: []bool = &.{},
+    used_assump: []bool = &.{},
+    bfs_queue: std.ArrayList(u32) = .empty,
+
+    fn init(allocator: Allocator, max_var: u32) Allocator.Error!BackwardRupTrimmer {
+        const n_vars = @as(usize, max_var) + 1;
+        const n_lits = n_vars * 2;
+
+        const watches = try allocator.alloc(std.ArrayList(u32), n_lits);
+        for (watches) |*wl| wl.* = .empty;
+        errdefer allocator.free(watches);
+
+        const assigns = try allocator.alloc(u8, n_vars);
+        errdefer allocator.free(assigns);
+        @memset(assigns, 0);
+
+        const reason_cid = try allocator.alloc(u32, n_vars);
+        errdefer allocator.free(reason_cid);
+        @memset(reason_cid, reason_none);
+
+        const visited_var = try allocator.alloc(bool, n_vars);
+        errdefer allocator.free(visited_var);
+        @memset(visited_var, false);
+
+        const used_assump = try allocator.alloc(bool, n_vars);
+        errdefer allocator.free(used_assump);
+        @memset(used_assump, false);
+
+        return .{
+            .allocator = allocator,
+            .watches = watches,
+            .assigns = assigns,
+            .reason_cid = reason_cid,
+            .visited_var = visited_var,
+            .used_assump = used_assump,
+        };
+    }
+
+    fn deinit(self: *BackwardRupTrimmer) void {
+        const a = self.allocator;
+        self.lits_pool.deinit(a);
+        self.clauses.deinit(a);
+        for (self.watches) |*wl| wl.deinit(a);
+        if (self.watches.len > 0) a.free(self.watches);
+        self.unit_cids.deinit(a);
+        self.empty_cids.deinit(a);
+        if (self.assigns.len > 0) a.free(self.assigns);
+        if (self.reason_cid.len > 0) a.free(self.reason_cid);
+        self.trail.deinit(a);
+        if (self.visited_var.len > 0) a.free(self.visited_var);
+        if (self.used_assump.len > 0) a.free(self.used_assump);
+        self.bfs_queue.deinit(a);
+    }
+
+    inline fn litVal(self: *const BackwardRupTrimmer, lit: u32) u8 {
+        const av = self.assigns[lit >> 1];
+        if (av == 0) return 0; // unassigned
+        const is_pos = (lit & 1) == 0;
+        return if ((av == 1) == is_pos) 1 else 2; // 1 = true, 2 = false
+    }
+
+    fn enqueueLit(self: *BackwardRupTrimmer, lit: u32, rcid: u32) Allocator.Error!void {
+        const v = lit >> 1;
+        self.assigns[v] = if ((lit & 1) == 0) 1 else 2;
+        self.reason_cid[v] = rcid;
+        try self.trail.append(self.allocator, lit);
+    }
+
+    fn resetTrail(self: *BackwardRupTrimmer) void {
+        for (self.trail.items) |lit| {
+            const v = lit >> 1;
+            self.assigns[v] = 0;
+            self.reason_cid[v] = reason_none;
+        }
+        self.trail.clearRetainingCapacity();
+    }
+
+    /// Deduplicates `raw_lits` and attaches to watch lists (`owner_step`).
+    /// Tautological clauses (`x \/ ~x`) are safely skipped.
+    fn addClause(self: *BackwardRupTrimmer, raw_lits: []const u32, owner_step: u32) Allocator.Error!void {
+        const start_off: u32 = @intCast(self.lits_pool.items.len);
+        errdefer self.lits_pool.shrinkRetainingCapacity(start_off);
+
+        for (raw_lits) |l| {
+            var dup = false;
+            for (self.lits_pool.items[start_off..]) |prev| {
+                if (prev == l) {
+                    dup = true;
+                    break;
+                }
+                if (prev == (l ^ 1)) {
+                    // Tautology: never falsified or unit-propagating.
+                    self.lits_pool.shrinkRetainingCapacity(start_off);
+                    return;
+                }
+            }
+            if (!dup) try self.lits_pool.append(self.allocator, l);
+        }
+
+        const cl_len: u32 = @intCast(self.lits_pool.items.len - start_off);
+        const cid: u32 = @intCast(self.clauses.items.len);
+        try self.clauses.append(self.allocator, .{
+            .off = start_off,
+            .len = cl_len,
+            .owner_step = owner_step,
+            .enabled = true,
+        });
+        errdefer _ = self.clauses.pop();
+
+        if (cl_len == 0) {
+            try self.empty_cids.append(self.allocator, cid);
+        } else if (cl_len == 1) {
+            try self.unit_cids.append(self.allocator, cid);
+        } else {
+            const l0 = self.lits_pool.items[start_off];
+            const l1 = self.lits_pool.items[start_off + 1];
+            try self.watches[l0].append(self.allocator, cid);
+            errdefer _ = self.watches[l0].pop();
+            try self.watches[l1].append(self.allocator, cid);
+        }
+    }
+
+    fn propagate(self: *BackwardRupTrimmer, qhead_in: usize) Allocator.Error!?u32 {
+        for (self.empty_cids.items) |ecid| {
+            if (self.clauses.items[ecid].enabled) return ecid;
+        }
+        var qhead = qhead_in;
+        while (qhead < self.trail.items.len) : (qhead += 1) {
+            const true_lit = self.trail.items[qhead];
+            const false_lit = true_lit ^ 1;
+            const wl = &self.watches[false_lit];
+            var wi: usize = 0;
+            watch_loop: while (wi < wl.items.len) {
+                const cid = wl.items[wi];
+                const meta = self.clauses.items[cid];
+                if (!meta.enabled) {
+                    // Permanently disabled on backward pass -> O(1) watch GC!
+                    _ = wl.swapRemove(wi);
+                    continue;
+                }
+                const cl = self.lits_pool.items[meta.off .. meta.off + meta.len];
+                if (cl[0] == false_lit) {
+                    cl[0] = cl[1];
+                    cl[1] = false_lit;
+                }
+                const first = cl[0];
+                if (self.litVal(first) == 1) {
+                    wi += 1;
+                    continue;
+                }
+                // Look for replacement watch in `cl[2..]`:
+                for (2..cl.len) |k| {
+                    const cand = cl[k];
+                    if (self.litVal(cand) != 2) {
+                        cl[1] = cand;
+                        cl[k] = false_lit;
+                        _ = wl.swapRemove(wi);
+                        try self.watches[cand].append(self.allocator, cid);
+                        continue :watch_loop;
+                    }
+                }
+                // All `cl[1..]` are false!
+                if (self.litVal(first) == 2) {
+                    return cid; // Conflict!
+                }
+                wi += 1;
+                try self.enqueueLit(first, cid);
+            }
+        }
+        return null;
+    }
+
+    fn enqueueActiveUnits(self: *BackwardRupTrimmer) Allocator.Error!?u32 {
+        // Enqueue original unit clauses first so `orig_clauses` take precedence over learned units!
+        for ([_]bool{ true, false }) |want_orig| {
+            for (self.unit_cids.items) |ucid| {
+                const meta = self.clauses.items[ucid];
+                if (!meta.enabled) continue;
+                if (((meta.owner_step & orig_flag) != 0) != want_orig) continue;
+                const ulit = self.lits_pool.items[meta.off];
+                const v = self.litVal(ulit);
+                if (v == 2) return ucid;
+                if (v == 0) try self.enqueueLit(ulit, ucid);
+            }
+        }
+        return self.propagate(0);
+    }
+
+    fn traceConflictFromCid(self: *BackwardRupTrimmer, conflict_cid: u32, needed: []bool, used_orig: ?[]bool) Allocator.Error!void {
+        self.bfs_queue.clearRetainingCapacity();
+        const cmeta = self.clauses.items[conflict_cid];
+        if ((cmeta.owner_step & orig_flag) == 0) {
+            needed[cmeta.owner_step] = true;
+        } else if (used_orig) |uo| {
+            const oidx = cmeta.owner_step & ~orig_flag;
+            if (oidx < uo.len) uo[oidx] = true;
+        }
+        for (self.lits_pool.items[cmeta.off .. cmeta.off + cmeta.len]) |l| {
+            const v = l >> 1;
+            if (!self.visited_var[v]) {
+                self.visited_var[v] = true;
+                try self.bfs_queue.append(self.allocator, v);
+            }
+        }
+        try self.drainBfs(needed, used_orig);
+    }
+
+    fn traceFromVar(self: *BackwardRupTrimmer, root_var: u32, needed: []bool, used_orig: ?[]bool) Allocator.Error!void {
+        self.bfs_queue.clearRetainingCapacity();
+        self.visited_var[root_var] = true;
+        try self.bfs_queue.append(self.allocator, root_var);
+        try self.drainBfs(needed, used_orig);
+    }
+
+    fn drainBfs(self: *BackwardRupTrimmer, needed: []bool, used_orig: ?[]bool) Allocator.Error!void {
+        var head: usize = 0;
+        while (head < self.bfs_queue.items.len) : (head += 1) {
+            const v = self.bfs_queue.items[head];
+            const rc = self.reason_cid[v];
+            if (rc == reason_assump) {
+                self.used_assump[v] = true;
+            } else if (rc != reason_none) {
+                const rmeta = self.clauses.items[rc];
+                if ((rmeta.owner_step & orig_flag) == 0) {
+                    needed[rmeta.owner_step] = true;
+                } else if (used_orig) |uo| {
+                    const oidx = rmeta.owner_step & ~orig_flag;
+                    if (oidx < uo.len) uo[oidx] = true;
+                }
+                for (self.lits_pool.items[rmeta.off .. rmeta.off + rmeta.len]) |rl| {
+                    const rv = rl >> 1;
+                    if (!self.visited_var[rv]) {
+                        self.visited_var[rv] = true;
+                        try self.bfs_queue.append(self.allocator, rv);
+                    }
+                }
+            }
+        }
+        for (self.bfs_queue.items) |v| self.visited_var[v] = false;
+    }
+};
+
+/// Trims a DRAT/RUP step sequence (`orig_clauses` + `raw_steps`) via 2-watched-literal backward-cone
+/// analysis (`drat-trim` style), optionally populating `used_orig_out` (`len == orig_clauses.len`)
+/// with the exact subset of original clauses participating in the conflict cone of `[]`.
+pub fn trimRupStepsEx(
+    allocator: Allocator,
+    orig_clauses: []const []const u32,
+    raw_steps: []const proof.RupStep,
+    used_orig_out: ?[]bool,
+) Allocator.Error![]proof.RupStep {
+    if (used_orig_out) |uo| @memset(uo, false);
+
+    var max_var: u32 = 0;
+    var empty_orig_idx: ?usize = null;
+    for (orig_clauses, 0..) |c, c_idx| {
+        if (c.len == 0 and empty_orig_idx == null) empty_orig_idx = c_idx;
+        for (c) |l| max_var = @max(max_var, l >> 1);
+    }
+    if (empty_orig_idx) |eidx| {
+        const out = try allocator.alloc(proof.RupStep, 1);
+        errdefer allocator.free(out);
+        out[0] = .{ .add = try allocator.alloc(u32, 0) };
+        if (used_orig_out) |uo| uo[eidx] = true;
+        return out;
+    }
+
+    var cands: std.ArrayList(CandStepView) = .empty;
+    defer cands.deinit(allocator);
+    var found_empty = false;
+    for (raw_steps, 0..) |st, idx| switch (st) {
+        .delete => {},
+        .add => |lits| {
+            for (lits) |l| max_var = @max(max_var, l >> 1);
+            try cands.append(allocator, .{ .kind = .rup_add, .raw_idx = idx, .rup_lits = lits });
+            if (lits.len == 0) {
+                found_empty = true;
+                break;
+            }
+        },
+    };
+    if (!found_empty or cands.items.len == 0) {
+        if (used_orig_out) |uo| @memset(uo, true);
+        return cloneRupStepsFallback(allocator, raw_steps);
+    }
+
+    var trimmer = try BackwardRupTrimmer.init(allocator, max_var);
+    defer trimmer.deinit();
+
+    for (orig_clauses, 0..) |c, o_idx| try trimmer.addClause(c, orig_flag | @as(u32, @intCast(o_idx)));
+    const n_cands = cands.items.len;
+    var step_first_cid = try allocator.alloc(u32, n_cands + 1);
+    defer allocator.free(step_first_cid);
+    for (cands.items, 0..) |cs, j| {
+        step_first_cid[j] = @intCast(trimmer.clauses.items.len);
+        if (j + 1 < n_cands) {
+            try trimmer.addClause(cs.rup_lits, @intCast(j));
+        }
+    }
+    step_first_cid[n_cands] = @intCast(trimmer.clauses.items.len);
+
+    const needed = try allocator.alloc(bool, n_cands);
+    defer allocator.free(needed);
+    @memset(needed, false);
+    needed[n_cands - 1] = true;
+
+    const shrunk = try allocator.alloc(?[]u32, n_cands);
+    @memset(shrunk, null);
+    defer {
+        for (shrunk) |opt_s| if (opt_s) |s| allocator.free(s);
+        allocator.free(shrunk);
+    }
+
+    var j: usize = n_cands;
+    while (j > 0) {
+        j -= 1;
+        for (step_first_cid[j]..step_first_cid[j + 1]) |cid| {
+            trimmer.clauses.items[cid].enabled = false;
+        }
+        if (!needed[j]) continue;
+
+        const raw_cl = cands.items[j].rup_lits;
+        trimmer.resetTrail();
+        if (try trimmer.enqueueActiveUnits()) |root_conf_cid| {
+            try trimmer.traceConflictFromCid(root_conf_cid, needed, used_orig_out);
+            shrunk[j] = try allocator.alloc(u32, 0);
+            continue;
+        }
+
+        var immediate_true_var: ?u32 = null;
+        var immediate_conflict_cid: ?u32 = null;
+        const prop_start = trimmer.trail.items.len;
+        for (raw_cl) |l| {
+            const neg_l = l ^ 1;
+            const v = trimmer.litVal(neg_l);
+            if (v == 2) {
+                immediate_true_var = l >> 1;
+                break;
+            }
+            if (v == 0) {
+                try trimmer.enqueueLit(neg_l, reason_assump);
+            }
+        }
+
+        if (immediate_true_var) |tv| {
+            try trimmer.traceFromVar(tv, needed, used_orig_out);
+            for (raw_cl) |l| {
+                if ((l >> 1) == tv) {
+                    shrunk[j] = try allocator.dupe(u32, &.{l});
+                    break;
+                }
+            }
+            continue;
+        }
+
+        immediate_conflict_cid = try trimmer.propagate(prop_start);
+        const conf_cid = immediate_conflict_cid orelse {
+            if (used_orig_out) |uo| @memset(uo, true);
+            return cloneRupStepsFallback(allocator, raw_steps);
+        };
+
+        for (raw_cl) |l| trimmer.used_assump[l >> 1] = false;
+        try trimmer.traceConflictFromCid(conf_cid, needed, used_orig_out);
+
+        var kept: std.ArrayList(u32) = .empty;
+        errdefer kept.deinit(allocator);
+        for (raw_cl) |l| {
+            if (trimmer.used_assump[l >> 1]) {
+                var dup = false;
+                for (kept.items) |prev| if (prev == l) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) try kept.append(allocator, l);
+            }
+            trimmer.used_assump[l >> 1] = false;
+        }
+        shrunk[j] = try kept.toOwnedSlice(allocator);
+    }
+
+    var out: std.ArrayList(proof.RupStep) = .empty;
+    errdefer {
+        for (out.items) |st| switch (st) {
+            .add, .delete => |l| allocator.free(l),
+        };
+        out.deinit(allocator);
+    }
+    for (0..n_cands) |idx| {
+        if (!needed[idx]) continue;
+        const owned_lits = shrunk[idx].?;
+        shrunk[idx] = null;
+        errdefer allocator.free(owned_lits);
+        const is_empty = owned_lits.len == 0;
+        try out.append(allocator, .{ .add = owned_lits });
+        if (is_empty) break;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn trimRupSteps(
+    allocator: Allocator,
+    orig_clauses: []const []const u32,
+    raw_steps: []const proof.RupStep,
+) Allocator.Error![]proof.RupStep {
+    return trimRupStepsEx(allocator, orig_clauses, raw_steps, null);
+}
+
+fn cloneRupStepsFallback(allocator: Allocator, raw_steps: []const proof.RupStep) Allocator.Error![]proof.RupStep {
+    const out = try allocator.alloc(proof.RupStep, raw_steps.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |st| switch (st) {
+            .add, .delete => |l| allocator.free(l),
+        };
+        allocator.free(out);
+    }
+    for (raw_steps, 0..) |st, i| {
+        out[i] = switch (st) {
+            .add => |l| .{ .add = try allocator.dupe(u32, l) },
+            .delete => |l| .{ .delete = try allocator.dupe(u32, l) },
+        };
+        built = i + 1;
+    }
+    return out;
+}
+
+/// Trims a unified CDCL(T) `SmtStep` proof (`orig_clauses` + `steps`) in-place by eliminating all
+/// `.rup_del` steps, unused `.rup_add` steps, and unused theory lemmas (`.euf_lemma`, `.lia_lemma`, `.no_bridge`)
+/// outside the backward RUP conflict cone of `[]`, while shrinking surviving `.rup_add` clauses.
+pub fn trimSmtStepsInPlaceEx(
+    allocator: Allocator,
+    orig_clauses: []const []const u32,
+    steps_inout: *[]proof.SmtStep,
+    used_orig_out: ?[]bool,
+) Allocator.Error!void {
+    if (used_orig_out) |uo| @memset(uo, true);
+    const raw_steps = steps_inout.*;
+    if (raw_steps.len == 0) return;
+
+    var max_var: u32 = 0;
+    var empty_orig_idx: ?usize = null;
+    for (orig_clauses, 0..) |c, c_idx| {
+        if (c.len == 0 and empty_orig_idx == null) empty_orig_idx = c_idx;
+        for (c) |l| max_var = @max(max_var, l >> 1);
+    }
+    if (empty_orig_idx) |eidx| {
+        const single = try allocator.alloc(proof.SmtStep, 1);
+        errdefer allocator.free(single);
+        single[0] = .{ .rup_add = try allocator.alloc(u32, 0) };
+        for (raw_steps) |*st| st.deinit(allocator);
+        allocator.free(raw_steps);
+        steps_inout.* = single;
+        if (used_orig_out) |uo| {
+            @memset(uo, false);
+            uo[eidx] = true;
+        }
+        return;
+    }
+
+    var cands: std.ArrayList(CandStepView) = .empty;
+    defer cands.deinit(allocator);
+    var found_empty = false;
+    for (raw_steps, 0..) |st, idx| switch (st) {
+        .rup_del => {},
+        .rup_add => |lits| {
+            for (lits) |l| max_var = @max(max_var, l >> 1);
+            try cands.append(allocator, .{ .kind = .rup_add, .raw_idx = idx, .rup_lits = lits });
+            if (lits.len == 0) {
+                found_empty = true;
+                break;
+            }
+        },
+        .euf_lemma => |el| {
+            for (el.clause) |l| max_var = @max(max_var, l >> 1);
+            try cands.append(allocator, .{ .kind = .theory_axiom, .raw_idx = idx });
+            if (el.clause.len == 0) {
+                found_empty = true;
+                break;
+            }
+        },
+        .lia_lemma => |ll| {
+            for (ll.clause) |l| max_var = @max(max_var, l >> 1);
+            try cands.append(allocator, .{ .kind = .theory_axiom, .raw_idx = idx });
+            if (ll.clause.len == 0) {
+                found_empty = true;
+                break;
+            }
+        },
+        .no_bridge => |nb| {
+            max_var = @max(max_var, @max(nb.eq_var, @max(nb.le_var, nb.ge_var)));
+            try cands.append(allocator, .{ .kind = .theory_axiom, .raw_idx = idx });
+        },
+    };
+    if (!found_empty or cands.items.len == 0) return;
+
+    var trimmer = try BackwardRupTrimmer.init(allocator, max_var);
+    defer trimmer.deinit();
+
+    for (orig_clauses, 0..) |c, o_idx| try trimmer.addClause(c, orig_flag | @as(u32, @intCast(o_idx)));
+    const n_cands = cands.items.len;
+    var step_first_cid = try allocator.alloc(u32, n_cands + 1);
+    defer allocator.free(step_first_cid);
+
+    for (cands.items, 0..) |cs, j| {
+        step_first_cid[j] = @intCast(trimmer.clauses.items.len);
+        if (j + 1 < n_cands) {
+            const st = raw_steps[cs.raw_idx];
+            switch (st) {
+                .rup_add => |lits| try trimmer.addClause(lits, @intCast(j)),
+                .euf_lemma => |el| try trimmer.addClause(el.clause, @intCast(j)),
+                .lia_lemma => |ll| try trimmer.addClause(ll.clause, @intCast(j)),
+                .no_bridge => |nb| {
+                    const c1 = [2]u32{ (nb.eq_var << 1) | 1, nb.le_var << 1 };
+                    const c2 = [2]u32{ (nb.eq_var << 1) | 1, nb.ge_var << 1 };
+                    const c3 = [3]u32{ nb.eq_var << 1, (nb.le_var << 1) | 1, (nb.ge_var << 1) | 1 };
+                    try trimmer.addClause(&c1, @intCast(j));
+                    try trimmer.addClause(&c2, @intCast(j));
+                    try trimmer.addClause(&c3, @intCast(j));
+                },
+                .rup_del => unreachable,
+            }
+        }
+    }
+    step_first_cid[n_cands] = @intCast(trimmer.clauses.items.len);
+
+    const needed = try allocator.alloc(bool, n_cands);
+    defer allocator.free(needed);
+    @memset(needed, false);
+    needed[n_cands - 1] = true;
+
+    const local_used_orig = try allocator.alloc(bool, orig_clauses.len);
+    defer allocator.free(local_used_orig);
+    @memset(local_used_orig, false);
+
+    const shrunk = try allocator.alloc(?[]u32, n_cands);
+    @memset(shrunk, null);
+    defer {
+        for (shrunk) |opt_s| if (opt_s) |s| allocator.free(s);
+        allocator.free(shrunk);
+    }
+
+    var j: usize = n_cands;
+    while (j > 0) {
+        j -= 1;
+        for (step_first_cid[j]..step_first_cid[j + 1]) |cid| {
+            trimmer.clauses.items[cid].enabled = false;
+        }
+        if (!needed[j]) continue;
+        if (cands.items[j].kind != .rup_add) continue;
+
+        const raw_cl = cands.items[j].rup_lits;
+        trimmer.resetTrail();
+        if (try trimmer.enqueueActiveUnits()) |root_conf_cid| {
+            try trimmer.traceConflictFromCid(root_conf_cid, needed, local_used_orig);
+            shrunk[j] = try allocator.alloc(u32, 0);
+            continue;
+        }
+
+        var immediate_true_var: ?u32 = null;
+        const prop_start = trimmer.trail.items.len;
+        for (raw_cl) |l| {
+            const neg_l = l ^ 1;
+            const v = trimmer.litVal(neg_l);
+            if (v == 2) {
+                immediate_true_var = l >> 1;
+                break;
+            }
+            if (v == 0) {
+                try trimmer.enqueueLit(neg_l, reason_assump);
+            }
+        }
+
+        if (immediate_true_var) |tv| {
+            try trimmer.traceFromVar(tv, needed, local_used_orig);
+            for (raw_cl) |l| {
+                if ((l >> 1) == tv) {
+                    shrunk[j] = try allocator.dupe(u32, &.{l});
+                    break;
+                }
+            }
+            continue;
+        }
+
+        const conf_cid = (try trimmer.propagate(prop_start)) orelse return;
+        for (raw_cl) |l| trimmer.used_assump[l >> 1] = false;
+        try trimmer.traceConflictFromCid(conf_cid, needed, local_used_orig);
+
+        var kept: std.ArrayList(u32) = .empty;
+        errdefer kept.deinit(allocator);
+        for (raw_cl) |l| {
+            if (trimmer.used_assump[l >> 1]) {
+                var dup = false;
+                for (kept.items) |prev| if (prev == l) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) try kept.append(allocator, l);
+            }
+            trimmer.used_assump[l >> 1] = false;
+        }
+        shrunk[j] = try kept.toOwnedSlice(allocator);
+    }
+
+    // Count surviving steps (stopping at the first empty clause!):
+    var keep_raw = try allocator.alloc(bool, raw_steps.len);
+    defer allocator.free(keep_raw);
+    @memset(keep_raw, false);
+
+    var out_count: usize = 0;
+    for (0..n_cands) |idx| {
+        if (!needed[idx]) continue;
+        const r_idx = cands.items[idx].raw_idx;
+        keep_raw[r_idx] = true;
+        out_count += 1;
+        if (cands.items[idx].kind == .rup_add) {
+            if (shrunk[idx].?.len == 0) break;
+        } else {
+            const st = raw_steps[r_idx];
+            if ((st == .euf_lemma and st.euf_lemma.clause.len == 0) or
+                (st == .lia_lemma and st.lia_lemma.clause.len == 0))
+            {
+                break;
+            }
+        }
+    }
+
+    const new_steps = try allocator.alloc(proof.SmtStep, out_count);
+    var out_pos: usize = 0;
+    for (0..n_cands) |idx| {
+        const r_idx = cands.items[idx].raw_idx;
+        if (!keep_raw[r_idx]) continue;
+        if (cands.items[idx].kind == .rup_add) {
+            allocator.free(raw_steps[r_idx].rup_add);
+            const s_lits = shrunk[idx].?;
+            shrunk[idx] = null;
+            new_steps[out_pos] = .{ .rup_add = s_lits };
+            out_pos += 1;
+            if (s_lits.len == 0) break;
+        } else {
+            new_steps[out_pos] = raw_steps[r_idx];
+            out_pos += 1;
+            const st = raw_steps[r_idx];
+            if ((st == .euf_lemma and st.euf_lemma.clause.len == 0) or
+                (st == .lia_lemma and st.lia_lemma.clause.len == 0))
+            {
+                break;
+            }
+        }
+    }
+
+    for (raw_steps, 0..) |*st, r_idx| {
+        if (!keep_raw[r_idx]) st.deinit(allocator);
+    }
+    allocator.free(raw_steps);
+    steps_inout.* = new_steps;
+    if (used_orig_out) |uo| @memcpy(uo, local_used_orig);
+}
+
+pub fn trimSmtStepsInPlace(
+    allocator: Allocator,
+    orig_clauses: []const []const u32,
+    steps_inout: *[]proof.SmtStep,
+) Allocator.Error!void {
+    return trimSmtStepsInPlaceEx(allocator, orig_clauses, steps_inout, null);
+}
+
+/// Compacts `clauses_inout` in-place to retain only entries with `used_orig[idx] == true`.
+pub fn pruneOwnedClausesInPlace(
+    allocator: Allocator,
+    clauses_inout: *[][]u32,
+    used_orig: []const bool,
+) Allocator.Error!void {
+    const old = clauses_inout.*;
+    if (old.len == 0) return;
+    var kept_n: usize = 0;
+    for (used_orig) |u| {
+        if (u) kept_n += 1;
+    }
+    if (kept_n == old.len) return;
+
+    const next: [][]u32 = if (kept_n == 0) &.{} else try allocator.alloc([]u32, kept_n);
+    var pos: usize = 0;
+    for (old, 0..) |cl, idx| {
+        if (used_orig[idx]) {
+            next[pos] = cl;
+            pos += 1;
+        } else {
+            allocator.free(cl);
+        }
+    }
+    allocator.free(old);
+    clauses_inout.* = next;
+}
+
+/// Trims an `OwnedProofBundle` (`SmtProof`) in-place: prunes dead steps/deletions, unused original CNF
+/// clauses, and unreferenced `smt_euf_atoms` / `smt_lia_atoms` dictionary entries!
+pub fn trimSmtBundleInPlace(bundle: *OwnedProofBundle) Allocator.Error!void {
+    if (bundle.cert != .smt or bundle.cert.smt.steps.len == 0) return;
+    const allocator = bundle.allocator;
+    const used_orig = try allocator.alloc(bool, bundle.clauses.len);
+    defer allocator.free(used_orig);
+
+    const orig_views: []const []const u32 = @ptrCast(bundle.clauses);
+    var mut_steps: []proof.SmtStep = @constCast(bundle.cert.smt.steps);
+    try trimSmtStepsInPlaceEx(allocator, orig_views, &mut_steps, used_orig);
+    bundle.cert.smt.steps = mut_steps;
+    try pruneOwnedClausesInPlace(allocator, &bundle.clauses, used_orig);
+
+    // Prune `smt_euf_atoms` & `smt_lia_atoms` whose `sat_var` never appears in surviving clauses/steps:
+    if (bundle.smt_euf_atoms.len > 0 or bundle.smt_lia_atoms.len > 0) {
+        var ref_vars: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer ref_vars.deinit(allocator);
+        for (bundle.clauses) |cl| {
+            for (cl) |l| try ref_vars.put(allocator, l >> 1, {});
+        }
+        for (bundle.cert.smt.steps) |st| switch (st) {
+            .rup_add, .rup_del => |lits| for (lits) |l| try ref_vars.put(allocator, l >> 1, {}),
+            .euf_lemma => |el| for (el.clause) |l| try ref_vars.put(allocator, l >> 1, {}),
+            .lia_lemma => |ll| for (ll.clause) |l| try ref_vars.put(allocator, l >> 1, {}),
+            .no_bridge => |nb| {
+                try ref_vars.put(allocator, nb.eq_var, {});
+                try ref_vars.put(allocator, nb.le_var, {});
+                try ref_vars.put(allocator, nb.ge_var, {});
+            },
+        };
+
+        if (bundle.smt_euf_atoms.len > 0) {
+            var keep_euf: usize = 0;
+            for (bundle.smt_euf_atoms) |ea| {
+                if (ref_vars.contains(ea.sat_var)) keep_euf += 1;
+            }
+            if (keep_euf < bundle.smt_euf_atoms.len) {
+                const new_euf: []proof.SmtEufAtom = if (keep_euf == 0) &.{} else try allocator.alloc(proof.SmtEufAtom, keep_euf);
+                var ep: usize = 0;
+                for (bundle.smt_euf_atoms) |ea| {
+                    if (ref_vars.contains(ea.sat_var)) {
+                        new_euf[ep] = ea;
+                        ep += 1;
+                    }
+                }
+                allocator.free(bundle.smt_euf_atoms);
+                bundle.smt_euf_atoms = new_euf;
+            }
+        }
+
+        if (bundle.smt_lia_atoms.len > 0) {
+            var keep_lia: usize = 0;
+            for (bundle.smt_lia_atoms) |la| {
+                if (ref_vars.contains(la.sat_var)) keep_lia += 1;
+            }
+            if (keep_lia < bundle.smt_lia_atoms.len) {
+                const new_lia: []proof.SmtLiaAtom = if (keep_lia == 0) &.{} else try allocator.alloc(proof.SmtLiaAtom, keep_lia);
+                var lp: usize = 0;
+                for (bundle.smt_lia_atoms) |la| {
+                    if (ref_vars.contains(la.sat_var)) {
+                        new_lia[lp] = la;
+                        lp += 1;
+                    } else {
+                        allocator.free(la.terms);
+                    }
+                }
+                allocator.free(bundle.smt_lia_atoms);
+                bundle.smt_lia_atoms = new_lia;
+            }
+        }
+    }
 }

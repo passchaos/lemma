@@ -309,8 +309,9 @@ pub const SatSolver = struct {
     next_inprocess_conflicts: u64 = 300,
     preprocessed_once: bool = false,
 
-    // Optional DRAT/RUP & unified SMT proof logging
+    // Optional DRAT/RUP & unified SMT proof logging + backward-cone RUP trimming (`v1.1.0`)
     enable_proof_log: bool = false,
+    enable_proof_trimming: bool = true,
     lock_orig_clauses: bool = false,
     orig_clauses_log: std.ArrayList([]Lit) = .empty,
     rup_steps: std.ArrayList(proof.RupStep) = .empty,
@@ -884,8 +885,8 @@ pub const SatSolver = struct {
         }
     }
 
-    /// Exports the recorded RUP/DRAT proof certificate (valid when `enable_proof_log == true` and UNSAT).
-    pub fn buildRupProof(self: *const SatSolver, allocator: Allocator) Allocator.Error!proof.ProofCertificate {
+    /// Exports the recorded RUP/DRAT proof certificate without backward-cone trimming.
+    pub fn buildRupProofUntrimmed(self: *const SatSolver, allocator: Allocator) Allocator.Error!proof.ProofCertificate {
         const steps = try allocator.alloc(proof.RupStep, self.rup_steps.items.len);
         var built: usize = 0;
         errdefer {
@@ -903,6 +904,70 @@ pub const SatSolver = struct {
             built = idx + 1;
         }
         return .{ .rup = .{ .steps = steps } };
+    }
+
+    /// Exports the recorded RUP/DRAT proof certificate (with `v1.1.0` backward-cone RUP trimming
+    /// enabled by default when `self.enable_proof_trimming == true`).
+    pub fn buildRupProof(self: *const SatSolver, allocator: Allocator) Allocator.Error!proof.ProofCertificate {
+        if (!self.enable_proof_trimming or self.rup_steps.items.len == 0) {
+            return self.buildRupProofUntrimmed(allocator);
+        }
+        const orig_views: []const []const u32 = @ptrCast(self.orig_clauses_log.items);
+        const trimmed = try @import("proof_io.zig").trimRupSteps(allocator, orig_views, self.rup_steps.items);
+        return .{ .rup = .{ .steps = trimmed } };
+    }
+
+    /// Builds a self-contained `OwnedProofBundle` (`clauses` + `cert`), pruning both unused original
+    /// CNF clauses and dead RUP steps/deletions when `self.enable_proof_trimming == true`!
+    pub fn buildProofBundle(self: *const SatSolver, allocator: Allocator) Allocator.Error!@import("proof_io.zig").OwnedProofBundle {
+        const pio = @import("proof_io.zig");
+        if (!self.enable_proof_trimming or self.rup_steps.items.len == 0) {
+            const orig_clauses = try allocator.alloc([]u32, self.orig_clauses_log.items.len);
+            var built_orig: usize = 0;
+            errdefer {
+                for (orig_clauses[0..built_orig]) |c| allocator.free(c);
+                allocator.free(orig_clauses);
+            }
+            for (self.orig_clauses_log.items, 0..) |cl, idx| {
+                orig_clauses[idx] = try allocator.dupe(u32, cl);
+                built_orig = idx + 1;
+            }
+            const cert = try self.buildRupProofUntrimmed(allocator);
+            return .{ .allocator = allocator, .clauses = orig_clauses, .cert = cert };
+        }
+
+        const orig_views: []const []const u32 = @ptrCast(self.orig_clauses_log.items);
+        const used_orig = try allocator.alloc(bool, orig_views.len);
+        defer allocator.free(used_orig);
+
+        const trimmed_steps = try pio.trimRupStepsEx(allocator, orig_views, self.rup_steps.items, used_orig);
+        errdefer {
+            for (trimmed_steps) |st| switch (st) {
+                .add, .delete => |l| allocator.free(l),
+            };
+            allocator.free(trimmed_steps);
+        }
+
+        var kept_n: usize = 0;
+        for (used_orig) |u| {
+            if (u) kept_n += 1;
+        }
+        const orig_clauses = try allocator.alloc([]u32, kept_n);
+        var built_orig: usize = 0;
+        errdefer {
+            for (orig_clauses[0..built_orig]) |c| allocator.free(c);
+            allocator.free(orig_clauses);
+        }
+        for (orig_views, 0..) |cl, idx| {
+            if (!used_orig[idx]) continue;
+            orig_clauses[built_orig] = try allocator.dupe(u32, cl);
+            built_orig += 1;
+        }
+        return .{
+            .allocator = allocator,
+            .clauses = orig_clauses,
+            .cert = .{ .rup = .{ .steps = trimmed_steps } },
+        };
     }
 
     /// Returns a `proof.Problem` view over original logged CNF clauses for `ProofChecker.verify`.

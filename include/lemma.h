@@ -1,5 +1,5 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI (`v1.0.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.1.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
  * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
  * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
@@ -40,7 +40,7 @@ typedef struct LemmaContext LemmaContext;
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string ("1.0.0"). */
+/* Returns static NUL-terminated library version string ("1.1.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */

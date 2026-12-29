@@ -97,6 +97,27 @@ pub const Aig = struct {
             }
         }
 
+        // 2-gate Shannon complement absorption (`~(x & y) & ~(x & ~y) -> ~x`, which folds `(x & y) | (x & ~y) -> x`
+        // and `(x | y) & (x | ~y) -> x` in O(1) without touching `mkXor` polarity!):
+        if (self.nodes.items[aigNode(a_in)] == .and_gate and self.nodes.items[aigNode(b_in)] == .and_gate) {
+            const ga = self.nodes.items[aigNode(a_in)].and_gate;
+            const gb = self.nodes.items[aigNode(b_in)].and_gate;
+            if (aigIsInv(a_in) and aigIsInv(b_in)) {
+                if (ga.lhs == gb.lhs and ga.rhs == aigNot(gb.rhs)) return aigNot(ga.lhs);
+                if (ga.lhs == gb.rhs and ga.rhs == aigNot(gb.lhs)) return aigNot(ga.lhs);
+                if (ga.rhs == gb.lhs and ga.lhs == aigNot(gb.rhs)) return aigNot(ga.rhs);
+                if (ga.rhs == gb.rhs and ga.lhs == aigNot(gb.lhs)) return aigNot(ga.rhs);
+            } else if (!aigIsInv(a_in) and !aigIsInv(b_in)) {
+                if ((ga.lhs == gb.lhs and ga.rhs == aigNot(gb.rhs)) or
+                    (ga.lhs == gb.rhs and ga.rhs == aigNot(gb.lhs)) or
+                    (ga.rhs == gb.lhs and ga.lhs == aigNot(gb.rhs)) or
+                    (ga.rhs == gb.rhs and ga.lhs == aigNot(gb.lhs)))
+                {
+                    return aig_false;
+                }
+            }
+        }
+
         const lhs = if (a_in < b_in) a_in else b_in;
         const rhs = if (a_in < b_in) b_in else a_in;
         const key: u64 = (@as(u64, lhs) << 32) | @as(u64, rhs);
@@ -301,6 +322,15 @@ pub const Aig = struct {
     }
 };
 
+pub const BvSymOp = enum(u8) {
+    none,
+    leaf,
+    add,
+    sub,
+    neg,
+    xor,
+};
+
 /// Fixed-width Bit-Vector value represented as `width` (`1..64`) AIG bit literals (LSB at index 0).
 pub const BvVal = struct {
     width: u8,
@@ -308,6 +338,8 @@ pub const BvVal = struct {
     /// Non-zero when equal to `base + affine_offset (mod 2^width)` for canonical input `affine_base_id`.
     affine_base_id: u32 = 0,
     affine_offset: u64 = 0,
+    /// Optional word-level symbolic provenance ID (`0` = untracked) for O(1) algebraic cancellation.
+    sym_id: u32 = 0,
 
     pub fn isConst(self: BvVal) ?u64 {
         var acc: u64 = 0;
@@ -348,10 +380,18 @@ fn powerOfTwoShift(val: u64) ?u8 {
 /// Fixed-Width Bit-Vector (`QF_BV`) Builder & Algebraic Simplifier backed by a structural AIG.
 /// Supports widths `1..64` (including `u8`, `u16`, `u32`, `u64`, FP16/BF16/FP8/NVFP4 bit-packing).
 pub const BvBuilder = struct {
+    const SymEntry = struct {
+        op: BvSymOp,
+        lhs: u32,
+        rhs: u32,
+        val: BvVal,
+    };
+
     allocator: Allocator,
     aig: Aig,
     vars: std.StringHashMapUnmanaged(BvVal) = .empty,
     var_names: std.ArrayList([]u8) = .empty,
+    sym_table: std.ArrayList(SymEntry) = .empty,
     next_affine_id: u32 = 1,
 
     pub fn init(allocator: Allocator) Allocator.Error!BvBuilder {
@@ -365,7 +405,36 @@ pub const BvBuilder = struct {
         self.vars.deinit(self.allocator);
         for (self.var_names.items) |name| self.allocator.free(name);
         self.var_names.deinit(self.allocator);
+        self.sym_table.deinit(self.allocator);
         self.aig.deinit();
+    }
+
+    fn ensureSymId(self: *BvBuilder, v: *BvVal) Allocator.Error!u32 {
+        if (v.sym_id != 0 and v.sym_id <= self.sym_table.items.len) return v.sym_id;
+        if (self.sym_table.items.len <= 256) {
+            for (self.sym_table.items, 0..) |entry, idx| {
+                if (BvVal.eqlBits(entry.val, v.*)) {
+                    const eid: u32 = @intCast(idx + 1);
+                    v.sym_id = eid;
+                    return eid;
+                }
+            }
+        }
+        const id: u32 = @intCast(self.sym_table.items.len + 1);
+        v.sym_id = id;
+        try self.sym_table.append(self.allocator, .{ .op = .leaf, .lhs = 0, .rhs = 0, .val = v.* });
+        return id;
+    }
+
+    fn recordSym(self: *BvBuilder, v: *BvVal, op: BvSymOp, lhs: u32, rhs: u32) Allocator.Error!void {
+        const id: u32 = @intCast(self.sym_table.items.len + 1);
+        v.sym_id = id;
+        try self.sym_table.append(self.allocator, .{ .op = op, .lhs = lhs, .rhs = rhs, .val = v.* });
+    }
+
+    fn getSym(self: *const BvBuilder, id: u32) ?SymEntry {
+        if (id == 0 or id > self.sym_table.items.len) return null;
+        return self.sym_table.items[id - 1];
     }
 
     pub fn bvConst(width: u8, val: u64) BvError!BvVal {
@@ -393,6 +462,7 @@ pub const BvBuilder = struct {
         while (bit < width) : (bit += 1) {
             out.bits[bit] = try self.aig.newInput();
         }
+        _ = try self.ensureSymId(&out);
         try self.var_names.append(self.allocator, copy);
         errdefer _ = self.var_names.pop();
         try self.vars.put(self.allocator, copy, out);
@@ -408,6 +478,7 @@ pub const BvBuilder = struct {
         while (bit < width) : (bit += 1) {
             out.bits[bit] = try self.aig.newInput();
         }
+        _ = try self.ensureSymId(&out);
         self.next_affine_id +%= 1;
         if (self.next_affine_id == 0) self.next_affine_id = 1;
         return out;
@@ -447,10 +518,28 @@ pub const BvBuilder = struct {
         return out;
     }
 
-    pub fn bvXor(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
-        if (a.width != b.width) return error.WidthMismatch;
+    pub fn bvXor(self: *BvBuilder, a_in: BvVal, b_in: BvVal) BvError!BvVal {
+        if (a_in.width != b_in.width) return error.WidthMismatch;
+        if (BvVal.eqlBits(a_in, b_in)) return bvConst(a_in.width, 0);
+        var a = a_in;
+        var b = b_in;
+        const sa = try self.ensureSymId(&a);
+        const sb = try self.ensureSymId(&b);
+        if (self.getSym(sa)) |ea| {
+            if (ea.op == .xor) {
+                if (ea.lhs == sb) return self.getSym(ea.rhs).?.val;
+                if (ea.rhs == sb) return self.getSym(ea.lhs).?.val;
+            }
+        }
+        if (self.getSym(sb)) |eb| {
+            if (eb.op == .xor) {
+                if (eb.lhs == sa) return self.getSym(eb.rhs).?.val;
+                if (eb.rhs == sa) return self.getSym(eb.lhs).?.val;
+            }
+        }
         var out: BvVal = .{ .width = a.width };
         for (0..a.width) |bit| out.bits[bit] = try self.aig.mkXor(a.bits[bit], b.bits[bit]);
+        try self.recordSym(&out, .xor, @min(sa, sb), @max(sa, sb));
         return out;
     }
 
@@ -519,71 +608,193 @@ pub const BvBuilder = struct {
         return .{ .sum = out, .cout = carry };
     }
 
-    pub fn bvAdd(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
-        if (a.width != b.width) return error.WidthMismatch;
-        const mask = widthMask(a.width);
+    pub fn bvAdd(self: *BvBuilder, a_in: BvVal, b_in: BvVal) BvError!BvVal {
+        if (a_in.width != b_in.width) return error.WidthMismatch;
+        const mask = widthMask(a_in.width);
+        if (a_in.isConst()) |ca| {
+            if (b_in.isConst()) |cb| return bvConst(a_in.width, ca +% cb);
+            if (ca == 0) return b_in;
+            if (b_in.affine_base_id != 0) {
+                if (self.getSym(b_in.sym_id)) |eb| {
+                    if (eb.op == .add) {
+                        const lv = self.getSym(eb.lhs).?.val;
+                        const rv = self.getSym(eb.rhs).?.val;
+                        if (lv.isConst()) |cl| return self.bvAdd(rv, try bvConst(a_in.width, (cl +% ca) & mask));
+                        if (rv.isConst()) |cr| return self.bvAdd(lv, try bvConst(a_in.width, (cr +% ca) & mask));
+                    }
+                }
+            }
+        }
+        if (b_in.isConst()) |cb| {
+            if (cb == 0) return a_in;
+            if (self.getSym(a_in.sym_id)) |ea| {
+                if (ea.op == .add) {
+                    const lv = self.getSym(ea.lhs).?.val;
+                    const rv = self.getSym(ea.rhs).?.val;
+                    if (lv.isConst()) |cl| return self.bvAdd(rv, try bvConst(a_in.width, (cl +% cb) & mask));
+                    if (rv.isConst()) |cr| return self.bvAdd(lv, try bvConst(a_in.width, (cr +% cb) & mask));
+                } else if (ea.op == .sub) {
+                    const lv = self.getSym(ea.lhs).?.val;
+                    const rv = self.getSym(ea.rhs).?.val;
+                    if (rv.isConst()) |cr| return self.bvAdd(lv, try bvConst(a_in.width, (cb -% cr) & mask));
+                }
+            }
+        }
+
+        var a = a_in;
+        var b = b_in;
+        const sa = try self.ensureSymId(&a);
+        const sb = try self.ensureSymId(&b);
+
+        // Word-level additive cancellation: `(x - y) + y -> x`, `y + (x - y) -> x`, `x + (-y) -> x - y`!
+        if (self.getSym(sa)) |ea| {
+            if (ea.op == .sub and ea.rhs == sb) return self.getSym(ea.lhs).?.val;
+            if (ea.op == .neg) {
+                if (ea.lhs == sb) return bvConst(a.width, 0);
+                return self.bvSub(b, self.getSym(ea.lhs).?.val);
+            }
+        }
+        if (self.getSym(sb)) |eb| {
+            if (eb.op == .sub and eb.rhs == sa) return self.getSym(eb.lhs).?.val;
+            if (eb.op == .neg) {
+                if (eb.lhs == sa) return bvConst(a.width, 0);
+                return self.bvSub(a, self.getSym(eb.lhs).?.val);
+            }
+        }
+
+        var out = (try self.addWithCarry(a, b, aig_false)).sum;
         if (a.isConst()) |ca| {
-            if (b.isConst()) |cb| return bvConst(a.width, ca +% cb);
-            if (ca == 0) return b;
-            var out = (try self.addWithCarry(a, b, aig_false)).sum;
             if (b.affine_base_id != 0) {
                 out.affine_base_id = b.affine_base_id;
                 out.affine_offset = (b.affine_offset +% ca) & mask;
             }
-            return out;
-        }
-        if (b.isConst()) |cb| {
-            if (cb == 0) return a;
-            var out = (try self.addWithCarry(a, b, aig_false)).sum;
+        } else if (b.isConst()) |cb| {
             if (a.affine_base_id != 0) {
                 out.affine_base_id = a.affine_base_id;
                 out.affine_offset = (a.affine_offset +% cb) & mask;
             }
-            return out;
         }
-        return (try self.addWithCarry(a, b, aig_false)).sum;
+        try self.recordSym(&out, .add, sa, sb);
+        return out;
     }
 
-    pub fn bvNeg(self: *BvBuilder, a: BvVal) BvError!BvVal {
-        if (a.isConst()) |ca| return bvConst(a.width, 0 -% ca);
+    pub fn bvNeg(self: *BvBuilder, a_in: BvVal) BvError!BvVal {
+        if (a_in.isConst()) |ca| return bvConst(a_in.width, 0 -% ca);
+        var a = a_in;
+        const sa = try self.ensureSymId(&a);
+        if (self.getSym(sa)) |ea| {
+            if (ea.op == .neg) return self.getSym(ea.lhs).?.val;
+            if (ea.op == .sub) return self.bvSub(self.getSym(ea.rhs).?.val, self.getSym(ea.lhs).?.val);
+        }
         const zero = try bvConst(a.width, 0);
-        return (try self.addWithCarry(self.bvNot(a), zero, aig_true)).sum;
+        var out = (try self.addWithCarry(self.bvNot(a), zero, aig_true)).sum;
+        try self.recordSym(&out, .neg, sa, 0);
+        return out;
     }
 
-    pub fn bvSub(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
-        if (a.width != b.width) return error.WidthMismatch;
-        const mask = widthMask(a.width);
-        if (BvVal.eqlBits(a, b)) return bvConst(a.width, 0);
-        if (a.affine_base_id != 0 and a.affine_base_id == b.affine_base_id) {
-            return bvConst(a.width, (a.affine_offset -% b.affine_offset) & mask);
+    pub fn bvSub(self: *BvBuilder, a_in: BvVal, b_in: BvVal) BvError!BvVal {
+        if (a_in.width != b_in.width) return error.WidthMismatch;
+        const mask = widthMask(a_in.width);
+        if (BvVal.eqlBits(a_in, b_in)) return bvConst(a_in.width, 0);
+        if (a_in.affine_base_id != 0 and a_in.affine_base_id == b_in.affine_base_id) {
+            return bvConst(a_in.width, (a_in.affine_offset -% b_in.affine_offset) & mask);
         }
-        if (a.isConst()) |ca| {
-            if (b.isConst()) |cb| return bvConst(a.width, ca -% cb);
+        if (a_in.isConst()) |ca| {
+            if (b_in.isConst()) |cb| return bvConst(a_in.width, ca -% cb);
+            if (ca == 0) return self.bvNeg(b_in);
         }
+        if (b_in.isConst()) |cb| {
+            if (cb == 0) return a_in;
+            if (self.getSym(a_in.sym_id)) |ea| {
+                if (ea.op == .add) {
+                    const lv = self.getSym(ea.lhs).?.val;
+                    const rv = self.getSym(ea.rhs).?.val;
+                    if (lv.isConst()) |cl| return self.bvAdd(rv, try bvConst(a_in.width, (cl -% cb) & mask));
+                    if (rv.isConst()) |cr| return self.bvAdd(lv, try bvConst(a_in.width, (cr -% cb) & mask));
+                } else if (ea.op == .sub) {
+                    const lv = self.getSym(ea.lhs).?.val;
+                    const rv = self.getSym(ea.rhs).?.val;
+                    if (rv.isConst()) |cr| return self.bvSub(lv, try bvConst(a_in.width, (cr +% cb) & mask));
+                }
+            }
+        }
+
+        var a = a_in;
+        var b = b_in;
+        const sa = try self.ensureSymId(&a);
+        const sb = try self.ensureSymId(&b);
+        if (sa == sb) return bvConst(a.width, 0);
+
+        // Word-level subtractive cancellation: `(x + y) - y -> x`, `(y + x) - y -> x`, `x - (x - y) -> y`,
+        // `x - (x + y) -> -y`, `(x + z) - (y + z) -> x - y`!
+        const ea_opt = self.getSym(sa);
+        const eb_opt = self.getSym(sb);
+        if (ea_opt) |ea| {
+            if (ea.op == .add) {
+                if (ea.lhs == sb) return self.getSym(ea.rhs).?.val;
+                if (ea.rhs == sb) return self.getSym(ea.lhs).?.val;
+            }
+            if (ea.op == .sub and ea.lhs == sb) {
+                return self.bvNeg(self.getSym(ea.rhs).?.val);
+            }
+        }
+        if (eb_opt) |eb| {
+            if (eb.op == .neg) return self.bvAdd(a, self.getSym(eb.lhs).?.val);
+            if (eb.op == .sub and eb.lhs == sa) return self.getSym(eb.rhs).?.val;
+            if (eb.op == .add) {
+                if (eb.lhs == sa) return self.bvNeg(self.getSym(eb.rhs).?.val);
+                if (eb.rhs == sa) return self.bvNeg(self.getSym(eb.lhs).?.val);
+            }
+        }
+        if (ea_opt != null and eb_opt != null and ea_opt.?.op == .add and eb_opt.?.op == .add) {
+            const ea = ea_opt.?;
+            const eb = eb_opt.?;
+            if (ea.lhs == eb.lhs) return self.bvSub(self.getSym(ea.rhs).?.val, self.getSym(eb.rhs).?.val);
+            if (ea.lhs == eb.rhs) return self.bvSub(self.getSym(ea.rhs).?.val, self.getSym(eb.lhs).?.val);
+            if (ea.rhs == eb.lhs) return self.bvSub(self.getSym(ea.lhs).?.val, self.getSym(eb.rhs).?.val);
+            if (ea.rhs == eb.rhs) return self.bvSub(self.getSym(ea.lhs).?.val, self.getSym(eb.lhs).?.val);
+        }
+
+        var out = (try self.addWithCarry(a, self.bvNot(b), aig_true)).sum;
         if (b.isConst()) |cb| {
-            if (cb == 0) return a;
-            var out = (try self.addWithCarry(a, self.bvNot(b), aig_true)).sum;
             if (a.affine_base_id != 0) {
                 out.affine_base_id = a.affine_base_id;
                 out.affine_offset = (a.affine_offset -% cb) & mask;
             }
-            return out;
         }
-        return (try self.addWithCarry(a, self.bvNot(b), aig_true)).sum;
+        try self.recordSym(&out, .sub, sa, sb);
+        return out;
     }
 
     pub fn bvMul(self: *BvBuilder, a: BvVal, b: BvVal) BvError!BvVal {
         if (a.width != b.width) return error.WidthMismatch;
-        if (a.isConst()) |ca| {
+        const mask = widthMask(a.width);
+        if (a.isConst()) |ca_raw| {
+            const ca = ca_raw & mask;
             if (b.isConst()) |cb| return bvConst(a.width, ca *% cb);
             if (ca == 0) return bvConst(a.width, 0);
             if (ca == 1) return b;
+            if (ca == mask) return self.bvNeg(b);
             if (powerOfTwoShift(ca)) |sh| return shiftLeftConst(b, sh);
+            if (ca > 2 and powerOfTwoShift(ca - 1) != null) {
+                return self.bvAdd(shiftLeftConst(b, powerOfTwoShift(ca - 1).?), b);
+            }
+            if (ca > 2 and ca < mask and powerOfTwoShift(ca + 1) != null) {
+                return self.bvSub(shiftLeftConst(b, powerOfTwoShift(ca + 1).?), b);
+            }
         }
-        if (b.isConst()) |cb| {
+        if (b.isConst()) |cb_raw| {
+            const cb = cb_raw & mask;
             if (cb == 0) return bvConst(a.width, 0);
             if (cb == 1) return a;
+            if (cb == mask) return self.bvNeg(a);
             if (powerOfTwoShift(cb)) |sh| return shiftLeftConst(a, sh);
+            if (cb > 2 and powerOfTwoShift(cb - 1) != null) {
+                return self.bvAdd(shiftLeftConst(a, powerOfTwoShift(cb - 1).?), a);
+            }
+            if (cb > 2 and cb < mask and powerOfTwoShift(cb + 1) != null) {
+                return self.bvSub(shiftLeftConst(a, powerOfTwoShift(cb + 1).?), a);
+            }
         }
 
         // Shift-and-add partial products (AIG auto-prunes constant-0 bits!).
@@ -752,6 +963,17 @@ pub const BvBuilder = struct {
         }
         if (a.isConst()) |ca| {
             if (b.isConst()) |cb| return if (ca == cb) aig_true else aig_false;
+        }
+        // Word-level additive/xor equality cancellation (`(x + z == y + z) -> (x == y)`):
+        if (self.getSym(a.sym_id)) |ea| {
+            if (self.getSym(b.sym_id)) |eb| {
+                if ((ea.op == .add and eb.op == .add) or (ea.op == .xor and eb.op == .xor)) {
+                    if (ea.lhs == eb.lhs) return self.bvEq(self.getSym(ea.rhs).?.val, self.getSym(eb.rhs).?.val);
+                    if (ea.lhs == eb.rhs) return self.bvEq(self.getSym(ea.rhs).?.val, self.getSym(eb.lhs).?.val);
+                    if (ea.rhs == eb.lhs) return self.bvEq(self.getSym(ea.lhs).?.val, self.getSym(eb.rhs).?.val);
+                    if (ea.rhs == eb.rhs) return self.bvEq(self.getSym(ea.lhs).?.val, self.getSym(eb.lhs).?.val);
+                }
+            }
         }
         var acc: AigLit = aig_true;
         for (0..a.width) |bit| {

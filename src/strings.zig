@@ -29,12 +29,23 @@ pub const LengthBounds = struct {
     max_len: ?u32,
 };
 
+pub const DfaSummary = struct {
+    exact_dfa: bool,
+    is_empty: bool,
+    min_len: u32,
+    max_len: ?u32,
+    period_gcd: u32,
+};
+
 pub const RegexArena = struct {
     allocator: Allocator,
+    enable_dfa_acceleration: bool = true,
     nodes: std.ArrayList(RegexNode) = .empty,
     intern: std.AutoHashMapUnmanaged(u64, RegexId) = .empty,
     deriv_cache: std.AutoHashMapUnmanaged(u64, RegexId) = .empty,
+    word8_deriv_cache: std.AutoHashMapUnmanaged(u128, RegexId) = .empty,
     reach_cache: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    summary_cache: std.AutoHashMapUnmanaged(RegexId, DfaSummary) = .empty,
 
     pub const id_none: RegexId = 0;
     pub const id_eps: RegexId = 1;
@@ -55,7 +66,9 @@ pub const RegexArena = struct {
         self.nodes.deinit(self.allocator);
         self.intern.deinit(self.allocator);
         self.deriv_cache.deinit(self.allocator);
+        self.word8_deriv_cache.deinit(self.allocator);
         self.reach_cache.deinit(self.allocator);
+        self.summary_cache.deinit(self.allocator);
     }
 
     fn hashNode(n: RegexNode) u64 {
@@ -157,6 +170,19 @@ pub const RegexArena = struct {
         if (a == id_none) return b;
         if (b == id_none) return a;
         if (a == id_all or b == id_all) return id_all;
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if ((na == .comp and na.comp == b) or (nb == .comp and nb.comp == a)) return id_all;
+        if (na == .union_ and (na.union_.a == b or na.union_.b == b)) return a;
+        if (nb == .union_ and (nb.union_.a == a or nb.union_.b == a)) return b;
+        if (na == .range and nb == .range) {
+            const ra = na.range;
+            const rb = nb.range;
+            if (@as(u16, ra.hi) + 1 >= rb.lo and @as(u16, rb.hi) + 1 >= ra.lo) {
+                return self.reRange(@min(ra.lo, rb.lo), @max(ra.hi, rb.hi));
+            }
+        }
+        if ((a == id_allchar and nb == .range) or (b == id_allchar and na == .range)) return id_allchar;
         if (a > b) std.mem.swap(RegexId, &a, &b);
         return self.internRaw(.{ .union_ = .{ .a = a, .b = b } });
     }
@@ -168,6 +194,18 @@ pub const RegexArena = struct {
         if (a == id_none or b == id_none) return id_none;
         if (a == id_all) return b;
         if (b == id_all) return a;
+        const na = self.nodes.items[a];
+        const nb = self.nodes.items[b];
+        if ((na == .comp and na.comp == b) or (nb == .comp and nb.comp == a)) return id_none;
+        if (na == .inter and (na.inter.a == b or na.inter.b == b)) return a;
+        if (nb == .inter and (nb.inter.a == a or nb.inter.b == a)) return b;
+        if (a == id_allchar and nb == .range) return b;
+        if (b == id_allchar and na == .range) return a;
+        if (na == .range and nb == .range) {
+            return self.reRange(@max(na.range.lo, nb.range.lo), @min(na.range.hi, nb.range.hi));
+        }
+        if ((a == id_eps and !self.nullable(b)) or (b == id_eps and !self.nullable(a))) return id_none;
+        if (a == id_eps or b == id_eps) return id_eps;
         if (a > b) std.mem.swap(RegexId, &a, &b);
         return self.internRaw(.{ .inter = .{ .a = a, .b = b } });
     }
@@ -177,6 +215,10 @@ pub const RegexArena = struct {
         if (a == id_all) return id_none;
         if (self.nodes.items[a] == .comp) return self.nodes.items[a].comp;
         return self.internRaw(.{ .comp = a });
+    }
+
+    pub fn reDiff(self: *RegexArena, a: RegexId, b: RegexId) Allocator.Error!RegexId {
+        return self.reInter(a, try self.reComp(b));
     }
 
     pub fn reStar(self: *RegexArena, a: RegexId) Allocator.Error!RegexId {
@@ -195,6 +237,25 @@ pub const RegexArena = struct {
         return self.reUnion(id_eps, a);
     }
 
+    pub fn rePower(self: *RegexArena, a: RegexId, count: u32) Allocator.Error!RegexId {
+        if (count == 0) return id_eps;
+        if (a == id_none or a == id_eps) return a;
+        var acc: RegexId = id_eps;
+        for (0..count) |_| {
+            acc = try self.reConcat(acc, a);
+        }
+        return acc;
+    }
+
+    pub fn reLoop(self: *RegexArena, a: RegexId, lo: u32, hi: u32) Allocator.Error!RegexId {
+        if (lo > hi) return id_none;
+        const prefix = try self.rePower(a, lo);
+        if (lo == hi) return prefix;
+        const opt_a = try self.reOpt(a);
+        const tail = try self.rePower(opt_a, hi - lo);
+        return self.reConcat(prefix, tail);
+    }
+
     /// Returns `true` iff the empty string `""` is in `L(r)`.
     pub fn nullable(self: *const RegexArena, r: RegexId) bool {
         return switch (self.nodes.items[r]) {
@@ -209,6 +270,10 @@ pub const RegexArena = struct {
 
     /// Memoized Brzozowski derivative `D_{ch}(r) = { w | ch · w in L(r) }`.
     pub fn deriv(self: *RegexArena, r: RegexId, ch: u8) Allocator.Error!RegexId {
+        if (r == id_none or r == id_eps) return id_none;
+        if (r == id_all) return id_all;
+        if (r == id_allchar) return id_eps;
+
         const key = (@as(u64, r) << 8) | @as(u64, ch);
         if (self.deriv_cache.get(key)) |cached| return cached;
 
@@ -237,18 +302,50 @@ pub const RegexArena = struct {
         return res;
     }
 
-    /// Exact membership test `s in L(r)` in `O(|s|)` memoized derivative steps!
-    pub fn matches(self: *RegexArena, r: RegexId, s: []const u8) Allocator.Error!bool {
-        var cur = r;
-        for (s) |ch| {
-            if (cur == id_none) return false;
-            if (cur == id_all) return true;
-            cur = try self.deriv(cur, ch);
+    /// Zero-collision 128-bit chunk-memoized Brzozowski word derivative `D_w(r)`!
+    /// Packs up to 8 bytes + length + `RegexId` into an injective `u128` key (`32 + 8 + 64 = 104` bits),
+    /// stepping long string literals in 8-byte O(1) jumps instead of byte-by-byte AST walks!
+    pub fn derivWord(self: *RegexArena, r_in: RegexId, bytes: []const u8) Allocator.Error!RegexId {
+        var cur = r_in;
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            if (cur == id_none or cur == id_all) return cur;
+            const rem = bytes.len - pos;
+            if (rem == 1 or !self.enable_dfa_acceleration) {
+                cur = try self.deriv(cur, bytes[pos]);
+                pos += 1;
+                continue;
+            }
+            const chunk_len: usize = @min(rem, 8);
+            var packed_bytes: u64 = 0;
+            for (bytes[pos .. pos + chunk_len], 0..) |b, k| {
+                packed_bytes |= @as(u64, b) << @intCast(k * 8);
+            }
+            const key: u128 = (@as(u128, cur) << 72) | (@as(u128, chunk_len) << 64) | @as(u128, packed_bytes);
+            if (self.word8_deriv_cache.get(key)) |cached| {
+                cur = cached;
+                pos += chunk_len;
+                continue;
+            }
+            var next_r = cur;
+            for (bytes[pos .. pos + chunk_len]) |ch| {
+                next_r = try self.deriv(next_r, ch);
+                if (next_r == id_none or next_r == id_all) break;
+            }
+            try self.word8_deriv_cache.put(self.allocator, key, next_r);
+            cur = next_r;
+            pos += chunk_len;
         }
-        return self.nullable(cur);
+        return cur;
     }
 
-    /// Conservative sound `[min_len, max_len]` bounds for `L(r)` (used to tighten `LiaSolver`!).
+    /// Exact membership test `s in L(r)` in chunk-memoized derivative steps!
+    pub fn matches(self: *RegexArena, r: RegexId, s: []const u8) Allocator.Error!bool {
+        const end_r = try self.derivWord(r, s);
+        return self.nullable(end_r);
+    }
+
+    /// Conservative syntactic `[min_len, max_len]` bounds for `L(r)`.
     pub fn lengthBounds(self: *const RegexArena, r: RegexId) LengthBounds {
         return switch (self.nodes.items[r]) {
             .none => .{ .min_len = 1, .max_len = 0 },
@@ -287,12 +384,54 @@ pub const RegexArena = struct {
         };
     }
 
+    /// Collects exact minterm split-point bytes partitioning `0x00..0xFF` for `r`.
+    /// Every interval `[b_i, b_{i+1})` has identical Brzozowski derivatives across all 256 bytes!
+    pub fn collectMintermReps(self: *const RegexArena, r: RegexId, out: *std.ArrayList(u8)) Allocator.Error!void {
+        var split: [256]bool = [_]bool{false} ** 256;
+        split[0] = true;
+
+        var stack: std.ArrayList(RegexId) = .empty;
+        defer stack.deinit(self.allocator);
+        var visited_nodes: std.AutoHashMapUnmanaged(RegexId, void) = .empty;
+        defer visited_nodes.deinit(self.allocator);
+
+        try stack.append(self.allocator, r);
+        while (stack.pop()) |cid| {
+            const gop = try visited_nodes.getOrPut(self.allocator, cid);
+            if (gop.found_existing) continue;
+            switch (self.nodes.items[cid]) {
+                .none, .eps, .all, .allchar => {},
+                .range => |rng| {
+                    split[rng.lo] = true;
+                    if (rng.hi < 255) split[rng.hi + 1] = true;
+                },
+                .concat => |p| {
+                    try stack.append(self.allocator, p.a);
+                    try stack.append(self.allocator, p.b);
+                },
+                .union_ => |p| {
+                    try stack.append(self.allocator, p.a);
+                    try stack.append(self.allocator, p.b);
+                },
+                .inter => |p| {
+                    try stack.append(self.allocator, p.a);
+                    try stack.append(self.allocator, p.b);
+                },
+                .comp => |c| try stack.append(self.allocator, c),
+                .star => |s| try stack.append(self.allocator, s),
+            }
+        }
+
+        for (0..256) |b| {
+            if (split[b]) try out.append(self.allocator, @intCast(b));
+        }
+    }
+
     /// Collects representative bytes partitioning all `.range` intervals inside `r`
-    /// so DFA emptiness & witness search only test relevant equivalence classes instead of all 256 bytes!
+    /// (including `0` for exact minterm completeness + printable ASCII witnesses).
     pub fn collectAlphabetReps(self: *const RegexArena, r: RegexId, out: *std.ArrayList(u8)) Allocator.Error!void {
         var seen: [256]bool = [_]bool{false} ** 256;
-        // Always include standard printable representatives `'a'`, `'0'`, `'_'`
-        for ([_]u8{ 'a', '0', '_' }) |c| {
+        for ([_]u8{ 'a', 'b', '0', '1', '_', 0 }) |c| {
             seen[c] = true;
             try out.append(self.allocator, c);
         }
@@ -308,8 +447,10 @@ pub const RegexArena = struct {
             switch (self.nodes.items[cid]) {
                 .none, .eps, .all, .allchar => {},
                 .range => |rng| {
-                    const cands = [4]u8{
+                    const mid: u8 = rng.lo + ((rng.hi - rng.lo) >> 1);
+                    const cands = [5]u8{
                         rng.lo,
+                        mid,
                         rng.hi,
                         if (rng.lo > 0) rng.lo - 1 else 0,
                         if (rng.hi < 255) rng.hi + 1 else 255,
@@ -339,14 +480,217 @@ pub const RegexArena = struct {
         }
     }
 
+    /// Memoized exact Brzozowski DFA analysis computing emptiness, exact shortest accepting length,
+    /// exact longest accepting length (whenever the live DFA is a DAG), and exact length periodicity GCD!
+    pub fn dfaSummary(self: *RegexArena, r: RegexId) Allocator.Error!DfaSummary {
+        if (r == id_none) return .{ .exact_dfa = true, .is_empty = true, .min_len = 1, .max_len = 0, .period_gcd = 1 };
+        if (r == id_eps) return .{ .exact_dfa = true, .is_empty = false, .min_len = 0, .max_len = 0, .period_gcd = 1 };
+        if (r == id_all) return .{ .exact_dfa = true, .is_empty = false, .min_len = 0, .max_len = null, .period_gcd = 1 };
+        if (r == id_allchar) return .{ .exact_dfa = true, .is_empty = false, .min_len = 1, .max_len = 1, .period_gcd = 1 };
+
+        if (!self.enable_dfa_acceleration) {
+            const syn = self.lengthBounds(r);
+            return .{
+                .exact_dfa = false,
+                .is_empty = false,
+                .min_len = syn.min_len,
+                .max_len = syn.max_len,
+                .period_gcd = 1,
+            };
+        }
+
+        if (self.summary_cache.get(r)) |cached| return cached;
+
+        var minterms: std.ArrayList(u8) = .empty;
+        defer minterms.deinit(self.allocator);
+        try self.collectMintermReps(r, &minterms);
+
+        const max_states: usize = 512;
+        var states: std.ArrayList(RegexId) = .empty;
+        defer states.deinit(self.allocator);
+        var dist: std.ArrayList(u32) = .empty;
+        defer dist.deinit(self.allocator);
+        var state_idx: std.AutoHashMapUnmanaged(RegexId, u32) = .empty;
+        defer state_idx.deinit(self.allocator);
+
+        const Edge = struct { u: u32, v: u32 };
+        var edges: std.ArrayList(Edge) = .empty;
+        defer edges.deinit(self.allocator);
+
+        try states.append(self.allocator, r);
+        try dist.append(self.allocator, 0);
+        try state_idx.put(self.allocator, r, 0);
+
+        var overflowed = false;
+        var head: usize = 0;
+        while (head < states.items.len) : (head += 1) {
+            const u_idx: u32 = @intCast(head);
+            const cur_re = states.items[head];
+            const cur_d = dist.items[head];
+
+            for (minterms.items) |ch| {
+                const nxt = try self.deriv(cur_re, ch);
+                if (nxt == id_none) continue;
+                const v_idx: u32 = if (state_idx.get(nxt)) |ex| ex else blk: {
+                    if (states.items.len >= max_states) {
+                        overflowed = true;
+                        break;
+                    }
+                    const nid: u32 = @intCast(states.items.len);
+                    try states.append(self.allocator, nxt);
+                    try dist.append(self.allocator, cur_d + 1);
+                    try state_idx.put(self.allocator, nxt, nid);
+                    break :blk nid;
+                };
+                try edges.append(self.allocator, .{ .u = u_idx, .v = v_idx });
+            }
+            if (overflowed) break;
+        }
+
+        if (overflowed) {
+            const syn = self.lengthBounds(r);
+            const fallback: DfaSummary = .{
+                .exact_dfa = false,
+                .is_empty = false,
+                .min_len = syn.min_len,
+                .max_len = syn.max_len,
+                .period_gcd = 1,
+            };
+            try self.summary_cache.put(self.allocator, r, fallback);
+            return fallback;
+        }
+
+        const n_st = states.items.len;
+        const live = try self.allocator.alloc(bool, n_st);
+        defer self.allocator.free(live);
+        @memset(live, false);
+
+        var bqueue: std.ArrayList(u32) = .empty;
+        defer bqueue.deinit(self.allocator);
+
+        var min_accept_dist: u32 = std.math.maxInt(u32);
+        for (states.items, 0..) |st_re, idx| {
+            if (self.nullable(st_re)) {
+                live[idx] = true;
+                try bqueue.append(self.allocator, @intCast(idx));
+                if (dist.items[idx] < min_accept_dist) min_accept_dist = dist.items[idx];
+            }
+        }
+
+        if (bqueue.items.len == 0) {
+            const emp_sum: DfaSummary = .{ .exact_dfa = true, .is_empty = true, .min_len = 1, .max_len = 0, .period_gcd = 1 };
+            try self.summary_cache.put(self.allocator, r, emp_sum);
+            return emp_sum;
+        }
+
+        // Backward reachability over `edges` to mark all live states (`can_reach_accept`)
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (edges.items) |e| {
+                if (!live[e.u] and live[e.v]) {
+                    live[e.u] = true;
+                    changed = true;
+                }
+            }
+        }
+
+        if (!live[0]) {
+            const emp_sum: DfaSummary = .{ .exact_dfa = true, .is_empty = true, .min_len = 1, .max_len = 0, .period_gcd = 1 };
+            try self.summary_cache.put(self.allocator, r, emp_sum);
+            return emp_sum;
+        }
+
+        // Deduplicate live edges `(u, v)` and run Kahn topological sort + telescoping periodicity GCD!
+        const indeg = try self.allocator.alloc(u32, n_st);
+        defer self.allocator.free(indeg);
+        @memset(indeg, 0);
+
+        var live_count: usize = 0;
+        for (live) |lv| {
+            if (lv) live_count += 1;
+        }
+
+        const gcdZeroSafe = struct {
+            fn g(a: u32, b: u32) u32 {
+                if (a == 0) return b;
+                if (b == 0) return a;
+                return std.math.gcd(a, b);
+            }
+        }.g;
+
+        var period_g: u32 = 0;
+        for (states.items, 0..) |st_re, idx| {
+            if (live[idx] and self.nullable(st_re)) {
+                period_g = gcdZeroSafe(period_g, dist.items[idx] - min_accept_dist);
+            }
+        }
+        for (edges.items) |e| {
+            if (!live[e.u] or !live[e.v]) continue;
+            indeg[e.v] += 1;
+            const lhs_d = dist.items[e.u] + 1;
+            const rhs_d = dist.items[e.v];
+            const diff = if (lhs_d >= rhs_d) (lhs_d - rhs_d) else (rhs_d - lhs_d);
+            period_g = gcdZeroSafe(period_g, diff);
+        }
+
+        const longest = try self.allocator.alloc(u32, n_st);
+        defer self.allocator.free(longest);
+        @memset(longest, 0);
+
+        var topo: std.ArrayList(u32) = .empty;
+        defer topo.deinit(self.allocator);
+        for (0..n_st) |idx| {
+            if (live[idx] and indeg[idx] == 0) {
+                try topo.append(self.allocator, @intCast(idx));
+            }
+        }
+
+        var thead: usize = 0;
+        while (thead < topo.items.len) : (thead += 1) {
+            const u = topo.items[thead];
+            for (edges.items) |e| {
+                if (e.u != u or !live[e.v]) continue;
+                if (longest[u] + 1 > longest[e.v]) longest[e.v] = longest[u] + 1;
+                indeg[e.v] -= 1;
+                if (indeg[e.v] == 0) try topo.append(self.allocator, e.v);
+            }
+        }
+
+        const is_dag = (topo.items.len == live_count);
+        var exact_max: ?u32 = null;
+        if (is_dag) {
+            var mx: u32 = 0;
+            for (states.items, 0..) |st_re, idx| {
+                if (live[idx] and self.nullable(st_re)) {
+                    if (longest[idx] > mx) mx = longest[idx];
+                }
+            }
+            exact_max = mx;
+        }
+
+        const res_sum: DfaSummary = .{
+            .exact_dfa = true,
+            .is_empty = false,
+            .min_len = min_accept_dist,
+            .max_len = exact_max,
+            .period_gcd = if (period_g == 0) 1 else period_g,
+        };
+        try self.summary_cache.put(self.allocator, r, res_sum);
+        return res_sum;
+    }
+
     /// Exact Brzozowski DFA reachability check: returns `true` if `L(r) == {}` across ALL lengths `Sigma*`!
     pub fn isLanguageEmpty(self: *RegexArena, r: RegexId) Allocator.Error!bool {
         if (r == id_none) return true;
         if (self.nullable(r)) return false;
+        if (self.enable_dfa_acceleration) {
+            return (try self.dfaSummary(r)).is_empty;
+        }
 
         var alpha: std.ArrayList(u8) = .empty;
         defer alpha.deinit(self.allocator);
-        try self.collectAlphabetReps(r, &alpha);
+        try self.collectMintermReps(r, &alpha);
 
         var queue: std.ArrayList(RegexId) = .empty;
         defer queue.deinit(self.allocator);
@@ -367,7 +711,7 @@ pub const RegexArena = struct {
                 if (!gop.found_existing) try queue.append(self.allocator, nxt);
             }
         }
-        return head == queue.items.len; // `true` only when full finite DFA closed with zero accepting states!
+        return head == queue.items.len;
     }
 
     /// Memoized check whether `L(r)` contains ANY string of exact length `rem_len` (`rem_len <= 1024`).
@@ -467,6 +811,7 @@ pub const StringSolver = struct {
     model_strings: std.AutoHashMapUnmanaged(TermId, []u8) = .empty,
     lemma_buf: std.ArrayList(sat.Lit) = .empty,
     blocked_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    period_q_vars: std.AutoHashMapUnmanaged(u128, u32) = .empty,
 
     pub fn init(allocator: Allocator) Allocator.Error!StringSolver {
         return .{
@@ -480,6 +825,7 @@ pub const StringSolver = struct {
         self.model_strings.deinit(self.allocator);
         self.lemma_buf.deinit(self.allocator);
         self.blocked_hashes.deinit(self.allocator);
+        self.period_q_vars.deinit(self.allocator);
         self.lit_intern.deinit(self.allocator);
         for (self.terms.items) |ti| {
             switch (ti.kind) {
@@ -674,14 +1020,85 @@ pub const StringSolver = struct {
             return .{ .add_lemma = clits };
         }
 
+        //    (b3) Levi Equal-Length Prefix/Suffix Cancellation (`(x ++ u == y ++ v) /\ len(x) == len(y) => x == y`):
+        if (try self.checkLeviLengthSplit(smt_ref, euf_solver, lia_model)) |clits| {
+            return .{ .add_lemma = clits };
+        }
+
         for (self.terms.items) |ti| {
             const rep = euf_solver.find(ti.euf_term);
             if (rep_regex.get(rep)) |comb_re| {
                 const cand_len_i = getInt(lia_model, ti.len_var);
                 if (cand_len_i < 0) continue;
+
+                // First check exact Brzozowski DFA length bounds & periodicity (`min_len`, `max_len`, `period_gcd`)
+                // to refute entire infinite intervals/residue classes in ONE LIA lemma instead of point-by-point!
+                if (self.re.enable_dfa_acceleration) {
+                    const sum = try self.re.dfaSummary(comb_re);
+                    const violates_min = cand_len_i < @as(i128, sum.min_len);
+                    const violates_max = if (sum.max_len) |mx| cand_len_i > @as(i128, mx) else false;
+                    const violates_mod = !violates_min and sum.period_gcd >= 2 and
+                        @rem(cand_len_i - @as(i128, sum.min_len), @as(i128, sum.period_gcd)) != 0;
+
+                    if (violates_min or violates_max or violates_mod) {
+                        self.lemma_buf.clearRetainingCapacity();
+                        if (rep_re_lits.get(rep)) |rl| try self.appendUniqueNegated(&self.lemma_buf, rl.items);
+                        var reasons: std.ArrayList(sat.Lit) = .empty;
+                        defer reasons.deinit(self.allocator);
+                        if (ti.euf_term != rep) {
+                            try euf_solver.explainEqual(ti.euf_term, rep, &reasons);
+                            try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                        }
+                        for (self.regex_atoms.items) |ra2| {
+                            if (euf_solver.find(ra2.s_term) == rep and ra2.s_term != rep) {
+                                reasons.clearRetainingCapacity();
+                                try euf_solver.explainEqual(ra2.s_term, rep, &reasons);
+                                try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                            }
+                        }
+                        smt_ref.sat.backtrack(0);
+                        smt_ref.backtrack(0);
+                        const saved_sc = smt_ref.sat.scope_lits.items.len;
+                        smt_ref.sat.scope_lits.items.len = 0;
+                        defer smt_ref.sat.scope_lits.items.len = saved_sc;
+
+                        if (violates_min) {
+                            const ge_min = try smt_ref.mkLiaGe(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, @intCast(sum.min_len));
+                            try self.lemma_buf.append(self.allocator, ge_min);
+                        } else if (violates_max) {
+                            const le_max = try smt_ref.mkLiaLe(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, @intCast(sum.max_len.?));
+                            try self.lemma_buf.append(self.allocator, le_max);
+                        } else {
+                            const pkey: u128 = (@as(u128, ti.len_var) << 64) |
+                                (@as(u128, sum.period_gcd) << 32) |
+                                @as(u128, sum.min_len);
+                            const q_var: u32 = if (self.period_q_vars.get(pkey)) |qv| qv else blk: {
+                                const qv = try smt_ref.newIntVar();
+                                try smt_ref.assertLit(try smt_ref.mkLiaGe(&.{.{ .var_id = qv, .coeff = 1 }}, 0));
+                                try self.period_q_vars.put(self.allocator, pkey, qv);
+                                break :blk qv;
+                            };
+                            const mod_eq = try smt_ref.mkLiaEq(&.{
+                                .{ .var_id = ti.len_var, .coeff = 1 },
+                                .{ .var_id = q_var, .coeff = -@as(i128, sum.period_gcd) },
+                            }, @intCast(sum.min_len));
+                            try self.lemma_buf.append(self.allocator, mod_eq);
+                        }
+                        return .{ .add_lemma = self.lemma_buf.items };
+                    }
+                }
+
                 const cand_len: usize = @intCast(@min(cand_len_i, 4096));
                 if (!(try self.re.canMatchLen(comb_re, cand_len, alpha.items))) {
-                    // Emit exact length-exclusion lemma: `(active_re_lits /\ euf_eqs) => len != cand_len`!
+                    // Expand `cand_len` into its maximal contiguous forbidden length gap `[gap_lo, gap_hi]`!
+                    var gap_lo: usize = cand_len;
+                    var gap_hi: usize = cand_len;
+                    if (self.re.enable_dfa_acceleration and cand_len <= 512) {
+                        while (gap_lo > 0 and !(try self.re.canMatchLen(comb_re, gap_lo - 1, alpha.items))) : (gap_lo -= 1) {}
+                        const scan_cap = @min(cand_len + 64, 512);
+                        while (gap_hi < scan_cap and !(try self.re.canMatchLen(comb_re, gap_hi + 1, alpha.items))) : (gap_hi += 1) {}
+                    }
+
                     self.lemma_buf.clearRetainingCapacity();
                     if (rep_re_lits.get(rep)) |rl| try self.appendUniqueNegated(&self.lemma_buf, rl.items);
                     var reasons: std.ArrayList(sat.Lit) = .empty;
@@ -702,14 +1119,25 @@ pub const StringSolver = struct {
                     const saved_sc = smt_ref.sat.scope_lits.items.len;
                     smt_ref.sat.scope_lits.items.len = 0;
                     defer smt_ref.sat.scope_lits.items.len = saved_sc;
-                    const neq_len = sat.neg(try smt_ref.mkLiaEq(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, cand_len_i));
-                    try self.lemma_buf.append(self.allocator, neq_len);
+
+                    if (gap_lo == gap_hi) {
+                        const neq_len = sat.neg(try smt_ref.mkLiaEq(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, cand_len_i));
+                        try self.lemma_buf.append(self.allocator, neq_len);
+                    } else if (gap_lo == 0) {
+                        const gt_hi = try smt_ref.mkLiaGe(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, @intCast(gap_hi + 1));
+                        try self.lemma_buf.append(self.allocator, gt_hi);
+                    } else {
+                        const lt_lo = try smt_ref.mkLiaLe(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, @intCast(gap_lo - 1));
+                        const gt_hi = try smt_ref.mkLiaGe(&.{.{ .var_id = ti.len_var, .coeff = 1 }}, @intCast(gap_hi + 1));
+                        try self.lemma_buf.append(self.allocator, lt_lo);
+                        try self.lemma_buf.append(self.allocator, gt_hi);
+                    }
                     return .{ .add_lemma = self.lemma_buf.items };
                 }
             }
         }
 
-        // 3. Levi Position-Level Unification + Backtracking Witness Search over Candidate Lengths!
+        // 3. Levi Position-Level Unification + Forward-Backward Regex Slot Propagation + Witness Search!
         if (try self.solveConcreteStrings(euf_solver, sat_solver, lia_model, &rep_regex, alpha.items)) {
             return .ok;
         }
@@ -740,6 +1168,13 @@ pub const StringSolver = struct {
         return null;
     }
 
+    fn isRepFromInt(self: *const StringSolver, euf_solver: *euf.EufSolver, rep: TermId) ?TermId {
+        for (self.terms.items) |ti| {
+            if (ti.kind == .from_int and euf_solver.find(ti.euf_term) == rep) return ti.euf_term;
+        }
+        return null;
+    }
+
     fn checkConcatRegexConflict(
         self: *StringSolver,
         euf_solver: *euf.EufSolver,
@@ -747,6 +1182,7 @@ pub const StringSolver = struct {
         rep_re_lits: *const std.AutoHashMapUnmanaged(TermId, std.ArrayList(sat.Lit)),
         alpha: []const u8,
     ) Allocator.Error!?[]sat.Lit {
+        const digits_alpha = "0123456789";
         for (self.terms.items) |ti| {
             if (ti.kind != .concat) continue;
             const rep = euf_solver.find(ti.euf_term);
@@ -767,15 +1203,34 @@ pub const StringSolver = struct {
                 const p_rep = euf_solver.find(part);
                 if (self.findRepLiteralTerm(euf_solver, p_rep)) |lit_ti| {
                     if (part != lit_ti.euf_term) try eq_pairs.append(self.allocator, .{ part, lit_ti.euf_term });
-                    for (lit_ti.kind.literal) |ch| {
-                        next_states.clearRetainingCapacity();
-                        var it = cur_states.iterator();
-                        while (it.next()) |e| {
-                            const d = try self.re.deriv(e.key_ptr.*, ch);
-                            if (d != RegexArena.id_none) try next_states.put(self.allocator, d, {});
+                    next_states.clearRetainingCapacity();
+                    var it = cur_states.iterator();
+                    while (it.next()) |e| {
+                        const d = try self.re.derivWord(e.key_ptr.*, lit_ti.kind.literal);
+                        if (d != RegexArena.id_none) try next_states.put(self.allocator, d, {});
+                    }
+                    std.mem.swap(std.AutoHashMapUnmanaged(RegexId, void), &cur_states, &next_states);
+                } else if (self.isRepFromInt(euf_solver, p_rep)) |fi_term| {
+                    // `str.from_int(n)` can ONLY emit `""` (when `n < 0`) or `[0-9]+` (never `'.'`, `'/'`, `'[a-z]'`!)!
+                    if (part != fi_term) try eq_pairs.append(self.allocator, .{ part, fi_term });
+                    var work: std.ArrayList(RegexId) = .empty;
+                    defer work.deinit(self.allocator);
+                    var it = cur_states.iterator();
+                    while (it.next()) |e| try work.append(self.allocator, e.key_ptr.*);
+
+                    while (work.pop()) |st| {
+                        for (digits_alpha) |ch| {
+                            const d = try self.re.deriv(st, ch);
+                            if (d != RegexArena.id_none and !cur_states.contains(d)) {
+                                if (cur_states.count() >= 128) {
+                                    overflowed = true;
+                                    break;
+                                }
+                                try cur_states.put(self.allocator, d, {});
+                                try work.append(self.allocator, d);
+                            }
                         }
-                        std.mem.swap(std.AutoHashMapUnmanaged(RegexId, void), &cur_states, &next_states);
-                        if (cur_states.count() == 0) break;
+                        if (overflowed) break;
                     }
                 } else {
                     var work: std.ArrayList(RegexId) = .empty;
@@ -842,6 +1297,127 @@ pub const StringSolver = struct {
         return null;
     }
 
+    /// Levi equal-length prefix/suffix cancellation over EUF-equal concatenations:
+    /// `(p_0 ++ ... == q_0 ++ ...) /\ (p_0 == q_0) /\ ... /\ (len(p_k) == len(q_k)) => p_k == q_k`!
+    fn checkLeviLengthSplit(
+        self: *StringSolver,
+        smt_ref: anytype,
+        euf_solver: *euf.EufSolver,
+        lia_model: ?*const lia.Model,
+    ) !?[]sat.Lit {
+        if (!self.re.enable_dfa_acceleration) return null;
+        const getInt = struct {
+            fn val(m_opt: ?*const lia.Model, v: u32) i128 {
+                return if (m_opt) |m| m.get(v) else 0;
+            }
+        }.val;
+
+        const n = self.terms.items.len;
+        for (0..n) |i| {
+            const ti = self.terms.items[i];
+            if (ti.kind != .concat) continue;
+            for (i + 1..n) |j| {
+                const tj = self.terms.items[j];
+                if (tj.kind != .concat) continue;
+                if (!euf_solver.areEqual(ti.euf_term, tj.euf_term)) continue;
+
+                const pa = ti.kind.concat;
+                const pb = tj.kind.concat;
+
+                // 1. Left-to-right prefix alignment:
+                var k: usize = 0;
+                while (k < pa.len and k < pb.len and euf_solver.areEqual(pa[k], pb[k])) : (k += 1) {}
+                if (k < pa.len and k < pb.len) {
+                    const lva = self.lenVarOf(pa[k]).?;
+                    const lvb = self.lenVarOf(pb[k]).?;
+                    if (getInt(lia_model, lva) == getInt(lia_model, lvb)) {
+                        self.lemma_buf.clearRetainingCapacity();
+                        var reasons: std.ArrayList(sat.Lit) = .empty;
+                        defer reasons.deinit(self.allocator);
+                        try euf_solver.explainEqual(ti.euf_term, tj.euf_term, &reasons);
+                        try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                        for (0..k) |m| {
+                            if (pa[m] != pb[m]) {
+                                reasons.clearRetainingCapacity();
+                                try euf_solver.explainEqual(pa[m], pb[m], &reasons);
+                                try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                            }
+                        }
+                        smt_ref.sat.backtrack(0);
+                        smt_ref.backtrack(0);
+                        const saved_sc = smt_ref.sat.scope_lits.items.len;
+                        smt_ref.sat.scope_lits.items.len = 0;
+                        defer smt_ref.sat.scope_lits.items.len = saved_sc;
+
+                        if (lva != lvb) {
+                            const same_len = try smt_ref.mkLiaEq(&.{
+                                .{ .var_id = lva, .coeff = 1 },
+                                .{ .var_id = lvb, .coeff = -1 },
+                            }, 0);
+                            try self.appendUniqueNegated(&self.lemma_buf, &.{same_len});
+                        }
+                        const same_part = try smt_ref.mkEufEq(pa[k], pb[k]);
+                        try self.lemma_buf.append(self.allocator, same_part);
+                        return self.lemma_buf.items;
+                    }
+                }
+
+                // 2. Right-to-left suffix alignment:
+                var rk: usize = 0;
+                while (rk < pa.len and rk < pb.len and
+                    euf_solver.areEqual(pa[pa.len - 1 - rk], pb[pb.len - 1 - rk])) : (rk += 1)
+                {}
+                if (rk < pa.len and rk < pb.len) {
+                    const ta = pa[pa.len - 1 - rk];
+                    const tb = pb[pb.len - 1 - rk];
+                    const lva = self.lenVarOf(ta).?;
+                    const lvb = self.lenVarOf(tb).?;
+                    if (getInt(lia_model, lva) == getInt(lia_model, lvb)) {
+                        self.lemma_buf.clearRetainingCapacity();
+                        var reasons: std.ArrayList(sat.Lit) = .empty;
+                        defer reasons.deinit(self.allocator);
+                        try euf_solver.explainEqual(ti.euf_term, tj.euf_term, &reasons);
+                        try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                        for (0..rk) |m| {
+                            const sa = pa[pa.len - 1 - m];
+                            const sb = pb[pb.len - 1 - m];
+                            if (sa != sb) {
+                                reasons.clearRetainingCapacity();
+                                try euf_solver.explainEqual(sa, sb, &reasons);
+                                try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                            }
+                        }
+                        smt_ref.sat.backtrack(0);
+                        smt_ref.backtrack(0);
+                        const saved_sc = smt_ref.sat.scope_lits.items.len;
+                        smt_ref.sat.scope_lits.items.len = 0;
+                        defer smt_ref.sat.scope_lits.items.len = saved_sc;
+
+                        if (lva != lvb) {
+                            const same_len = try smt_ref.mkLiaEq(&.{
+                                .{ .var_id = lva, .coeff = 1 },
+                                .{ .var_id = lvb, .coeff = -1 },
+                            }, 0);
+                            try self.appendUniqueNegated(&self.lemma_buf, &.{same_len});
+                        }
+                        const same_part = try smt_ref.mkEufEq(ta, tb);
+                        try self.lemma_buf.append(self.allocator, same_part);
+                        return self.lemma_buf.items;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    fn termPartsSlice(self: *const StringSolver, t: TermId, single_buf: *[1]TermId) []const TermId {
+        if (self.euf_to_idx.get(t)) |idx| {
+            if (self.terms.items[idx].kind == .concat) return self.terms.items[idx].kind.concat;
+        }
+        single_buf[0] = t;
+        return single_buf[0..1];
+    }
+
     fn checkConstantPrefixSuffixConflict(self: *StringSolver, euf_solver: *euf.EufSolver) Allocator.Error!?[]sat.Lit {
         var pre_a: std.ArrayList(u8) = .empty;
         defer pre_a.deinit(self.allocator);
@@ -851,6 +1427,8 @@ pub const StringSolver = struct {
         defer suf_a.deinit(self.allocator);
         var suf_b: std.ArrayList(u8) = .empty;
         defer suf_b.deinit(self.allocator);
+        var extra_eqs: std.ArrayList([2]TermId) = .empty;
+        defer extra_eqs.deinit(self.allocator);
 
         const n = self.terms.items.len;
         for (0..n) |i| {
@@ -859,10 +1437,52 @@ pub const StringSolver = struct {
                 const tj = self.terms.items[j];
                 if (!euf_solver.areEqual(ti.euf_term, tj.euf_term)) continue;
 
+                extra_eqs.clearRetainingCapacity();
+                var sb1: [1]TermId = undefined;
+                var sb2: [1]TermId = undefined;
+                var pa = self.termPartsSlice(ti.euf_term, &sb1);
+                var pb = self.termPartsSlice(tj.euf_term, &sb2);
+
+                // Strip EUF-equal prefix/suffix components (`Sigma*` left/right cancellation!)
+                while (pa.len > 0 and pb.len > 0 and euf_solver.areEqual(pa[0], pb[0])) {
+                    if (pa[0] != pb[0]) try extra_eqs.append(self.allocator, .{ pa[0], pb[0] });
+                    pa = pa[1..];
+                    pb = pb[1..];
+                }
+                while (pa.len > 0 and pb.len > 0 and euf_solver.areEqual(pa[pa.len - 1], pb[pb.len - 1])) {
+                    if (pa[pa.len - 1] != pb[pb.len - 1]) try extra_eqs.append(self.allocator, .{ pa[pa.len - 1], pb[pb.len - 1] });
+                    pa = pa[0 .. pa.len - 1];
+                    pb = pb[0 .. pb.len - 1];
+                }
+
                 pre_a.clearRetainingCapacity();
                 pre_b.clearRetainingCapacity();
-                const exact_a = try self.extractConstPrefix(ti.euf_term, &pre_a);
-                const exact_b = try self.extractConstPrefix(tj.euf_term, &pre_b);
+                var exact_a = true;
+                for (pa) |pt| {
+                    const rep_p = euf_solver.find(pt);
+                    if (self.findRepLiteralTerm(euf_solver, rep_p)) |lti| {
+                        if (pt != lti.euf_term) try extra_eqs.append(self.allocator, .{ pt, lti.euf_term });
+                        try pre_a.appendSlice(self.allocator, lti.kind.literal);
+                    } else {
+                        if (!(try self.extractConstPrefix(pt, &pre_a))) {
+                            exact_a = false;
+                            break;
+                        }
+                    }
+                }
+                var exact_b = true;
+                for (pb) |pt| {
+                    const rep_p = euf_solver.find(pt);
+                    if (self.findRepLiteralTerm(euf_solver, rep_p)) |lti| {
+                        if (pt != lti.euf_term) try extra_eqs.append(self.allocator, .{ pt, lti.euf_term });
+                        try pre_b.appendSlice(self.allocator, lti.kind.literal);
+                    } else {
+                        if (!(try self.extractConstPrefix(pt, &pre_b))) {
+                            exact_b = false;
+                            break;
+                        }
+                    }
+                }
                 const min_pre = @min(pre_a.items.len, pre_b.items.len);
                 var clash = !std.mem.eql(u8, pre_a.items[0..min_pre], pre_b.items[0..min_pre]);
                 if (!clash and exact_a and exact_b and pre_a.items.len != pre_b.items.len) clash = true;
@@ -870,8 +1490,28 @@ pub const StringSolver = struct {
                 if (!clash) {
                     suf_a.clearRetainingCapacity();
                     suf_b.clearRetainingCapacity();
-                    try self.extractConstSuffix(ti.euf_term, &suf_a);
-                    try self.extractConstSuffix(tj.euf_term, &suf_b);
+                    var fc_a: usize = pa.len;
+                    while (fc_a > 0) {
+                        const rep_p = euf_solver.find(pa[fc_a - 1]);
+                        if (self.findRepLiteralTerm(euf_solver, rep_p) == null) break;
+                        fc_a -= 1;
+                    }
+                    for (pa[fc_a..]) |pt| {
+                        const lti = self.findRepLiteralTerm(euf_solver, euf_solver.find(pt)).?;
+                        if (pt != lti.euf_term) try extra_eqs.append(self.allocator, .{ pt, lti.euf_term });
+                        try suf_a.appendSlice(self.allocator, lti.kind.literal);
+                    }
+                    var fc_b: usize = pb.len;
+                    while (fc_b > 0) {
+                        const rep_p = euf_solver.find(pb[fc_b - 1]);
+                        if (self.findRepLiteralTerm(euf_solver, rep_p) == null) break;
+                        fc_b -= 1;
+                    }
+                    for (pb[fc_b..]) |pt| {
+                        const lti = self.findRepLiteralTerm(euf_solver, euf_solver.find(pt)).?;
+                        if (pt != lti.euf_term) try extra_eqs.append(self.allocator, .{ pt, lti.euf_term });
+                        try suf_b.appendSlice(self.allocator, lti.kind.literal);
+                    }
                     const min_suf = @min(suf_a.items.len, suf_b.items.len);
                     if (min_suf > 0) {
                         const sa = suf_a.items[suf_a.items.len - min_suf ..];
@@ -883,6 +1523,7 @@ pub const StringSolver = struct {
                 if (!clash) {
                     // Parikh character-multiset invariant: if every non-literal variable cancels equally on both sides
                     // (e.g. `x ++ "a" == "b" ++ x`), literal byte histograms MUST match at every byte!
+                    extra_eqs.clearRetainingCapacity();
                     clash = try self.hasParikhHistogramClash(euf_solver, ti.euf_term, tj.euf_term);
                 }
 
@@ -892,6 +1533,11 @@ pub const StringSolver = struct {
                     defer reasons.deinit(self.allocator);
                     try euf_solver.explainEqual(ti.euf_term, tj.euf_term, &reasons);
                     try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                    for (extra_eqs.items) |ep| {
+                        reasons.clearRetainingCapacity();
+                        try euf_solver.explainEqual(ep[0], ep[1], &reasons);
+                        try self.appendUniqueNegated(&self.lemma_buf, reasons.items);
+                    }
                     return self.lemma_buf.items;
                 }
             }
@@ -1210,6 +1856,119 @@ pub const StringSolver = struct {
             }
         }
 
+        // Forward-Backward Brzozowski DFA slot propagation: refutes mismatched suffixes/infixes in O(len * |DFA|)
+        // and unit-propagates exact singleton regex bytes across unified character slots before backtracking!
+        if (self.re.enable_dfa_acceleration) {
+            var cur_states: std.ArrayList(RegexId) = .empty;
+            defer cur_states.deinit(self.allocator);
+            var next_states: std.ArrayList(RegexId) = .empty;
+            defer next_states.deinit(self.allocator);
+
+            const appendUniqueState = struct {
+                fn add(alloc: Allocator, list: *std.ArrayList(RegexId), st: RegexId) Allocator.Error!bool {
+                    for (list.items) |ex| {
+                        if (ex == st) return true;
+                    }
+                    if (list.items.len >= 64) return false;
+                    try list.append(alloc, st);
+                    return true;
+                }
+            }.add;
+
+            var prop_round: usize = 0;
+            var prop_progress = true;
+            while (prop_progress and prop_round < 8) : (prop_round += 1) {
+                prop_progress = false;
+                for (reps.items, 0..) |rep, rid| {
+                    const re_id = rep_regex.get(rep) orelse continue;
+                    const off = rep_offs.items[rid];
+                    const len = rep_lens.items[rid];
+                    if (len > 512) continue;
+                    if (len == 0) {
+                        if (!self.re.nullable(re_id)) return false;
+                        continue;
+                    }
+
+                    cur_states.clearRetainingCapacity();
+                    try cur_states.append(self.allocator, re_id);
+                    var aborted_wide = false;
+
+                    for (0..len) |k| {
+                        const rem_after = len - 1 - @as(u32, @intCast(k));
+                        const slot = off + @as(u32, @intCast(k));
+                        const root_s = Uf.find(parent, slot);
+                        next_states.clearRetainingCapacity();
+
+                        if (fixed_byte[root_s]) |ch| {
+                            for (cur_states.items) |q| {
+                                const nq = try self.re.deriv(q, ch);
+                                if (nq != RegexArena.id_none and (try self.re.canMatchLen(nq, rem_after, alpha))) {
+                                    if (!(try appendUniqueState(self.allocator, &next_states, nq))) {
+                                        aborted_wide = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (aborted_wide) break;
+                            if (next_states.items.len == 0) return false;
+                        } else {
+                            var valid_alpha_cnt: usize = 0;
+                            var unique_ch: u8 = 0;
+                            for (alpha) |ch| {
+                                var ch_ok = false;
+                                for (cur_states.items) |q| {
+                                    const nq = try self.re.deriv(q, ch);
+                                    if (nq != RegexArena.id_none and (try self.re.canMatchLen(nq, rem_after, alpha))) {
+                                        ch_ok = true;
+                                        if (!(try appendUniqueState(self.allocator, &next_states, nq))) {
+                                            aborted_wide = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (aborted_wide) break;
+                                if (ch_ok) {
+                                    valid_alpha_cnt += 1;
+                                    unique_ch = ch;
+                                }
+                            }
+                            if (aborted_wide) break;
+                            if (valid_alpha_cnt == 0) return false;
+
+                            // Exact 256-byte singleton test: if only one `alpha` representative survived AND neither
+                            // adjacent byte `unique_ch - 1` nor `unique_ch + 1` survives, `unique_ch` is forced!
+                            if (valid_alpha_cnt == 1) {
+                                var neighbor_ok = false;
+                                if (unique_ch > 0) {
+                                    for (cur_states.items) |q| {
+                                        const nq = try self.re.deriv(q, unique_ch - 1);
+                                        if (nq != RegexArena.id_none and (try self.re.canMatchLen(nq, rem_after, alpha))) {
+                                            neighbor_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!neighbor_ok and unique_ch < 255) {
+                                    for (cur_states.items) |q| {
+                                        const nq = try self.re.deriv(q, unique_ch + 1);
+                                        if (nq != RegexArena.id_none and (try self.re.canMatchLen(nq, rem_after, alpha))) {
+                                            neighbor_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!neighbor_ok) {
+                                    if (!Uf.setByte(parent, fixed_byte, slot, unique_ch)) return false;
+                                    prop_progress = true;
+                                }
+                            }
+                        }
+                        std.mem.swap(std.ArrayList(RegexId), &cur_states, &next_states);
+                    }
+                }
+            }
+        }
+
         // Collect list of free root slots (`parent[s] == s and fixed_byte[s] == null`)
         var free_roots: std.ArrayList(u32) = .empty;
         defer free_roots.deinit(self.allocator);
@@ -1292,7 +2051,7 @@ pub const StringSolver = struct {
             return self.verifyFullAssignment(assignment, reps, rep_offs, rep_lens, rep_to_id, rep_regex, euf_solver, sat_solver, lia_model);
         }
 
-        // Prune early: for any representative whose slots are ALREADY 100% determined, check its regex now!
+        // Prune early: for any representative, step its fixed prefix and check `canMatchLen` on remaining length!
         for (reps, 0..) |rep, rid| {
             if (rep_regex.get(rep)) |re_id| {
                 const off = rep_offs[rid];
@@ -1307,6 +2066,9 @@ pub const StringSolver = struct {
                         if (cur_re == RegexArena.id_none) return false;
                     } else {
                         all_fixed = false;
+                        if (self.re.enable_dfa_acceleration and !(try self.re.canMatchLen(cur_re, len - k, alpha))) {
+                            return false;
+                        }
                         break;
                     }
                 }

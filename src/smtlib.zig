@@ -5,6 +5,7 @@ const euf_mod = @import("euf.zig");
 const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
 const bv_prop_mod = @import("bv_prop.zig");
+const fp_mod = @import("fp.zig");
 const smt_mod = @import("smt.zig");
 const expr = @import("expr.zig");
 const quant_mod = @import("quant.zig");
@@ -19,7 +20,7 @@ const proof_mod = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 const portfolio_mod = @import("portfolio.zig");
 
-pub const SmtLibError = smt_mod.Error || error{
+pub const SmtLibError = smt_mod.Error || fp_mod.FpError || error{
     ParseError,
     UnknownSymbol,
     TypeMismatch,
@@ -27,12 +28,16 @@ pub const SmtLibError = smt_mod.Error || error{
     UnsupportedTerm,
     ArityMismatch,
     NonLinearInt,
+    NoModelAvailable,
+    ScopeUnderflow,
 };
 
 pub const Sort = union(enum) {
     bool_,
     int,
     bv: u8,
+    fp: fp_mod.FpFormat,
+    rounding_mode,
     uninterpreted: u32,
     array: arrays_mod.ArraySortId,
     datatype: dt_mod.DatatypeId,
@@ -43,8 +48,9 @@ pub const Sort = union(enum) {
     pub fn eql(a: Sort, b: Sort) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
-            .bool_, .int, .string, .reglan, .real => true,
+            .bool_, .int, .string, .reglan, .real, .rounding_mode => true,
             .bv => |w| w == b.bv,
+            .fp => |f| f == b.fp,
             .uninterpreted => |id| id == b.uninterpreted,
             .array => |id| id == b.array,
             .datatype => |id| id == b.datatype,
@@ -100,6 +106,8 @@ const EvalVal = union(enum) {
     int: LinearInt,
     bv: bv_mod.BvVal,
     bv_wide: struct { width: u8, node: bv_prop_mod.NodeId },
+    fp: struct { fmt: fp_mod.FpFormat, node: fp_mod.FpNodeId },
+    rounding_mode: fp_mod.FpRmId,
     uf: struct { sort_id: u32, term: euf_mod.TermId },
     array: struct { sort_id: arrays_mod.ArraySortId, term: euf_mod.TermId },
     datatype: struct { sort_id: dt_mod.DatatypeId, term: euf_mod.TermId },
@@ -119,6 +127,8 @@ const EvalVal = union(enum) {
             .real => |*lr| .{ .real = try lr.clone(allocator) },
             .bv => |b| .{ .bv = b },
             .bv_wide => |bw| .{ .bv_wide = bw },
+            .fp => |f| .{ .fp = f },
+            .rounding_mode => |rm| .{ .rounding_mode = rm },
             .uf => |u| .{ .uf = u },
             .array => |a| .{ .array = a },
             .datatype => |d| .{ .datatype = d },
@@ -134,6 +144,8 @@ const EvalVal = union(enum) {
             .real => .real,
             .bv => |b| .{ .bv = b.width },
             .bv_wide => |bw| .{ .bv = bw.width },
+            .fp => |f| .{ .fp = f.fmt },
+            .rounding_mode => .rounding_mode,
             .uf => |u| .{ .uninterpreted = u.sort_id },
             .array => |a| .{ .array = a.sort_id },
             .datatype => |d| .{ .datatype = d.sort_id },
@@ -200,6 +212,8 @@ const FunDecl = struct {
     const_euf_term: ?euf_mod.TermId = null,
     const_bv: ?bv_mod.BvVal = null,
     const_bv_wide: ?struct { width: u8, node: bv_prop_mod.NodeId, var_ord: u32 } = null,
+    const_fp_node: ?fp_mod.FpNodeId = null,
+    const_rm_id: ?fp_mod.FpRmId = null,
     const_real_var: ?u32 = null,
 };
 
@@ -461,6 +475,12 @@ pub const SmtLibRunner = struct {
     wide_bv_atoms: std.ArrayList(WideBvAtom) = .empty,
     last_wide_bv_model: ?[]u128 = null,
 
+    fp_engine: fp_mod.FpTheoryEngine,
+    last_fp_node_vals: ?[]u64 = null,
+    last_fp_rm_vals: ?[]fp_mod.RoundingMode = null,
+    last_fp_from_softfloat: bool = false,
+    has_shared_euf_fp: bool = false,
+
     pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
         return initInternal(allocator, false);
     }
@@ -476,6 +496,7 @@ pub const SmtLibRunner = struct {
             .opt_produce_proofs = log_proof,
             .nra_solver = nia_mod.NraSolver.init(allocator),
             .bv_prop_solver = bv_prop_mod.BvPropSolver.init(allocator),
+            .fp_engine = fp_mod.FpTheoryEngine.init(allocator),
         };
         errdefer r.deinit();
         r.true_lit = try r.smt.newBoolVar();
@@ -486,6 +507,9 @@ pub const SmtLibRunner = struct {
     }
 
     pub fn deinit(self: *SmtLibRunner) void {
+        if (self.last_fp_node_vals) |fv| self.allocator.free(fv);
+        if (self.last_fp_rm_vals) |rv| self.allocator.free(rv);
+        self.fp_engine.deinit();
         if (self.last_wide_bv_model) |wm| self.allocator.free(wm);
         self.wide_bv_atoms.deinit(self.allocator);
         self.bv_prop_solver.deinit();
@@ -564,6 +588,112 @@ pub const SmtLibRunner = struct {
         return out.toOwnedSlice(self.allocator);
     }
 
+    fn isTopCommandKeyword(op: []const u8) bool {
+        return std.mem.eql(u8, op, "set-logic") or
+            std.mem.eql(u8, op, "set-info") or
+            std.mem.eql(u8, op, "set-option") or
+            std.mem.eql(u8, op, "declare-sort") or
+            std.mem.eql(u8, op, "declare-datatype") or
+            std.mem.eql(u8, op, "declare-datatypes") or
+            std.mem.eql(u8, op, "declare-const") or
+            std.mem.eql(u8, op, "declare-fun") or
+            std.mem.eql(u8, op, "define-fun") or
+            std.mem.eql(u8, op, "define-fun-rec") or
+            std.mem.eql(u8, op, "define-funs-rec") or
+            std.mem.eql(u8, op, "assert") or
+            std.mem.eql(u8, op, "assert-soft") or
+            std.mem.eql(u8, op, "minimize") or
+            std.mem.eql(u8, op, "maximize") or
+            std.mem.eql(u8, op, "push") or
+            std.mem.eql(u8, op, "pop") or
+            std.mem.eql(u8, op, "reset") or
+            std.mem.eql(u8, op, "reset-assertions");
+    }
+
+    /// Incremental stateful push of `levels` assertion scopes (`O(1)` per scope, zero re-parsing).
+    pub fn pushScopes(self: *SmtLibRunner, levels: u32) SmtLibError!void {
+        for (0..levels) |_| try self.smt.push();
+    }
+
+    /// Incremental stateful pop of `levels` assertion scopes (checks for underflow).
+    pub fn popScopes(self: *SmtLibRunner, levels: u32) SmtLibError!void {
+        if (levels > self.smt.sat.scope_lits.items.len) return error.ScopeUnderflow;
+        for (0..levels) |_| try self.smt.pop();
+        const cur_depth = self.smt.sat.scope_lits.items.len;
+        while (self.named_assertions.items.len > 0 and self.named_assertions.items[self.named_assertions.items.len - 1].scope_depth > cur_depth) {
+            const popped = self.named_assertions.pop().?;
+            self.allocator.free(popped.name);
+        }
+    }
+
+    /// Incrementally parses & asserts either bare SMT-LIB2 Boolean formulas (e.g. `"(>= x 5)"`)
+    /// OR top-level declarations/commands (e.g. `"(declare-const x Int)"`, `"(assert (>= x 5))"`).
+    pub fn assertSmtlib(self: *SmtLibRunner, src: []const u8) SmtLibError!void {
+        var parser: Parser = .{ .src = src };
+        var saw_any = false;
+        var discard: std.ArrayList(u8) = .empty;
+        defer discard.deinit(self.allocator);
+        var dw = ListWriter{ .allocator = self.allocator, .list = &discard };
+
+        while (try parser.parseNext(self.allocator)) |sexpr_val| {
+            saw_any = true;
+            var sexpr = sexpr_val;
+            defer sexpr.deinit(self.allocator);
+            if (sexpr == .list and sexpr.list.len >= 1 and sexpr.list[0] == .atom and isTopCommandKeyword(sexpr.list[0].atom)) {
+                _ = try self.execCommandSExpr(sexpr, &dw);
+            } else {
+                try self.handleAssert(sexpr);
+            }
+        }
+        if (!saw_any) return error.ParseError;
+    }
+
+    /// Direct zero-reparse `check-sat` returning `SolveResult` (`.sat`, `.unsat`, `.unknown`).
+    pub fn checkSatDirect(self: *SmtLibRunner) SmtLibError!smt_mod.SolveResult {
+        const res = try self.runCheckSatOrOptimize(&.{});
+        self.last_result = res;
+        return res;
+    }
+
+    /// Direct `check-sat-assuming` over a slice of SMT-LIB2 Boolean assumption strings.
+    pub fn checkSatAssumingStrings(self: *SmtLibRunner, assumption_strs: []const []const u8) SmtLibError!smt_mod.SolveResult {
+        const sexprs = try self.allocator.alloc(SExpr, assumption_strs.len);
+        var built: usize = 0;
+        defer {
+            for (sexprs[0..built]) |*sx| sx.deinit(self.allocator);
+            self.allocator.free(sexprs);
+        }
+        for (assumption_strs, 0..) |astr, idx| {
+            var p: Parser = .{ .src = astr };
+            const one = (try p.parseNext(self.allocator)) orelse return error.ParseError;
+            errdefer one.deinit(self.allocator);
+            p.skipWs();
+            if (p.pos != p.src.len) return error.ParseError;
+            sexprs[idx] = one;
+            built = idx + 1;
+        }
+        const res = try self.handleCheckSatAssuming(sexprs);
+        self.last_result = res;
+        return res;
+    }
+
+    /// Evaluates a single SMT-LIB2 expression `expr_src` in the latest `SAT` model and returns
+    /// its formatted SMT-LIB2 value string (e.g. `"42"`, `"(- 5)"`, `"true"`, `"(_ bv255 8)"`).
+    pub fn evalModelValueToString(self: *SmtLibRunner, expr_src: []const u8) SmtLibError![]u8 {
+        if (self.last_result == null or self.last_result.? != .sat) return error.NoModelAvailable;
+        var p: Parser = .{ .src = expr_src };
+        var ex = (try p.parseNext(self.allocator)) orelse return error.ParseError;
+        defer ex.deinit(self.allocator);
+        p.skipWs();
+        if (p.pos != p.src.len) return error.ParseError;
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        var lw = ListWriter{ .allocator = self.allocator, .list = &out };
+        try self.evalAndWriteModelValue(ex, &lw);
+        return out.toOwnedSlice(self.allocator);
+    }
+
     const ListWriter = struct {
         allocator: Allocator,
         list: *std.ArrayList(u8),
@@ -589,179 +719,180 @@ pub const SmtLibRunner = struct {
         while (try parser.parseNext(self.allocator)) |cmd_val| {
             var cmd = cmd_val;
             defer cmd.deinit(self.allocator);
-            if (cmd != .list or cmd.list.len == 0 or cmd.list[0] != .atom) return error.ParseError;
-            const op = cmd.list[0].atom;
-
-            if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
-                if (self.opt_print_success) try writer.writeAll("success\n");
-                continue;
-            } else if (std.mem.eql(u8, op, "set-option")) {
-                if (cmd.list.len >= 3 and cmd.list[1] == .atom) {
-                    const opt_name = cmd.list[1].atom;
-                    const raw_v: ?[]const u8 = switch (cmd.list[2]) {
-                        .atom => |a| a,
-                        .str_lit => |s| s,
-                        .list => null,
-                    };
-                    if (raw_v) |rv| {
-                        const opt_val = std.mem.eql(u8, rv, "true");
-                        if (std.mem.eql(u8, opt_name, ":produce-models")) {
-                            self.opt_produce_models = opt_val;
-                        } else if (std.mem.eql(u8, opt_name, ":produce-proofs")) {
-                            self.opt_produce_proofs = opt_val;
-                            if (opt_val) self.smt.enableProofLog();
-                        } else if (std.mem.eql(u8, opt_name, ":produce-unsat-cores")) {
-                            self.opt_produce_unsat_cores = opt_val;
-                        } else if (std.mem.eql(u8, opt_name, ":print-success")) {
-                            self.opt_print_success = opt_val;
-                        } else if (std.mem.eql(u8, opt_name, ":proof-format")) {
-                            if (proof_io.ProofFormat.parse(rv)) |pf| self.proof_format = pf;
-                        }
-                    }
-                }
-                if (self.opt_print_success) try writer.writeAll("success\n");
-                continue;
-            } else if (std.mem.eql(u8, op, "get-info")) {
-                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
-                    const key = cmd.list[1].atom;
-                    if (std.mem.eql(u8, key, ":name")) {
-                        try writer.writeAll("(:name \"lemma\")\n");
-                    } else if (std.mem.eql(u8, key, ":version")) {
-                        try writer.writeAll("(:version \"0.9.0\")\n");
-                    } else if (std.mem.eql(u8, key, ":all-statistics")) {
-                        try self.writeStats(writer);
-                    } else {
-                        try writer.print("({s} \"supported\")\n", .{key});
-                    }
-                }
-            } else if (std.mem.eql(u8, op, "echo")) {
-                if (cmd.list.len != 2) return error.ParseError;
-                switch (cmd.list[1]) {
-                    .str_lit => |st| {
-                        try writer.writeAll("\"");
-                        for (st) |ch| {
-                            if (ch == '"') try writer.writeAll("\"\"") else try writer.print("{c}", .{ch});
-                        }
-                        try writer.writeAll("\"\n");
-                    },
-                    .atom => |at| try writer.print("{s}\n", .{at}),
-                    .list => return error.ParseError,
-                }
-            } else if (std.mem.eql(u8, op, "reset") or std.mem.eql(u8, op, "reset-assertions")) {
-                try self.resetState();
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "exit")) {
-                if (self.opt_print_success) try writer.writeAll("success\n");
-                break;
-            } else if (std.mem.eql(u8, op, "declare-sort")) {
-                if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
-                _ = try self.declareSort(cmd.list[1].atom);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "declare-datatype")) {
-                try self.handleDeclareDatatype(cmd.list[1..]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "declare-datatypes")) {
-                try self.handleDeclareDatatypes(cmd.list[1..]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "declare-const")) {
-                if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
-                const s = try self.parseSort(cmd.list[2]);
-                try self.declareFun(cmd.list[1].atom, &.{}, s);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "declare-fun")) {
-                if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
-                const args_sexpr = cmd.list[2].list;
-                const arg_sorts = try self.allocator.alloc(Sort, args_sexpr.len);
-                defer self.allocator.free(arg_sorts);
-                for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
-                const ret_sort = try self.parseSort(cmd.list[3]);
-                try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "define-fun")) {
-                try self.handleDefineFun(cmd.list[1..]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "define-fun-rec")) {
-                try self.handleDefineFunRec(cmd.list[1..]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "define-funs-rec")) {
-                try self.handleDefineFunsRec(cmd.list[1..]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "assert")) {
-                if (cmd.list.len != 2) return error.ParseError;
-                try self.handleAssert(cmd.list[1]);
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "push")) {
-                var n: usize = 1;
-                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
-                    n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
-                }
-                for (0..n) |_| try self.smt.push();
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "pop")) {
-                var n: usize = 1;
-                if (cmd.list.len == 2 and cmd.list[1] == .atom) {
-                    n = std.fmt.parseInt(usize, cmd.list[1].atom, 10) catch return error.ParseError;
-                }
-                for (0..n) |_| try self.smt.pop();
-                const cur_depth = self.smt.sat.scope_lits.items.len;
-                while (self.named_assertions.items.len > 0 and self.named_assertions.items[self.named_assertions.items.len - 1].scope_depth > cur_depth) {
-                    const popped = self.named_assertions.pop().?;
-                    self.allocator.free(popped.name);
-                }
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "assert-soft")) {
-                if (cmd.list.len < 2) return error.ParseError;
-                const lit = try self.evalBool(cmd.list[1]);
-                var weight: u64 = 1;
-                var k: usize = 2;
-                while (k + 1 < cmd.list.len) : (k += 2) {
-                    if (cmd.list[k] == .atom and std.mem.eql(u8, cmd.list[k].atom, ":weight") and cmd.list[k + 1] == .atom) {
-                        weight = std.fmt.parseInt(u64, cmd.list[k + 1].atom, 10) catch return error.ParseError;
-                    }
-                }
-                if (weight > 0) try self.soft_clauses.append(self.allocator, .{ .lit = lit, .weight = weight });
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "minimize") or std.mem.eql(u8, op, "maximize")) {
-                if (cmd.list.len != 2) return error.ParseError;
-                var li = try self.evalInt(cmd.list[1]);
-                defer li.deinit(self.allocator);
-                const dir: omt_mod.ObjDirection = if (std.mem.eql(u8, op, "minimize")) .minimize else .maximize;
-                const copy = try self.allocator.dupe(lia_mod.Term, li.terms.items);
-                errdefer self.allocator.free(copy);
-                try self.objectives.append(self.allocator, .{ .direction = dir, .terms = copy, .constant = li.constant });
-                if (self.opt_print_success) try writer.writeAll("success\n");
-            } else if (std.mem.eql(u8, op, "check-sat")) {
-                const res = try self.runCheckSatOrOptimize(&.{});
-                self.last_result = res;
-                switch (res) {
-                    .sat => try writer.writeAll("sat\n"),
-                    .unsat => try writer.writeAll("unsat\n"),
-                    .unknown => try writer.writeAll("unknown\n"),
-                }
-            } else if (std.mem.eql(u8, op, "check-sat-assuming")) {
-                if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
-                const res = try self.handleCheckSatAssuming(cmd.list[1].list);
-                self.last_result = res;
-                switch (res) {
-                    .sat => try writer.writeAll("sat\n"),
-                    .unsat => try writer.writeAll("unsat\n"),
-                    .unknown => try writer.writeAll("unknown\n"),
-                }
-            } else if (std.mem.eql(u8, op, "get-unsat-core")) {
-                try self.writeUnsatCore(writer);
-            } else if (std.mem.eql(u8, op, "get-value")) {
-                if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
-                try self.writeGetValue(cmd.list[1].list, writer);
-            } else if (std.mem.eql(u8, op, "get-proof")) {
-                try self.writeProof(writer);
-            } else if (std.mem.eql(u8, op, "get-objectives")) {
-                try self.writeObjectives(writer);
-            } else if (std.mem.eql(u8, op, "get-model")) {
-                try self.writeModel(writer);
-            } else {
-                return error.UnsupportedCommand;
-            }
+            const should_exit = try self.execCommandSExpr(cmd, writer);
+            if (should_exit) break;
         }
+    }
+
+    fn execCommandSExpr(self: *SmtLibRunner, cmd: SExpr, writer: anytype) SmtLibError!bool {
+        if (cmd != .list or cmd.list.len == 0 or cmd.list[0] != .atom) return error.ParseError;
+        const op = cmd.list[0].atom;
+
+        if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
+            if (self.opt_print_success) try writer.writeAll("success\n");
+            return false;
+        } else if (std.mem.eql(u8, op, "set-option")) {
+            if (cmd.list.len >= 3 and cmd.list[1] == .atom) {
+                const opt_name = cmd.list[1].atom;
+                const raw_v: ?[]const u8 = switch (cmd.list[2]) {
+                    .atom => |a| a,
+                    .str_lit => |s| s,
+                    .list => null,
+                };
+                if (raw_v) |rv| {
+                    const opt_val = std.mem.eql(u8, rv, "true");
+                    if (std.mem.eql(u8, opt_name, ":produce-models")) {
+                        self.opt_produce_models = opt_val;
+                    } else if (std.mem.eql(u8, opt_name, ":produce-proofs")) {
+                        self.opt_produce_proofs = opt_val;
+                        if (opt_val) self.smt.enableProofLog();
+                    } else if (std.mem.eql(u8, opt_name, ":produce-unsat-cores")) {
+                        self.opt_produce_unsat_cores = opt_val;
+                    } else if (std.mem.eql(u8, opt_name, ":print-success")) {
+                        self.opt_print_success = opt_val;
+                    } else if (std.mem.eql(u8, opt_name, ":proof-format")) {
+                        if (proof_io.ProofFormat.parse(rv)) |pf| self.proof_format = pf;
+                    }
+                }
+            }
+            if (self.opt_print_success) try writer.writeAll("success\n");
+            return false;
+        } else if (std.mem.eql(u8, op, "get-info")) {
+            if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                const key = cmd.list[1].atom;
+                if (std.mem.eql(u8, key, ":name")) {
+                    try writer.writeAll("(:name \"lemma\")\n");
+                } else if (std.mem.eql(u8, key, ":version")) {
+                    try writer.writeAll("(:version \"1.0.0\")\n");
+                } else if (std.mem.eql(u8, key, ":all-statistics")) {
+                    try self.writeStats(writer);
+                } else {
+                    try writer.print("({s} \"supported\")\n", .{key});
+                }
+            }
+        } else if (std.mem.eql(u8, op, "echo")) {
+            if (cmd.list.len != 2) return error.ParseError;
+            switch (cmd.list[1]) {
+                .str_lit => |st| {
+                    try writer.writeAll("\"");
+                    for (st) |ch| {
+                        if (ch == '"') try writer.writeAll("\"\"") else try writer.print("{c}", .{ch});
+                    }
+                    try writer.writeAll("\"\n");
+                },
+                .atom => |at| try writer.print("{s}\n", .{at}),
+                .list => return error.ParseError,
+            }
+        } else if (std.mem.eql(u8, op, "reset") or std.mem.eql(u8, op, "reset-assertions")) {
+            try self.resetState();
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "exit")) {
+            if (self.opt_print_success) try writer.writeAll("success\n");
+            return true;
+        } else if (std.mem.eql(u8, op, "declare-sort")) {
+            if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
+            _ = try self.declareSort(cmd.list[1].atom);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "declare-datatype")) {
+            try self.handleDeclareDatatype(cmd.list[1..]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "declare-datatypes")) {
+            try self.handleDeclareDatatypes(cmd.list[1..]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "declare-const")) {
+            if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
+            const s = try self.parseSort(cmd.list[2]);
+            try self.declareFun(cmd.list[1].atom, &.{}, s);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "declare-fun")) {
+            if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
+            const args_sexpr = cmd.list[2].list;
+            const arg_sorts = try self.allocator.alloc(Sort, args_sexpr.len);
+            defer self.allocator.free(arg_sorts);
+            for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
+            const ret_sort = try self.parseSort(cmd.list[3]);
+            try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "define-fun")) {
+            try self.handleDefineFun(cmd.list[1..]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "define-fun-rec")) {
+            try self.handleDefineFunRec(cmd.list[1..]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "define-funs-rec")) {
+            try self.handleDefineFunsRec(cmd.list[1..]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "assert")) {
+            if (cmd.list.len != 2) return error.ParseError;
+            try self.handleAssert(cmd.list[1]);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "push")) {
+            var n: u32 = 1;
+            if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                n = std.fmt.parseInt(u32, cmd.list[1].atom, 10) catch return error.ParseError;
+            }
+            try self.pushScopes(n);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "pop")) {
+            var n: u32 = 1;
+            if (cmd.list.len == 2 and cmd.list[1] == .atom) {
+                n = std.fmt.parseInt(u32, cmd.list[1].atom, 10) catch return error.ParseError;
+            }
+            try self.popScopes(n);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "assert-soft")) {
+            if (cmd.list.len < 2) return error.ParseError;
+            const lit = try self.evalBool(cmd.list[1]);
+            var weight: u64 = 1;
+            var k: usize = 2;
+            while (k + 1 < cmd.list.len) : (k += 2) {
+                if (cmd.list[k] == .atom and std.mem.eql(u8, cmd.list[k].atom, ":weight") and cmd.list[k + 1] == .atom) {
+                    weight = std.fmt.parseInt(u64, cmd.list[k + 1].atom, 10) catch return error.ParseError;
+                }
+            }
+            if (weight > 0) try self.soft_clauses.append(self.allocator, .{ .lit = lit, .weight = weight });
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "minimize") or std.mem.eql(u8, op, "maximize")) {
+            if (cmd.list.len != 2) return error.ParseError;
+            var li = try self.evalInt(cmd.list[1]);
+            defer li.deinit(self.allocator);
+            const dir: omt_mod.ObjDirection = if (std.mem.eql(u8, op, "minimize")) .minimize else .maximize;
+            const copy = try self.allocator.dupe(lia_mod.Term, li.terms.items);
+            errdefer self.allocator.free(copy);
+            try self.objectives.append(self.allocator, .{ .direction = dir, .terms = copy, .constant = li.constant });
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "check-sat")) {
+            const res = try self.runCheckSatOrOptimize(&.{});
+            self.last_result = res;
+            switch (res) {
+                .sat => try writer.writeAll("sat\n"),
+                .unsat => try writer.writeAll("unsat\n"),
+                .unknown => try writer.writeAll("unknown\n"),
+            }
+        } else if (std.mem.eql(u8, op, "check-sat-assuming")) {
+            if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
+            const res = try self.handleCheckSatAssuming(cmd.list[1].list);
+            self.last_result = res;
+            switch (res) {
+                .sat => try writer.writeAll("sat\n"),
+                .unsat => try writer.writeAll("unsat\n"),
+                .unknown => try writer.writeAll("unknown\n"),
+            }
+        } else if (std.mem.eql(u8, op, "get-unsat-core")) {
+            try self.writeUnsatCore(writer);
+        } else if (std.mem.eql(u8, op, "get-value")) {
+            if (cmd.list.len != 2 or cmd.list[1] != .list) return error.ParseError;
+            try self.writeGetValue(cmd.list[1].list, writer);
+        } else if (std.mem.eql(u8, op, "get-proof")) {
+            try self.writeProof(writer);
+        } else if (std.mem.eql(u8, op, "get-objectives")) {
+            try self.writeObjectives(writer);
+        } else if (std.mem.eql(u8, op, "get-model")) {
+            try self.writeModel(writer);
+        } else {
+            return error.UnsupportedCommand;
+        }
+        return false;
     }
 
     fn reserveDtName(self: *SmtLibRunner, name: []const u8) SmtLibError!dt_mod.DatatypeId {
@@ -952,10 +1083,11 @@ pub const SmtLibRunner = struct {
             .uninterpreted => |sid| .{ .selector_func_id = sel_fid, .kind = .uf, .param = sid },
             .int => .{ .selector_func_id = sel_fid, .kind = .int, .param = 0 },
             .bv => |w| .{ .selector_func_id = sel_fid, .kind = .bv, .param = w },
+            .fp => |fmt| .{ .selector_func_id = sel_fid, .kind = .bv, .param = fmt.info().width },
             .bool_ => .{ .selector_func_id = sel_fid, .kind = .bool_, .param = 0 },
             .array => |asid| .{ .selector_func_id = sel_fid, .kind = .array, .param = asid },
             .datatype => |dtid| .{ .selector_func_id = sel_fid, .kind = .datatype, .param = dtid },
-            .string, .reglan, .real => .{ .selector_func_id = sel_fid, .kind = .uf, .param = std.math.maxInt(u32) },
+            .string, .reglan, .real, .rounding_mode => .{ .selector_func_id = sel_fid, .kind = .uf, .param = std.math.maxInt(u32) },
         };
     }
 
@@ -965,11 +1097,19 @@ pub const SmtLibRunner = struct {
             .array => |a| a.term,
             .datatype => |d| d.term,
             .string => |st| st,
-            .reglan, .real, .bv_wide => return error.UnsupportedTerm,
+            .reglan, .real, .bv_wide, .rounding_mode => return error.UnsupportedTerm,
             .int => |*li| try self.intToEufTerm(li),
             .bv => |bv_val| blk: {
                 const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
                 try self.smt.registerSharedBvTerm(et, bv_val);
+                break :blk et;
+            },
+            .fp => |fv| blk: {
+                self.has_shared_euf_fp = true;
+                var fp_b = self.smt.fpBuilder();
+                const lowered = try self.fp_engine.ensureNodeLowered(&fp_b, fv.node);
+                const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
+                try self.smt.registerSharedBvTerm(et, lowered.bits);
                 break :blk et;
             },
             .bool_ => |lit| blk: {
@@ -1021,11 +1161,21 @@ pub const SmtLibRunner = struct {
                 try self.smt.registerSharedBvTerm(term, fresh);
                 break :blk .{ .bv = fresh };
             },
+            .fp => |fmt| blk: {
+                self.has_shared_euf_fp = true;
+                const bv_bits = if (self.smt.getSharedBvVal(term)) |existing| existing else blk2: {
+                    const fresh = try self.smt.bv.bvFresh(fmt.info().width);
+                    try self.smt.registerSharedBvTerm(term, fresh);
+                    break :blk2 fresh;
+                };
+                const nid = try self.fp_engine.mkNode(fmt, .{ .bv_bits = bv_bits });
+                break :blk .{ .fp = .{ .fmt = fmt, .node = nid } };
+            },
             .string => blk: {
                 _ = try self.smt.registerStringTerm(term);
                 break :blk .{ .string = term };
             },
-            .reglan, .real => error.UnsupportedTerm,
+            .reglan, .real, .rounding_mode => error.UnsupportedTerm,
         };
     }
 
@@ -1049,6 +1199,10 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, a, "Real")) return .real;
                 if (std.mem.eql(u8, a, "String")) return .string;
                 if (std.mem.eql(u8, a, "RegLan")) return .reglan;
+                if (std.mem.eql(u8, a, "Float16")) return .{ .fp = .f16 };
+                if (std.mem.eql(u8, a, "Float32")) return .{ .fp = .f32 };
+                if (std.mem.eql(u8, a, "Float64")) return .{ .fp = .f64 };
+                if (std.mem.eql(u8, a, "RoundingMode")) return .rounding_mode;
                 if (self.dt_sorts.get(a)) |dt_id| return .{ .datatype = dt_id };
                 const sid = self.sorts.get(a) orelse try self.declareSort(a);
                 return .{ .uninterpreted = sid };
@@ -1060,6 +1214,15 @@ pub const SmtLibRunner = struct {
                     const w = std.fmt.parseInt(u8, items[2].atom, 10) catch return error.ParseError;
                     if (w == 0 or w > 128) return error.InvalidWidth;
                     return .{ .bv = w };
+                }
+                if (items.len == 4 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "_") and
+                    items[1] == .atom and std.mem.eql(u8, items[1].atom, "FloatingPoint") and
+                    items[2] == .atom and items[3] == .atom)
+                {
+                    const eb = std.fmt.parseInt(u32, items[2].atom, 10) catch return error.ParseError;
+                    const sb = std.fmt.parseInt(u32, items[3].atom, 10) catch return error.ParseError;
+                    const fmt = fp_mod.FpFormat.fromEbSb(eb, sb) orelse return error.UnsupportedTerm;
+                    return .{ .fp = fmt };
                 }
                 if (items.len == 3 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "Array")) {
                     const idx_s = try self.parseSort(items[1]);
@@ -1106,6 +1269,12 @@ pub const SmtLibRunner = struct {
                         const nid = self.bv_prop_solver.bvVar(w) catch return error.OutOfMemory;
                         decl.const_bv_wide = .{ .width = w, .node = nid, .var_ord = v_ord };
                     }
+                },
+                .fp => |fmt| {
+                    decl.const_fp_node = try self.fp_engine.mkVar(fmt);
+                },
+                .rounding_mode => {
+                    decl.const_rm_id = try self.fp_engine.mkRmVar();
                 },
                 .uninterpreted => |sid| {
                     const et = try self.smt.mkEufConst(fid);
@@ -1183,6 +1352,9 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, a, "re.none")) return .{ .reglan = self.smt.strings.re.reNone() };
                 if (std.mem.eql(u8, a, "re.all")) return .{ .reglan = self.smt.strings.re.reAll() };
                 if (std.mem.eql(u8, a, "re.allchar")) return .{ .reglan = self.smt.strings.re.reAllChar() };
+                if (fp_mod.RoundingMode.fromSmtName(a)) |rm| {
+                    return .{ .rounding_mode = try self.fp_engine.mkRmConst(rm) };
+                }
 
                 // Check let-bindings (innermost first).
                 var idx: usize = self.let_env.items.len;
@@ -1252,6 +1424,8 @@ pub const SmtLibRunner = struct {
                         .{ .bv = cbv }
                     else
                         .{ .bv_wide = .{ .width = decl.const_bv_wide.?.width, .node = decl.const_bv_wide.?.node } },
+                    .fp => |fmt| .{ .fp = .{ .fmt = fmt, .node = decl.const_fp_node.? } },
+                    .rounding_mode => .{ .rounding_mode = decl.const_rm_id.? },
                     .uninterpreted => |sid| .{ .uf = .{ .sort_id = sid, .term = decl.const_euf_term.? } },
                     .array => |asid| .{ .array = .{ .sort_id = asid, .term = decl.const_euf_term.? } },
                     .datatype => |dt_id| .{ .datatype = .{ .sort_id = dt_id, .term = decl.const_euf_term.? } },
@@ -1262,7 +1436,7 @@ pub const SmtLibRunner = struct {
             .list => |items| {
                 if (items.len == 0) return error.ParseError;
 
-                // Indexed operators `(_ bv<val> <w>)` or `((_ extract hi lo) x)`.
+                // Indexed constants `(_ bv<val> <w>)` or `(_ +zero/+oo/-zero/-oo/NaN eb sb)`.
                 if (items[0] == .atom and std.mem.eql(u8, items[0].atom, "_")) {
                     if (items.len == 3 and items[1] == .atom and items[2] == .atom and
                         std.mem.startsWith(u8, items[1].atom, "bv"))
@@ -1277,6 +1451,26 @@ pub const SmtLibRunner = struct {
                             const nid = self.bv_prop_solver.bvConst(val, w) catch return error.OutOfMemory;
                             return .{ .bv_wide = .{ .width = w, .node = nid } };
                         }
+                    }
+                    if (items.len == 4 and items[1] == .atom and items[2] == .atom and items[3] == .atom) {
+                        const tag = items[1].atom;
+                        const eb = std.fmt.parseInt(u32, items[2].atom, 10) catch return error.ParseError;
+                        const sb = std.fmt.parseInt(u32, items[3].atom, 10) catch return error.ParseError;
+                        const fmt = fp_mod.FpFormat.fromEbSb(eb, sb) orelse return error.UnsupportedTerm;
+                        const fi = fmt.info();
+                        const raw: u64 = if (std.mem.eql(u8, tag, "+zero"))
+                            fi.pos_zero
+                        else if (std.mem.eql(u8, tag, "-zero"))
+                            fi.neg_zero
+                        else if (std.mem.eql(u8, tag, "+oo"))
+                            (if (fi.has_inf) fi.pos_inf else fi.canonical_qnan)
+                        else if (std.mem.eql(u8, tag, "-oo"))
+                            (if (fi.has_inf) fi.neg_inf else fi.canonical_qnan)
+                        else if (std.mem.eql(u8, tag, "NaN"))
+                            fi.canonical_qnan
+                        else
+                            return error.UnsupportedTerm;
+                        return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
                     }
                     return error.UnsupportedTerm;
                 }
@@ -1506,7 +1700,15 @@ pub const SmtLibRunner = struct {
                             try self.smt.assertClause(&.{ cond, eq_e });
                             break :blk .{ .bv_wide = .{ .width = tw.width, .node = res_n } };
                         },
-                        .reglan => return error.UnsupportedTerm,
+                        .fp => |tf| blk: {
+                            const res_n = try self.fp_engine.mkVar(tf.fmt);
+                            const eq_t = try self.mkFpAtomLit(.smt_eq, res_n, tf.node);
+                            const eq_e = try self.mkFpAtomLit(.smt_eq, res_n, e.fp.node);
+                            try self.smt.assertClause(&.{ sat.neg(cond), eq_t });
+                            try self.smt.assertClause(&.{ cond, eq_e });
+                            break :blk .{ .fp = .{ .fmt = tf.fmt, .node = res_n } };
+                        },
+                        .reglan, .rounding_mode => return error.UnsupportedTerm,
                     };
                 }
 
@@ -1621,6 +1823,9 @@ pub const SmtLibRunner = struct {
                     return .{ .bool_ = lit };
                 }
 
+                // QF_FP IEEE-754 Floating-Point operators
+                if (try self.tryEvalFpOp(op, args)) |fp_eval| return fp_eval;
+
                 // QF_S / QF_SLIA String & Regular Expression operators
                 if (try self.tryEvalStrRegexOp(op, args)) |str_eval| return str_eval;
 
@@ -1668,6 +1873,8 @@ pub const SmtLibRunner = struct {
                     break :blk .{ .int = li };
                 },
                 .bv => |w| .{ .bv = try self.smt.bv.bvFresh(w) },
+                .fp => |fmt| .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkVar(fmt) } },
+                .rounding_mode => .{ .rounding_mode = try self.fp_engine.mkRmVar() },
                 .uninterpreted => |sid| blk: {
                     const t = try self.smt.mkEufConst(self.smt.newFuncSymbol());
                     try self.smt.mbqi.registerUfSortTerm(sid, t);
@@ -2015,6 +2222,94 @@ pub const SmtLibRunner = struct {
             defer av.deinit(self.allocator);
             if (av != .datatype or av.datatype.sort_id != decl.dt_role.ctor.dt_id) return error.TypeMismatch;
             return .{ .bool_ = try self.smt.mkDtTester(decl.dt_role.ctor.dt_id, decl.dt_role.ctor.ctor_idx, av.datatype.term) };
+        }
+        if (std.mem.eql(u8, op, "to_fp") or std.mem.eql(u8, op, "to_fp_unsigned")) {
+            if (idx_list.len != 4 or idx_list[2] != .atom or idx_list[3] != .atom) return error.ParseError;
+            const eb = std.fmt.parseInt(u32, idx_list[2].atom, 10) catch return error.ParseError;
+            const sb = std.fmt.parseInt(u32, idx_list[3].atom, 10) catch return error.ParseError;
+            const fmt = fp_mod.FpFormat.fromEbSb(eb, sb) orelse return error.UnsupportedTerm;
+            const is_unsigned = std.mem.eql(u8, op, "to_fp_unsigned");
+
+            if (!is_unsigned and args.len == 1) {
+                // `((_ to_fp eb sb) (_ BitVec m))` IEEE-754 bit-pattern reinterpretation!
+                var av = try self.evalTerm(args[0]);
+                defer av.deinit(self.allocator);
+                if (av != .bv or av.bv.width != fmt.info().width) return error.TypeMismatch;
+                if (av.bv.isConst()) |raw| {
+                    return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                }
+                return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkNode(fmt, .{ .bv_bits = av.bv }) } };
+            }
+
+            if (args.len != 2) return error.ArityMismatch;
+            const rm_id = try self.evalRoundingMode(args[0]);
+            const concrete_rm: ?fp_mod.RoundingMode = switch (self.fp_engine.rm_nodes.items[rm_id]) {
+                .concrete => |crm| crm,
+                .symbolic_var => null,
+            };
+
+            if (!is_unsigned and concrete_rm != null) {
+                if (tryParseExactRationalSExpr(args[1])) |rat| {
+                    const raw = fp_mod.SoftFloat.fromRealRatioRm(concrete_rm.?, fmt, rat.num, rat.den, rat.neg);
+                    return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                }
+            }
+
+            var av = try self.evalTerm(args[1]);
+            defer av.deinit(self.allocator);
+            switch (av) {
+                .fp => |src_fp| {
+                    if (is_unsigned) return error.TypeMismatch;
+                    const src_nd = self.fp_engine.nodes.items[src_fp.node];
+                    if (concrete_rm != null and src_nd.op == .const_) {
+                        const raw = fp_mod.SoftFloat.castRm(concrete_rm.?, src_fp.fmt, src_nd.op.const_, fmt);
+                        return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                    }
+                    const nid = try self.fp_engine.mkNode(fmt, .{ .cast = .{ .rm = rm_id, .src = src_fp.node } });
+                    return .{ .fp = .{ .fmt = fmt, .node = nid } };
+                },
+                .bv => |bval| {
+                    if (concrete_rm != null) {
+                        if (bval.isConst()) |c| {
+                            const raw = if (is_unsigned)
+                                fp_mod.SoftFloat.fromUnsignedIntRm(concrete_rm.?, fmt, c)
+                            else blk: {
+                                const w = bval.width;
+                                const sign_mask = @as(u64, 1) << @intCast(w - 1);
+                                const sval: i128 = if ((c & sign_mask) != 0)
+                                    @as(i128, c) - (@as(i128, 1) << @intCast(w))
+                                else
+                                    @as(i128, c);
+                                break :blk fp_mod.SoftFloat.fromSignedIntRm(concrete_rm.?, fmt, sval);
+                            };
+                            return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                        }
+                    }
+                    const nid = try self.fp_engine.mkNode(fmt, .{ .bv_conv = .{ .rm = rm_id, .src_bv = bval, .is_signed = !is_unsigned } });
+                    return .{ .fp = .{ .fmt = fmt, .node = nid } };
+                },
+                .int => |*li| {
+                    if (is_unsigned) return error.TypeMismatch;
+                    if (concrete_rm != null) {
+                        if (li.isConst()) |ic| {
+                            const raw = fp_mod.SoftFloat.fromSignedIntRm(concrete_rm.?, fmt, ic);
+                            return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                        }
+                    }
+                    return error.UnsupportedTerm;
+                },
+                .real => |*lr| {
+                    if (is_unsigned) return error.TypeMismatch;
+                    if (concrete_rm != null) {
+                        if (lr.isConst()) |rc| {
+                            const raw = fp_mod.SoftFloat.castRm(concrete_rm.?, .f64, @bitCast(rc), fmt);
+                            return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                        }
+                    }
+                    return error.UnsupportedTerm;
+                },
+                else => return error.TypeMismatch,
+            }
         }
         return error.UnsupportedTerm;
     }
@@ -2388,6 +2683,8 @@ pub const SmtLibRunner = struct {
             .datatype => |da| try self.smt.mkEufEq(da.term, b.datatype.term),
             .string => |sa| try self.smt.mkEufEq(sa, b.string),
             .reglan => error.UnsupportedTerm,
+            .fp => |fa| try self.mkFpAtomLit(.smt_eq, fa.node, b.fp.node),
+            .rounding_mode => |rma| try self.evalRmEq(rma, b.rounding_mode),
             .real => |*ra| try self.evalRealEq(ra, &b.real),
             .bv => |ba| if (b.* == .bv_wide) blk: {
                 const wa = try self.toWideBv(a);
@@ -2451,6 +2748,7 @@ pub const SmtLibRunner = struct {
     }
 
     fn handleAssert(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
+        self.smt.backtrackToRoot();
         const before_named = self.named_assertions.items.len;
         var v = try self.evalTerm(body);
         defer v.deinit(self.allocator);
@@ -3129,6 +3427,7 @@ pub const SmtLibRunner = struct {
         if (self.smt.quant.hasAxioms() or self.smt.mbqi.hasAxioms()) return false;
         if (self.smt.strings.hasStrings() or self.smt.datatypes.hasDatatypes()) return false;
         if (self.nra_solver.vars.items.len > 0 or self.wide_bv_atoms.items.len > 0) return false;
+        if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) return false;
         return true;
     }
 
@@ -3203,6 +3502,15 @@ pub const SmtLibRunner = struct {
         self.last_maxsmt_cost = null;
         for (self.last_unsat_core_names.items) |nm| self.allocator.free(nm);
         self.last_unsat_core_names.clearRetainingCapacity();
+        if (self.last_fp_node_vals) |fv| {
+            self.allocator.free(fv);
+            self.last_fp_node_vals = null;
+        }
+        if (self.last_fp_rm_vals) |rv| {
+            self.allocator.free(rv);
+            self.last_fp_rm_vals = null;
+        }
+        self.last_fp_from_softfloat = false;
         if (self.last_wide_bv_model) |wm| {
             self.allocator.free(wm);
             self.last_wide_bv_model = null;
@@ -3219,6 +3527,10 @@ pub const SmtLibRunner = struct {
             if (na.tracked_in_core) try all_assumps.append(self.allocator, na.lit);
         }
         try all_assumps.appendSlice(self.allocator, extra_assumptions);
+
+        if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) {
+            return self.solveFpLoop(all_assumps.items);
+        }
 
         if (self.wide_bv_atoms.items.len > 0) {
             return self.solveWideBvLoop(all_assumps.items);
@@ -3817,6 +4129,14 @@ pub const SmtLibRunner = struct {
                 const val = try self.evalWideBvNodeModel(bw.node);
                 try writer.print("(_ bv{d} {d})", .{ val, bw.width });
             },
+            .fp => |fv| {
+                const raw = self.getFpNodeModelBits(fv.node);
+                try writeFpBitLiteral(writer, fv.fmt, raw);
+            },
+            .rounding_mode => |rm_id| {
+                const rm = self.getRmModelVal(rm_id);
+                try writer.writeAll(rm.smtName());
+            },
             .uf => |u| {
                 const rep = self.smt.getEufRep(u.term);
                 try writer.print("{s}!val!{d}", .{ self.sort_names.items[u.sort_id], rep });
@@ -3933,7 +4253,12 @@ pub const SmtLibRunner = struct {
             .real => try writer.writeAll("Real"),
             .string => try writer.writeAll("String"),
             .reglan => try writer.writeAll("RegLan"),
+            .rounding_mode => try writer.writeAll("RoundingMode"),
             .bv => |w| try writer.print("(_ BitVec {d})", .{w}),
+            .fp => |fmt| {
+                const fi = fmt.info();
+                try writer.print("(_ FloatingPoint {d} {d})", .{ fi.exp_bits, fi.sig_bits });
+            },
             .uninterpreted => |sid| try writer.writeAll(self.sort_names.items[sid]),
             .datatype => |dtid| try writer.writeAll(self.dt_names.items[dtid]),
             .array => |asid| try writer.print("Array!{d}", .{asid}),
@@ -4040,6 +4365,17 @@ pub const SmtLibRunner = struct {
                         try writer.print("  (define-fun {s} () (_ BitVec {d}) (_ bv{d} {d}))\n", .{ decl.name, w, val, w });
                     }
                 },
+                .fp => |fmt| {
+                    const fi = fmt.info();
+                    const raw = self.getFpNodeModelBits(decl.const_fp_node.?);
+                    try writer.print("  (define-fun {s} () (_ FloatingPoint {d} {d}) ", .{ decl.name, fi.exp_bits, fi.sig_bits });
+                    try writeFpBitLiteral(writer, fmt, raw);
+                    try writer.writeAll(")\n");
+                },
+                .rounding_mode => {
+                    const rm = self.getRmModelVal(decl.const_rm_id.?);
+                    try writer.print("  (define-fun {s} () RoundingMode {s})\n", .{ decl.name, rm.smtName() });
+                },
                 .array => |asid| {
                     const rep = self.smt.getEufRep(decl.const_euf_term.?);
                     try writer.print("  (define-fun {s} () Array!{d} arr!val!{d})\n", .{ decl.name, asid, rep });
@@ -4079,5 +4415,619 @@ pub const SmtLibRunner = struct {
             }
         }
         try writer.writeAll(")\n");
+    }
+
+    // --- Phase 10 (`v1.0.0`): Hybrid `QF_FP` Evaluation, Pruning, & Bit-Blast Loop ---
+
+    const ExactRationalLit = struct {
+        num: u128,
+        den: u128,
+        neg: bool,
+    };
+
+    fn parseDecToRatio(s: []const u8) ?struct { num: u128, den: u128 } {
+        if (s.len == 0) return null;
+        var num: u128 = 0;
+        var den: u128 = 1;
+        var seen_dot = false;
+        var any_digit = false;
+        for (s) |c| {
+            if (c == '.') {
+                if (seen_dot) return null;
+                seen_dot = true;
+                continue;
+            }
+            if (c < '0' or c > '9') return null;
+            any_digit = true;
+            num = std.math.mul(u128, num, 10) catch return null;
+            num = std.math.add(u128, num, c - '0') catch return null;
+            if (seen_dot) {
+                den = std.math.mul(u128, den, 10) catch return null;
+            }
+        }
+        if (!any_digit) return null;
+        return .{ .num = num, .den = den };
+    }
+
+    fn tryParseExactRationalSExpr(s: SExpr) ?ExactRationalLit {
+        switch (s) {
+            .str_lit => return null,
+            .atom => |a| {
+                const r = parseDecToRatio(a) orelse return null;
+                return .{ .num = r.num, .den = r.den, .neg = false };
+            },
+            .list => |items| {
+                if (items.len == 2 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "-")) {
+                    const sub = tryParseExactRationalSExpr(items[1]) orelse return null;
+                    return .{ .num = sub.num, .den = sub.den, .neg = !sub.neg };
+                }
+                if (items.len == 3 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "/")) {
+                    const rn = tryParseExactRationalSExpr(items[1]) orelse return null;
+                    const rd = tryParseExactRationalSExpr(items[2]) orelse return null;
+                    if (rd.num == 0) return null;
+                    const num = std.math.mul(u128, rn.num, rd.den) catch return null;
+                    const den = std.math.mul(u128, rn.den, rd.num) catch return null;
+                    return .{ .num = num, .den = den, .neg = rn.neg != rd.neg };
+                }
+                return null;
+            },
+        }
+    }
+
+    fn evalRoundingMode(self: *SmtLibRunner, s: SExpr) SmtLibError!fp_mod.FpRmId {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .rounding_mode) return error.TypeMismatch;
+        return v.rounding_mode;
+    }
+
+    fn evalFpVal(self: *SmtLibRunner, s: SExpr) SmtLibError!struct { fmt: fp_mod.FpFormat, node: fp_mod.FpNodeId } {
+        var v = try self.evalTerm(s);
+        defer v.deinit(self.allocator);
+        if (v != .fp) return error.TypeMismatch;
+        return .{ .fmt = v.fp.fmt, .node = v.fp.node };
+    }
+
+    fn evalRmEq(self: *SmtLibRunner, a: fp_mod.FpRmId, b: fp_mod.FpRmId) SmtLibError!sat.Lit {
+        if (a == b) return self.true_lit;
+        const rna = self.fp_engine.rm_nodes.items[a];
+        const rnb = self.fp_engine.rm_nodes.items[b];
+        if (rna == .concrete and rnb == .concrete) {
+            return if (rna.concrete == rnb.concrete) self.true_lit else sat.neg(self.true_lit);
+        }
+        self.has_shared_euf_fp = true;
+        var fp_b = self.smt.fpBuilder();
+        const la = try self.ensureRmLoweredBounded(&fp_b, a);
+        const lb = try self.ensureRmLoweredBounded(&fp_b, b);
+        const bva = switch (la) {
+            .concrete => |c| try bv_mod.BvBuilder.bvConst(3, @intFromEnum(c)),
+            .symbolic => |sv| sv,
+        };
+        const bvb = switch (lb) {
+            .concrete => |c| try bv_mod.BvBuilder.bvConst(3, @intFromEnum(c)),
+            .symbolic => |sv| sv,
+        };
+        return self.smt.blastBvPred(try self.smt.bv.bvEq(bva, bvb));
+    }
+
+    fn ensureRmLoweredBounded(self: *SmtLibRunner, fp_b: *fp_mod.FpBuilder, rm_id: fp_mod.FpRmId) SmtLibError!fp_mod.RmVal {
+        const had_bv = switch (self.fp_engine.rm_nodes.items[rm_id]) {
+            .concrete => true,
+            .symbolic_var => |sv| sv.cached_bv != null,
+        };
+        const rv = try self.fp_engine.ensureRmLowered(fp_b, rm_id);
+        if (!had_bv and rv == .symbolic) {
+            const le4 = try self.smt.blastBvPred(try self.smt.bv.bvUle(rv.symbolic, try bv_mod.BvBuilder.bvConst(3, 4)));
+            try self.smt.assertLit(le4);
+        }
+        return rv;
+    }
+
+    fn mkFpAtomLit(self: *SmtLibRunner, kind: fp_mod.FpTheoryEngine.AtomKind, a: fp_mod.FpNodeId, b: fp_mod.FpNodeId) SmtLibError!sat.Lit {
+        const na = self.fp_engine.nodes.items[a];
+        if (na.op == .const_) {
+            const fmt = na.fmt;
+            const ca = na.op.const_;
+            switch (kind) {
+                .is_nan => return if (fp_mod.SoftFloat.isNaN(fmt, ca)) self.true_lit else sat.neg(self.true_lit),
+                .is_inf => return if (fp_mod.SoftFloat.isInf(fmt, ca)) self.true_lit else sat.neg(self.true_lit),
+                .is_zero => return if (fp_mod.SoftFloat.isZero(fmt, ca)) self.true_lit else sat.neg(self.true_lit),
+                .is_normal => {
+                    const cls = fp_mod.SoftFloat.classify(fmt, ca);
+                    return if (cls == .pos_norm or cls == .neg_norm) self.true_lit else sat.neg(self.true_lit);
+                },
+                .is_subnormal => return if (fp_mod.SoftFloat.isSubnormal(fmt, ca)) self.true_lit else sat.neg(self.true_lit),
+                .is_pos => return if (!fp_mod.SoftFloat.isNaN(fmt, ca) and fp_mod.SoftFloat.signBit(fmt, ca) == 0) self.true_lit else sat.neg(self.true_lit),
+                .is_neg => return if (!fp_mod.SoftFloat.isNaN(fmt, ca) and fp_mod.SoftFloat.signBit(fmt, ca) == 1) self.true_lit else sat.neg(self.true_lit),
+                .smt_eq, .fp_eq, .fp_lt, .fp_le => {
+                    const nb = self.fp_engine.nodes.items[b];
+                    if (nb.op == .const_) {
+                        const cb = nb.op.const_;
+                        const ok = switch (kind) {
+                            .smt_eq => fp_mod.SoftFloat.smtEq(fmt, ca, cb),
+                            .fp_eq => fp_mod.SoftFloat.ieeeEq(fmt, ca, cb),
+                            .fp_lt => fp_mod.SoftFloat.lt(fmt, ca, cb),
+                            .fp_le => fp_mod.SoftFloat.le(fmt, ca, cb),
+                            else => unreachable,
+                        };
+                        return if (ok) self.true_lit else sat.neg(self.true_lit);
+                    }
+                },
+            }
+        }
+
+        for (self.fp_engine.atoms.items) |at| {
+            if (at.kind == kind and at.a == a and at.b == b) return at.pos_lit_raw;
+        }
+        const lit = try self.smt.newBoolVar();
+        _ = try self.fp_engine.addAtom(lit, kind, a, b);
+        return lit;
+    }
+
+    fn tryEvalFpOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!?EvalVal {
+        if (std.mem.eql(u8, op, "fp")) {
+            if (args.len != 3) return error.ArityMismatch;
+            var vs = try self.evalTerm(args[0]);
+            defer vs.deinit(self.allocator);
+            var ve = try self.evalTerm(args[1]);
+            defer ve.deinit(self.allocator);
+            var vm = try self.evalTerm(args[2]);
+            defer vm.deinit(self.allocator);
+            if (vs != .bv or ve != .bv or vm != .bv or vs.bv.width != 1) return error.TypeMismatch;
+            const eb: u32 = ve.bv.width;
+            const sb: u32 = @as(u32, vm.bv.width) + 1;
+            const fmt = fp_mod.FpFormat.fromEbSb(eb, sb) orelse return error.UnsupportedTerm;
+            if (vs.bv.isConst()) |cs| {
+                if (ve.bv.isConst()) |ce| {
+                    if (vm.bv.isConst()) |cm| {
+                        const raw = fp_mod.SoftFloat.packRaw(fmt, @intCast(cs & 1), ce, cm);
+                        return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw) } };
+                    }
+                }
+            }
+            const se = try bv_mod.BvBuilder.bvConcat(vs.bv, ve.bv);
+            const full_bv = try bv_mod.BvBuilder.bvConcat(se, vm.bv);
+            return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkNode(fmt, .{ .bv_bits = full_bv }) } };
+        }
+
+        if (!std.mem.startsWith(u8, op, "fp.")) return null;
+
+        if (std.mem.eql(u8, op, "fp.neg") or std.mem.eql(u8, op, "fp.abs")) {
+            if (args.len != 1) return error.ArityMismatch;
+            const fa = try self.evalFpVal(args[0]);
+            const na = self.fp_engine.nodes.items[fa.node];
+            if (na.op == .const_) {
+                const raw = if (std.mem.eql(u8, op, "fp.neg"))
+                    fp_mod.SoftFloat.neg(fa.fmt, na.op.const_)
+                else
+                    fp_mod.SoftFloat.abs(fa.fmt, na.op.const_);
+                return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkConst(fa.fmt, raw) } };
+            }
+            const nop: fp_mod.FpTheoryEngine.NodeOp = if (std.mem.eql(u8, op, "fp.neg"))
+                .{ .neg = fa.node }
+            else
+                .{ .abs = fa.node };
+            return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkNode(fa.fmt, nop) } };
+        }
+
+        if (std.mem.eql(u8, op, "fp.sqrt") or std.mem.eql(u8, op, "fp.roundToIntegral")) {
+            if (args.len != 2) return error.ArityMismatch;
+            const rm_id = try self.evalRoundingMode(args[0]);
+            const fa = try self.evalFpVal(args[1]);
+            const na = self.fp_engine.nodes.items[fa.node];
+            const rmn = self.fp_engine.rm_nodes.items[rm_id];
+            if (rmn == .concrete and na.op == .const_) {
+                const raw = if (std.mem.eql(u8, op, "fp.sqrt"))
+                    fp_mod.SoftFloat.sqrtRm(rmn.concrete, fa.fmt, na.op.const_)
+                else
+                    fp_mod.SoftFloat.roundToIntegralRm(rmn.concrete, fa.fmt, na.op.const_);
+                return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkConst(fa.fmt, raw) } };
+            }
+            const nop: fp_mod.FpTheoryEngine.NodeOp = if (std.mem.eql(u8, op, "fp.sqrt"))
+                .{ .sqrt = .{ .rm = rm_id, .a = fa.node } }
+            else
+                .{ .round_to_integral = .{ .rm = rm_id, .a = fa.node } };
+            return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkNode(fa.fmt, nop) } };
+        }
+
+        if (std.mem.eql(u8, op, "fp.min") or std.mem.eql(u8, op, "fp.max")) {
+            if (args.len != 2) return error.ArityMismatch;
+            const fa = try self.evalFpVal(args[0]);
+            const fb = try self.evalFpVal(args[1]);
+            if (fa.fmt != fb.fmt) return error.TypeMismatch;
+            const na = self.fp_engine.nodes.items[fa.node];
+            const nb = self.fp_engine.nodes.items[fb.node];
+            if (na.op == .const_ and nb.op == .const_) {
+                const raw = if (std.mem.eql(u8, op, "fp.min"))
+                    fp_mod.SoftFloat.minNum(fa.fmt, na.op.const_, nb.op.const_)
+                else
+                    fp_mod.SoftFloat.maxNum(fa.fmt, na.op.const_, nb.op.const_);
+                return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkConst(fa.fmt, raw) } };
+            }
+            const nop: fp_mod.FpTheoryEngine.NodeOp = if (std.mem.eql(u8, op, "fp.min"))
+                .{ .min_num = .{ .a = fa.node, .b = fb.node } }
+            else
+                .{ .max_num = .{ .a = fa.node, .b = fb.node } };
+            return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkNode(fa.fmt, nop) } };
+        }
+
+        if (std.mem.eql(u8, op, "fp.add") or std.mem.eql(u8, op, "fp.sub") or
+            std.mem.eql(u8, op, "fp.mul") or std.mem.eql(u8, op, "fp.div"))
+        {
+            if (args.len != 3) return error.ArityMismatch;
+            const rm_id = try self.evalRoundingMode(args[0]);
+            const fa = try self.evalFpVal(args[1]);
+            const fb = try self.evalFpVal(args[2]);
+            if (fa.fmt != fb.fmt) return error.TypeMismatch;
+            const na = self.fp_engine.nodes.items[fa.node];
+            const nb = self.fp_engine.nodes.items[fb.node];
+            const rmn = self.fp_engine.rm_nodes.items[rm_id];
+            if (rmn == .concrete and na.op == .const_ and nb.op == .const_) {
+                const crm = rmn.concrete;
+                const raw = if (std.mem.eql(u8, op, "fp.add"))
+                    fp_mod.SoftFloat.addRm(crm, fa.fmt, na.op.const_, nb.op.const_)
+                else if (std.mem.eql(u8, op, "fp.sub"))
+                    fp_mod.SoftFloat.subRm(crm, fa.fmt, na.op.const_, nb.op.const_)
+                else if (std.mem.eql(u8, op, "fp.mul"))
+                    fp_mod.SoftFloat.mulRm(crm, fa.fmt, na.op.const_, nb.op.const_)
+                else
+                    fp_mod.SoftFloat.divRm(crm, fa.fmt, na.op.const_, nb.op.const_);
+                return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkConst(fa.fmt, raw) } };
+            }
+            const nop: fp_mod.FpTheoryEngine.NodeOp = if (std.mem.eql(u8, op, "fp.add"))
+                .{ .add = .{ .rm = rm_id, .a = fa.node, .b = fb.node } }
+            else if (std.mem.eql(u8, op, "fp.sub"))
+                .{ .sub = .{ .rm = rm_id, .a = fa.node, .b = fb.node } }
+            else if (std.mem.eql(u8, op, "fp.mul"))
+                .{ .mul = .{ .rm = rm_id, .a = fa.node, .b = fb.node } }
+            else
+                .{ .div = .{ .rm = rm_id, .a = fa.node, .b = fb.node } };
+            return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkNode(fa.fmt, nop) } };
+        }
+
+        if (std.mem.eql(u8, op, "fp.fma")) {
+            if (args.len != 4) return error.ArityMismatch;
+            const rm_id = try self.evalRoundingMode(args[0]);
+            const fa = try self.evalFpVal(args[1]);
+            const fb = try self.evalFpVal(args[2]);
+            const fc = try self.evalFpVal(args[3]);
+            if (fa.fmt != fb.fmt or fa.fmt != fc.fmt) return error.TypeMismatch;
+            const na = self.fp_engine.nodes.items[fa.node];
+            const nb = self.fp_engine.nodes.items[fb.node];
+            const nc = self.fp_engine.nodes.items[fc.node];
+            const rmn = self.fp_engine.rm_nodes.items[rm_id];
+            if (rmn == .concrete and na.op == .const_ and nb.op == .const_ and nc.op == .const_) {
+                const raw = fp_mod.SoftFloat.fmaRm(rmn.concrete, fa.fmt, na.op.const_, nb.op.const_, nc.op.const_);
+                return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkConst(fa.fmt, raw) } };
+            }
+            const nop: fp_mod.FpTheoryEngine.NodeOp = .{ .fma = .{ .rm = rm_id, .a = fa.node, .b = fb.node, .c = fc.node } };
+            return .{ .fp = .{ .fmt = fa.fmt, .node = try self.fp_engine.mkNode(fa.fmt, nop) } };
+        }
+
+        if (std.mem.eql(u8, op, "fp.isNaN") or std.mem.eql(u8, op, "fp.isInfinite") or
+            std.mem.eql(u8, op, "fp.isZero") or std.mem.eql(u8, op, "fp.isNormal") or
+            std.mem.eql(u8, op, "fp.isSubnormal") or std.mem.eql(u8, op, "fp.isPositive") or
+            std.mem.eql(u8, op, "fp.isNegative"))
+        {
+            if (args.len != 1) return error.ArityMismatch;
+            const fa = try self.evalFpVal(args[0]);
+            const kind: fp_mod.FpTheoryEngine.AtomKind = if (std.mem.eql(u8, op, "fp.isNaN"))
+                .is_nan
+            else if (std.mem.eql(u8, op, "fp.isInfinite"))
+                .is_inf
+            else if (std.mem.eql(u8, op, "fp.isZero"))
+                .is_zero
+            else if (std.mem.eql(u8, op, "fp.isNormal"))
+                .is_normal
+            else if (std.mem.eql(u8, op, "fp.isSubnormal"))
+                .is_subnormal
+            else if (std.mem.eql(u8, op, "fp.isPositive"))
+                .is_pos
+            else
+                .is_neg;
+            return .{ .bool_ = try self.mkFpAtomLit(kind, fa.node, 0) };
+        }
+
+        if (std.mem.eql(u8, op, "fp.eq") or std.mem.eql(u8, op, "fp.lt") or
+            std.mem.eql(u8, op, "fp.leq") or std.mem.eql(u8, op, "fp.gt") or
+            std.mem.eql(u8, op, "fp.geq"))
+        {
+            if (args.len < 2) return error.ArityMismatch;
+            var prev = try self.evalFpVal(args[0]);
+            var acc: ?sat.Lit = null;
+            for (args[1..]) |arg| {
+                const cur = try self.evalFpVal(arg);
+                if (prev.fmt != cur.fmt) return error.TypeMismatch;
+                const pair_lit = if (std.mem.eql(u8, op, "fp.eq"))
+                    try self.mkFpAtomLit(.fp_eq, prev.node, cur.node)
+                else if (std.mem.eql(u8, op, "fp.lt"))
+                    try self.mkFpAtomLit(.fp_lt, prev.node, cur.node)
+                else if (std.mem.eql(u8, op, "fp.leq"))
+                    try self.mkFpAtomLit(.fp_le, prev.node, cur.node)
+                else if (std.mem.eql(u8, op, "fp.gt"))
+                    try self.mkFpAtomLit(.fp_lt, cur.node, prev.node)
+                else
+                    try self.mkFpAtomLit(.fp_le, cur.node, prev.node);
+                acc = if (acc) |p| try self.smt.mkAnd(p, pair_lit) else pair_lit;
+                prev = cur;
+            }
+            return .{ .bool_ = acc.? };
+        }
+
+        if (std.mem.eql(u8, op, "fp.to_ieee_bv")) {
+            if (args.len != 1) return error.ArityMismatch;
+            const fa = try self.evalFpVal(args[0]);
+            self.has_shared_euf_fp = true;
+            var fp_b = self.smt.fpBuilder();
+            const lowered = try self.fp_engine.ensureNodeLowered(&fp_b, fa.node);
+            return .{ .bv = lowered.bits };
+        }
+
+        return error.UnsupportedTerm;
+    }
+
+    fn solveFpLoop(self: *SmtLibRunner, assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
+        const want_proof = self.opt_produce_proofs or self.smt.enable_proof_log;
+        var iter: u32 = 0;
+        while (iter < 512) : (iter += 1) {
+            const bres = try self.smt.checkSatWithAssumptions(assumptions);
+            if (bres == .unsat) {
+                try self.populateNamedUnsatCore();
+                return .unsat;
+            }
+            if (bres == .unknown) return .unknown;
+
+            var active_idxs: std.ArrayList(usize) = .empty;
+            defer active_idxs.deinit(self.allocator);
+            var active_signs: std.ArrayList(bool) = .empty;
+            defer active_signs.deinit(self.allocator);
+            var all_blasted = true;
+
+            for (self.fp_engine.atoms.items, 0..) |at, idx| {
+                const lv = self.smt.sat.litVal(at.pos_lit_raw);
+                if (lv == .true_ or lv == .false_) {
+                    try active_idxs.append(self.allocator, idx);
+                    try active_signs.append(self.allocator, lv == .true_);
+                    if (!at.blasted) all_blasted = false;
+                }
+            }
+
+            if (all_blasted) {
+                try self.populateFpModelFromBitBlast();
+                return .sat;
+            }
+
+            const n_nodes = self.fp_engine.nodes.items.len;
+            const abs_doms = try self.allocator.alloc(fp_mod.FpAbsVal, n_nodes);
+            defer self.allocator.free(abs_doms);
+
+            if (self.fp_engine.enable_abs_pruning and !want_proof) {
+                if (self.fp_engine.propagateAbstractDomains(active_idxs.items, active_signs.items, abs_doms)) {
+                    self.fp_engine.stats.abs_pruned_unsat += 1;
+                    if (active_idxs.items.len == 0) return .unsat;
+
+                    var core_idxs: std.ArrayList(usize) = .empty;
+                    defer core_idxs.deinit(self.allocator);
+                    var core_signs: std.ArrayList(bool) = .empty;
+                    defer core_signs.deinit(self.allocator);
+                    try core_idxs.appendSlice(self.allocator, active_idxs.items);
+                    try core_signs.appendSlice(self.allocator, active_signs.items);
+
+                    var k: usize = core_idxs.items.len;
+                    while (k > 0) {
+                        k -= 1;
+                        const saved_i = core_idxs.orderedRemove(k);
+                        const saved_s = core_signs.orderedRemove(k);
+                        if (!self.fp_engine.propagateAbstractDomains(core_idxs.items, core_signs.items, abs_doms)) {
+                            try core_idxs.insert(self.allocator, k, saved_i);
+                            try core_signs.insert(self.allocator, k, saved_s);
+                        }
+                    }
+
+                    self.smt.sat.backtrack(0);
+                    self.smt.backtrack(0);
+                    const saved_scopes = self.smt.sat.scope_lits.items.len;
+                    self.smt.sat.scope_lits.items.len = 0;
+                    defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+                    var block_cl: std.ArrayList(sat.Lit) = .empty;
+                    defer block_cl.deinit(self.allocator);
+                    for (core_idxs.items, core_signs.items) |aidx, is_pos| {
+                        const plit: sat.Lit = self.fp_engine.atoms.items[aidx].pos_lit_raw;
+                        try block_cl.append(self.allocator, if (is_pos) sat.neg(plit) else plit);
+                    }
+                    try self.smt.assertClause(block_cl.items);
+                    continue;
+                }
+            } else {
+                _ = self.fp_engine.propagateAbstractDomains(active_idxs.items, active_signs.items, abs_doms);
+            }
+
+            if (self.fp_engine.enable_softfloat_search and !self.has_shared_euf_fp and !self.fp_engine.hasExternalBvNodes() and
+                self.nra_solver.vars.items.len == 0 and self.wide_bv_atoms.items.len == 0 and
+                self.soft_clauses.items.len == 0 and self.objectives.items.len == 0)
+            {
+                const node_vals = try self.allocator.alloc(u64, n_nodes);
+                errdefer self.allocator.free(node_vals);
+                const rm_vals = try self.allocator.alloc(fp_mod.RoundingMode, self.fp_engine.rm_var_count);
+                errdefer self.allocator.free(rm_vals);
+
+                if (try self.fp_engine.tryFindSoftFloatWitness(active_idxs.items, active_signs.items, abs_doms, node_vals, rm_vals)) {
+                    self.fp_engine.stats.softfloat_witness_sat += 1;
+                    self.last_fp_node_vals = node_vals;
+                    self.last_fp_rm_vals = rm_vals;
+                    self.last_fp_from_softfloat = true;
+                    return .sat;
+                }
+                self.allocator.free(node_vals);
+                self.allocator.free(rm_vals);
+            }
+
+            self.fp_engine.stats.bitblast_fallbacks += 1;
+            self.smt.sat.backtrack(0);
+            self.smt.backtrack(0);
+            const saved_scopes = self.smt.sat.scope_lits.items.len;
+            self.smt.sat.scope_lits.items.len = 0;
+            defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+            var fp_b = self.smt.fpBuilder();
+            for (0..self.fp_engine.rm_nodes.items.len) |rm_idx| {
+                _ = try self.ensureRmLoweredBounded(&fp_b, @intCast(rm_idx));
+            }
+            for (active_idxs.items) |aidx| {
+                if (self.fp_engine.atoms.items[aidx].blasted) continue;
+                const aig_lit = try self.fp_engine.lowerAtomToAig(&fp_b, aidx);
+                const sat_lit = try self.smt.blastBvPred(aig_lit);
+                const plit: sat.Lit = self.fp_engine.atoms.items[aidx].pos_lit_raw;
+                try self.smt.assertClause(&.{ sat.neg(plit), sat_lit });
+                try self.smt.assertClause(&.{ plit, sat.neg(sat_lit) });
+                self.fp_engine.atoms.items[aidx].blasted = true;
+            }
+        }
+        return .unknown;
+    }
+
+    fn populateFpModelFromBitBlast(self: *SmtLibRunner) Allocator.Error!void {
+        const n_nodes = self.fp_engine.nodes.items.len;
+        const node_vals = try self.allocator.alloc(u64, n_nodes);
+        errdefer self.allocator.free(node_vals);
+        const rm_vals = try self.allocator.alloc(fp_mod.RoundingMode, self.fp_engine.rm_var_count);
+        errdefer self.allocator.free(rm_vals);
+        @memset(rm_vals, .rne);
+
+        for (self.fp_engine.rm_nodes.items) |rn| {
+            if (rn == .symbolic_var) {
+                if (rn.symbolic_var.cached_bv) |cb| {
+                    const code = self.smt.getBvValue(cb);
+                    rm_vals[rn.symbolic_var.var_idx] = if (code <= 4) @enumFromInt(@as(u8, @intCast(code))) else .rne;
+                }
+            }
+        }
+
+        const var_vals = try self.allocator.alloc(u64, self.fp_engine.var_nodes.items.len);
+        defer self.allocator.free(var_vals);
+        for (self.fp_engine.var_nodes.items, 0..) |vnid, vi| {
+            const nd = self.fp_engine.nodes.items[vnid];
+            var_vals[vi] = if (nd.cached_fp) |cf| self.smt.getFpValue(cf) else nd.fmt.info().pos_zero;
+        }
+
+        for (self.fp_engine.nodes.items, 0..) |nd, idx| {
+            if (nd.cached_fp) |cf| {
+                node_vals[idx] = self.smt.getFpValue(cf);
+            } else {
+                node_vals[idx] = switch (nd.op) {
+                    .const_ => |raw| raw,
+                    .var_ => |vi| var_vals[vi],
+                    .neg => |a| fp_mod.SoftFloat.neg(nd.fmt, node_vals[a]),
+                    .abs => |a| fp_mod.SoftFloat.abs(nd.fmt, node_vals[a]),
+                    .add => |p| fp_mod.SoftFloat.addRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .sub => |p| fp_mod.SoftFloat.subRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .mul => |p| fp_mod.SoftFloat.mulRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .div => |p| fp_mod.SoftFloat.divRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .fma => |p| fp_mod.SoftFloat.fmaRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a], node_vals[p.b], node_vals[p.c]),
+                    .sqrt => |p| fp_mod.SoftFloat.sqrtRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a]),
+                    .round_to_integral => |p| fp_mod.SoftFloat.roundToIntegralRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), nd.fmt, node_vals[p.a]),
+                    .min_num => |p| fp_mod.SoftFloat.minNum(nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .max_num => |p| fp_mod.SoftFloat.maxNum(nd.fmt, node_vals[p.a], node_vals[p.b]),
+                    .cast => |p| fp_mod.SoftFloat.castRm(resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals), self.fp_engine.nodes.items[p.src].fmt, node_vals[p.src], nd.fmt),
+                    .bv_bits => |b| self.smt.getBvValue(b),
+                    .bv_conv => |p| blk: {
+                        const c = self.smt.getBvValue(p.src_bv);
+                        const rm = resolveRmFromSlice(&self.fp_engine, p.rm, rm_vals);
+                        if (!p.is_signed) break :blk fp_mod.SoftFloat.fromUnsignedIntRm(rm, nd.fmt, c);
+                        const w = p.src_bv.width;
+                        const sm = @as(u64, 1) << @intCast(w - 1);
+                        const sv: i128 = if ((c & sm) != 0) @as(i128, c) - (@as(i128, 1) << @intCast(w)) else @as(i128, c);
+                        break :blk fp_mod.SoftFloat.fromSignedIntRm(rm, nd.fmt, sv);
+                    },
+                };
+            }
+        }
+        self.last_fp_node_vals = node_vals;
+        self.last_fp_rm_vals = rm_vals;
+        self.last_fp_from_softfloat = false;
+    }
+
+    fn resolveRmFromSlice(eng: *const fp_mod.FpTheoryEngine, rm_id: fp_mod.FpRmId, rm_vals: []const fp_mod.RoundingMode) fp_mod.RoundingMode {
+        return switch (eng.rm_nodes.items[rm_id]) {
+            .concrete => |c| c,
+            .symbolic_var => |sv| if (sv.var_idx < rm_vals.len) rm_vals[sv.var_idx] else .rne,
+        };
+    }
+
+    fn getRmModelVal(self: *const SmtLibRunner, rm_id: fp_mod.FpRmId) fp_mod.RoundingMode {
+        return switch (self.fp_engine.rm_nodes.items[rm_id]) {
+            .concrete => |c| c,
+            .symbolic_var => |sv| blk: {
+                if (self.last_fp_rm_vals) |rv| {
+                    if (sv.var_idx < rv.len) break :blk rv[sv.var_idx];
+                }
+                if (sv.cached_bv) |cb| {
+                    const code = self.smt.getBvValue(cb);
+                    if (code <= 4) break :blk @enumFromInt(@as(u8, @intCast(code)));
+                }
+                break :blk .rne;
+            },
+        };
+    }
+
+    fn getFpNodeModelBits(self: *const SmtLibRunner, nid: fp_mod.FpNodeId) u64 {
+        if (self.last_fp_node_vals) |nv| {
+            if (nid < nv.len) return nv[nid];
+        }
+        const nd = self.fp_engine.nodes.items[nid];
+        if (nd.cached_fp) |cf| return self.smt.getFpValue(cf);
+        return switch (nd.op) {
+            .const_ => |raw| raw,
+            .var_ => nd.fmt.info().pos_zero,
+            .neg => |a| fp_mod.SoftFloat.neg(nd.fmt, self.getFpNodeModelBits(a)),
+            .abs => |a| fp_mod.SoftFloat.abs(nd.fmt, self.getFpNodeModelBits(a)),
+            .add => |p| fp_mod.SoftFloat.addRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .sub => |p| fp_mod.SoftFloat.subRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .mul => |p| fp_mod.SoftFloat.mulRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .div => |p| fp_mod.SoftFloat.divRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .fma => |p| fp_mod.SoftFloat.fmaRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b), self.getFpNodeModelBits(p.c)),
+            .sqrt => |p| fp_mod.SoftFloat.sqrtRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a)),
+            .round_to_integral => |p| fp_mod.SoftFloat.roundToIntegralRm(self.getRmModelVal(p.rm), nd.fmt, self.getFpNodeModelBits(p.a)),
+            .min_num => |p| fp_mod.SoftFloat.minNum(nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .max_num => |p| fp_mod.SoftFloat.maxNum(nd.fmt, self.getFpNodeModelBits(p.a), self.getFpNodeModelBits(p.b)),
+            .cast => |p| fp_mod.SoftFloat.castRm(self.getRmModelVal(p.rm), self.fp_engine.nodes.items[p.src].fmt, self.getFpNodeModelBits(p.src), nd.fmt),
+            .bv_bits => |b| self.smt.getBvValue(b),
+            .bv_conv => |p| blk: {
+                const c = self.smt.getBvValue(p.src_bv);
+                const rm = self.getRmModelVal(p.rm);
+                if (!p.is_signed) break :blk fp_mod.SoftFloat.fromUnsignedIntRm(rm, nd.fmt, c);
+                const w = p.src_bv.width;
+                const sm = @as(u64, 1) << @intCast(w - 1);
+                const sv: i128 = if ((c & sm) != 0) @as(i128, c) - (@as(i128, 1) << @intCast(w)) else @as(i128, c);
+                break :blk fp_mod.SoftFloat.fromSignedIntRm(rm, nd.fmt, sv);
+            },
+        };
+    }
+
+    fn writeFpBitLiteral(writer: anytype, fmt: fp_mod.FpFormat, raw: u64) Allocator.Error!void {
+        const fi = fmt.info();
+        if (fp_mod.SoftFloat.isNaN(fmt, raw)) {
+            try writer.print("(_ NaN {d} {d})", .{ fi.exp_bits, fi.sig_bits });
+            return;
+        }
+        const s = fp_mod.SoftFloat.signBit(fmt, raw);
+        const e = fp_mod.SoftFloat.rawExp(fmt, raw);
+        const f = fp_mod.SoftFloat.rawFrac(fmt, raw);
+        try writer.print("(fp #b{d} #b", .{s});
+        var eb_i: usize = fi.exp_bits;
+        while (eb_i > 0) {
+            eb_i -= 1;
+            const b: u1 = @intCast((e >> @intCast(eb_i)) & 1);
+            try writer.print("{d}", .{b});
+        }
+        try writer.writeAll(" #b");
+        var fb_i: usize = fi.frac_bits;
+        while (fb_i > 0) {
+            fb_i -= 1;
+            const b: u1 = @intCast((f >> @intCast(fb_i)) & 1);
+            try writer.print("{d}", .{b});
+        }
+        try writer.writeAll(")");
     }
 };

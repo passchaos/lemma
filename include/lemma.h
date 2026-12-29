@@ -1,10 +1,13 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.0.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
- * Supports incremental SMT-LIB2 evaluation (`QF_UF`, `QF_LIA`, `QF_LRA`, `QF_NIA`, `QF_NRA`,
- * `QF_BV` up to 128-bit, `QF_FP`, `QF_AX`/`QF_AUFLIA`/`QF_ABV`, `QF_DT`, `QF_S`/`QF_SLIA`,
- * `UF`/`UFLIA` with E-Matching + MBQI, Core-Guided `RC2` Weighted MaxSAT & OMT), plus
- * `< 700`-line `ProofChecker` verification of `LMPRF005`, `LEMMA-PROOF-V5`, and `Alethe` proofs.
+ * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
+ * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
+ * and full SMT-LIB2 evaluation across `QF_UF`, `QF_LIA`, `QF_LRA`, `QF_NIA`, `QF_NRA` (`NLSAT`),
+ * `QF_BV` up to 128-bit, `QF_FP` (`Float16`/`Float32`/`Float64` + `RNE`/`RNA`/`RTP`/`RTN`/`RTZ`),
+ * `QF_AX`/`QF_AUFLIA`/`QF_ABV`, `QF_DT`, `QF_S`/`QF_SLIA`, `UF`/`UFLIA` (E-Matching + MBQI),
+ * Core-Guided `RC2` Weighted MaxSAT & OMT, plus `< 700`-line `ProofChecker` verification of
+ * `LMPRF005`, `LEMMA-PROOF-V5`, and `Alethe` proofs.
  */
 #ifndef LEMMA_H
 #define LEMMA_H
@@ -20,7 +23,7 @@ extern "C" {
 typedef struct LemmaContext LemmaContext;
 
 /* Status & error codes */
-#define LEMMA_OK                0
+#define LEMMA_OK                 0
 #define LEMMA_SAT               10
 #define LEMMA_UNSAT             20
 #define LEMMA_UNKNOWN           30
@@ -29,13 +32,15 @@ typedef struct LemmaContext LemmaContext;
 #define LEMMA_ERR_OOM          (-2)
 #define LEMMA_ERR_PARSE        (-3)
 #define LEMMA_ERR_PROOF_INVALID (-4)
+#define LEMMA_ERR_NO_MODEL     (-5)
+#define LEMMA_ERR_SCOPE        (-6)
 
 /* Proof serialization formats for `lemma_emit_proof` */
 #define LEMMA_PROOF_LMPRF       0u
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string (e.g. "0.9.0"). */
+/* Returns static NUL-terminated library version string ("1.0.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */
@@ -47,11 +52,52 @@ LemmaContext *lemma_new_with_proofs(int enable_proofs);
 /* Releases all memory owned by `ctx` (`NULL` is a safe no-op). */
 void lemma_free(LemmaContext *ctx);
 
-/* Resets `ctx` to a clean initial state while retaining reusable scratch buffers. */
+/* Resets `ctx` to a clean initial state. */
 int lemma_reset(LemmaContext *ctx);
 
 /* Sets parallel portfolio worker thread count (`threads >= 1`). */
 int lemma_set_threads(LemmaContext *ctx, uint32_t threads);
+
+/*
+ * Incremental scope management (`O(1)` activation-literal push/pop, zero re-parsing).
+ * `lemma_pop` returns `LEMMA_ERR_SCOPE` if `levels` exceeds current scope depth.
+ */
+int lemma_push(LemmaContext *ctx, uint32_t levels);
+int lemma_pop(LemmaContext *ctx, uint32_t levels);
+uint32_t lemma_scope_depth(const LemmaContext *ctx);
+
+/*
+ * Incrementally parses and asserts either bare SMT-LIB2 Boolean formulas
+ * (e.g. `"(>= (+ x y) 10)"`, `"(fp.leq (fp.sqrt RNE a) b)"`) OR top-level declarations/commands
+ * (e.g. `"(declare-const x Int)"`, `"(assert (>= x 0))"`).
+ * Returns `LEMMA_OK` on success or negative `LEMMA_ERR_*` on error.
+ */
+int lemma_assert_smtlib(LemmaContext *ctx, const char *formula_or_decl);
+int lemma_assert_smtlib_len(LemmaContext *ctx, const char *formula_or_decl, size_t len);
+
+/*
+ * Runs incremental `check-sat` directly on the stateful solver context without script serialization.
+ * Returns `LEMMA_SAT` (10), `LEMMA_UNSAT` (20), `LEMMA_UNKNOWN` (30), or negative `LEMMA_ERR_*`.
+ */
+int lemma_check_sat(LemmaContext *ctx);
+
+/*
+ * Runs incremental `check-sat-assuming` under `num_assumptions` temporary NUL-terminated
+ * SMT-LIB2 Boolean assumption strings (`assumptions` may be `NULL` when `num_assumptions == 0`).
+ * Returns `LEMMA_SAT`, `LEMMA_UNSAT`, `LEMMA_UNKNOWN`, or negative `LEMMA_ERR_*`.
+ */
+int lemma_check_sat_assuming(
+    LemmaContext *ctx,
+    const char *const *assumptions,
+    size_t num_assumptions
+);
+
+/*
+ * Evaluates a single NUL-terminated SMT-LIB2 expression `expr` in the latest `LEMMA_SAT` model
+ * and returns a borrowed NUL-terminated SMT-LIB2 value string owned by `ctx`
+ * (valid until the next call on `ctx` or `lemma_free`), or `NULL` on error (`LEMMA_ERR_NO_MODEL`, etc.).
+ */
+const char *lemma_get_model_value(LemmaContext *ctx, const char *expr);
 
 /*
  * Evaluates a NUL-terminated SMT-LIB2 script incrementally on `ctx`.
@@ -74,7 +120,7 @@ const char *lemma_eval_smtlib_len(
 /* Returns last status (`LEMMA_SAT`, `LEMMA_UNSAT`, `LEMMA_UNKNOWN`, `LEMMA_OK`, or `LEMMA_ERR_*`). */
 int lemma_last_status(const LemmaContext *ctx);
 
-/* Returns NUL-terminated output from the last `lemma_eval_smtlib*` call (`""` if none). */
+/* Returns NUL-terminated output from the last `lemma_eval_smtlib*` or `lemma_get_model_value` call (`""` if none). */
 const char *lemma_last_output(const LemmaContext *ctx);
 
 /* Returns NUL-terminated error identifier from the last failed call (`""` when no error). */

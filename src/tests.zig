@@ -4238,7 +4238,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("0.9.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.0.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4390,4 +4390,355 @@ test "oom: c_abi opaque-handle API & proof emission/verification exhaustive allo
             try testing.expectEqual(c_abi.LEMMA_OK, rst_rc);
         }
     }.run, .{});
+}
+
+// ===========================================================================
+// Phase 10 (`v1.0.0` Milestone): Incremental C99 FFI, Hybrid `QF_FP`, & `NLSAT` Preprocessing
+// ===========================================================================
+
+test "v1.0 c_abi: stateful incremental push/pop/assert/check_sat/check_sat_assuming/get_model_value" {
+    const ctx = c_abi.lemma_new().?;
+    defer c_abi.lemma_free(ctx);
+
+    try testing.expectEqual(@as(u32, 0), c_abi.lemma_scope_depth(ctx));
+    try testing.expectEqual(c_abi.LEMMA_ERR_SCOPE, c_abi.lemma_pop(ctx, 1));
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const a Int) (declare-const b Int)"));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(= (+ a b) 20)"));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(>= a 5)"));
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat(ctx));
+
+    // Check `lemma_check_sat_assuming` + `lemma_get_model_value` without mutating permanent scopes:
+    var assumps_sat = [_]?[*:0]const u8{ "(= a 12)", "(= b 8)" };
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat_assuming(ctx, &assumps_sat, assumps_sat.len));
+    try testing.expectEqualStrings("12", std.mem.span(c_abi.lemma_get_model_value(ctx, "a").?));
+    try testing.expectEqualStrings("8", std.mem.span(c_abi.lemma_get_model_value(ctx, "b").?));
+    try testing.expectEqualStrings("4", std.mem.span(c_abi.lemma_get_model_value(ctx, "(- a b)").?));
+
+    var assumps_unsat = [_]?[*:0]const u8{ "(>= a 15)", "(>= b 10)" };
+    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_check_sat_assuming(ctx, &assumps_unsat, assumps_unsat.len));
+    try testing.expect(c_abi.lemma_get_model_value(ctx, "a") == null);
+    try testing.expectEqual(c_abi.LEMMA_ERR_NO_MODEL, c_abi.lemma_last_status(ctx));
+
+    // Incremental `push` / `pop` scopes:
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_push(ctx, 2));
+    try testing.expectEqual(@as(u32, 2), c_abi.lemma_scope_depth(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(>= b 18)"));
+    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_check_sat(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_pop(ctx, 2));
+    try testing.expectEqual(@as(u32, 0), c_abi.lemma_scope_depth(ctx));
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_push(ctx, 1));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(= a 9)"));
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat(ctx));
+    try testing.expectEqualStrings("11", std.mem.span(c_abi.lemma_get_model_value(ctx, "b").?));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_pop(ctx, 1));
+}
+
+test "v1.0 qf_fp: hybrid FpAbsVal + SoftFloat + bit-exact SMT-LIB2 Float16/Float32/Float64 & RNE/RTP/RTN/RTZ" {
+    const gpa = testing.allocator;
+
+    // 1. Nanosecond `FpAbsVal` NaN-freedom & lower-bound pruning without AIG bit-blasting!
+    {
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(
+            \\(set-logic QF_FP)
+            \\(declare-const x Float64)
+            \\(declare-const y Float64)
+            \\(assert (fp.geq x ((_ to_fp 11 53) RNE 4.0)))
+            \\(assert (fp.leq x ((_ to_fp 11 53) RNE 16.0)))
+            \\(assert (fp.geq y ((_ to_fp 11 53) RNE 1.0)))
+            \\(assert (fp.leq y ((_ to_fp 11 53) RNE 2.0)))
+            \\(assert (or (fp.isNaN (fp.sqrt RNE (fp.fma RTP x y ((_ to_fp 11 53) RNE 5.0))))
+            \\            (fp.lt (fp.sqrt RNE x) ((_ to_fp 11 53) RNE 1.5))))
+            \\(check-sat)
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+        try testing.expect(runner.fp_engine.stats.abs_pruned_unsat >= 1);
+        try testing.expectEqual(@as(u64, 0), runner.fp_engine.stats.bitblast_fallbacks);
+    }
+
+    // 2. Directed rounding (`RNE`, `RTP`, `RTN`, `RTZ`), signed-zero cancellation (`x - x` in `RTN` = `-0.0`),
+    //    `fp.eq` vs `=` on `+0.0`/`-0.0`/`NaN`, `fp.sqrt`, `fp.div`, `fp.min`, `fp.max`, and symbolic `RoundingMode`!
+    {
+        const script =
+            \\(set-logic QF_FP)
+            \\(declare-const rm RoundingMode)
+            \\(declare-const s Float32)
+            \\; `1.0 + 2^-24` rounds UP in RTP vs stays `1.0` in RTN/RTZ/RNE:
+            \\(define-fun one () Float32 ((_ to_fp 8 24) RNE 1.0))
+            \\(define-fun tiny () Float32 (fp #b0 #b01100111 #b00000000000000000000000))
+            \\(assert (fp.gt (fp.add RTP one tiny) one))
+            \\(assert (= (fp.add RTN one tiny) one))
+            \\(assert (= (fp.add RTZ one tiny) one))
+            \\; Exact cancellation `1.0 - 1.0` is `-0.0` under RTN (`fp.eq` to `+0.0`, but `distinct` under `=`!):
+            \\(assert (fp.isNegative (fp.sub RTN one one)))
+            \\(assert (fp.eq (fp.sub RTN one one) (_ +zero 8 24)))
+            \\(assert (distinct (fp.sub RTN one one) (_ +zero 8 24)))
+            \\; Symbolic RoundingMode synthesis (`rm` must be `RTP`):
+            \\(assert (fp.gt (fp.add rm one tiny) one))
+            \\(assert (= s (fp.sqrt RNE ((_ to_fp 8 24) RNE 9.0))))
+            \\(check-sat)
+            \\(get-value (rm s))
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, script);
+        defer gpa.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "(rm roundTowardPositive)") != null);
+        // 3.0 in Float32 = sign 0, exp 128 (#b10000000), frac 0.5 (#b10000000000000000000000)
+        try testing.expect(std.mem.indexOf(u8, out, "(s (fp #b0 #b10000000 #b10000000000000000000000))") != null);
+    }
+
+    // 3. Exact Tier-3 bit-blasting + `< 700`-line `ProofChecker` RUP proof verification on universal `Float16` identity!
+    {
+        var runner = try smtlib.SmtLibRunner.initWithProofLog(gpa);
+        defer runner.deinit();
+        const out = try runner.execToString(
+            \\(set-logic QF_FP)
+            \\(declare-const x Float16)
+            \\(assert (not (fp.isNaN x)))
+            \\(assert (distinct (fp.add RNE x (_ -zero 5 11)) x))
+            \\(check-sat)
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+        var bundle = try runner.buildProof(gpa);
+        defer bundle.deinit();
+        try testing.expect(try bundle.verifyChecked());
+    }
+}
+
+test "v1.0 nlsat: 3D/4D variable elimination, even-power symmetry reduction & degree-aware CAD ordering" {
+    const gpa = testing.allocator;
+
+    // 1. 4D Coulomb Friction Cone (`fx^2 + fy^2 <= mu^2 * fn^2`) — UNSAT when `mu = 0.5, fn = 2.0, fx^2 + fy^2 > 1.2`!
+    {
+        const cone_unsat =
+            \\(set-logic QF_NRA)
+            \\(declare-const fx Real)
+            \\(declare-const fy Real)
+            \\(declare-const mu Real)
+            \\(declare-const fn_v Real)
+            \\(assert (= mu 0.5))
+            \\(assert (>= fn_v 0.0))
+            \\(assert (<= fn_v 2.0))
+            \\(assert (<= (+ (* fx fx) (* fy fy)) (* (* mu mu) (* fn_v fn_v))))
+            \\(assert (> (+ (* fx fx) (* fy fy)) 1.1))
+            \\(check-sat)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(gpa, cone_unsat);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 2. 4D Coulomb Friction Cone — SAT with exact model reconstruction across eliminated & even-power vars!
+    {
+        var runner = try smtlib.SmtLibRunner.init(gpa);
+        defer runner.deinit();
+        const cone_sat =
+            \\(set-logic QF_NRA)
+            \\(declare-const fx Real)
+            \\(declare-const fy Real)
+            \\(declare-const mu Real)
+            \\(declare-const fn_v Real)
+            \\(assert (= mu 0.5))
+            \\(assert (= fn_v 4.0))
+            \\(assert (<= (+ (* fx fx) (* fy fy)) (* (* mu mu) (* fn_v fn_v))))
+            \\(assert (>= (+ (* fx fx) (* fy fy)) 3.5))
+            \\(check-sat)
+        ;
+        const out = try runner.execToString(cone_sat);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("sat\n", out);
+        const nm = runner.last_nra_model.?;
+        const fx = nm[0];
+        const fy = nm[1];
+        const mu = nm[2];
+        const fn_v = nm[3];
+        try testing.expectApproxEqAbs(@as(f64, 0.5), mu, 1e-5);
+        try testing.expectApproxEqAbs(@as(f64, 4.0), fn_v, 1e-5);
+        const f_sq = fx * fx + fy * fy;
+        try testing.expect(f_sq >= 3.5 - 1e-5 and f_sq <= 4.0 + 1e-5);
+    }
+
+    // 3. 3D Quadratic Lyapunov negative-definite derivative (`V_dot = -2x^2 - 3y^2 - z^2`, require `V_dot > 0` & `x != 0`):
+    {
+        var cad = nlsat.NlsatSolver.init(gpa);
+        defer cad.deinit();
+        _ = try cad.newVar(); // x
+        _ = try cad.newVar(); // y
+        _ = try cad.newVar(); // z
+        _ = try cad.newVar(); // v_dot
+
+        // `v_dot + 2*x^2 + 3*y^2 + z^2 == 0` and `-v_dot < 0` (`v_dot > 0`):
+        var p_def_list: std.ArrayList(nlsat.Monomial) = .empty;
+        defer p_def_list.deinit(gpa);
+        var m_vd: nlsat.Monomial = .{ .coeff = 1.0 };
+        m_vd.exp[3] = 1;
+        var m_x2: nlsat.Monomial = .{ .coeff = 2.0 };
+        m_x2.exp[0] = 2;
+        var m_y2: nlsat.Monomial = .{ .coeff = 3.0 };
+        m_y2.exp[1] = 2;
+        var m_z2: nlsat.Monomial = .{ .coeff = 1.0 };
+        m_z2.exp[2] = 2;
+        try p_def_list.appendSlice(gpa, &.{ m_vd, m_x2, m_y2, m_z2 });
+        var p_def = try nlsat.MultiPoly.fromMonomialsOwned(gpa, &p_def_list);
+        defer p_def.deinit(gpa);
+
+        var p_vd = try nlsat.MultiPoly.variable(gpa, 3);
+        defer p_vd.deinit(gpa);
+
+        const a_def = try cad.addAtom(p_def, .eq);
+        const a_pos = try cad.addAtom(p_vd, .gt);
+        try cad.addClause(&.{nlsat.posAtom(a_def)});
+        try cad.addClause(&.{nlsat.posAtom(a_pos)});
+
+        var res = try cad.solve();
+        defer res.deinit(gpa);
+        try testing.expect(res == .unsat);
+        try testing.expect(cad.stats.eliminated_vars >= 1);
+        try testing.expectEqual(@as(u64, 0), cad.stats.stages_entered);
+    }
+}
+
+test "v1.0 oom: incremental c_abi, hybrid qf_fp & nlsat preprocessing exhaustive allocation failure safety" {
+    // 1. Exhaustive OOM on incremental `c_abi` (`push`/`pop`/`assert_smtlib`/`check_sat`/`assuming`/`get_model_value`):
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            const ctx = c_abi.newWithAllocator(allocator, false) orelse return error.OutOfMemory;
+            defer c_abi.lemma_free(ctx);
+
+            if (c_abi.lemma_assert_smtlib(ctx, "(declare-const x Int) (>= x 2)") == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            if (c_abi.lemma_push(ctx, 1) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            if (c_abi.lemma_assert_smtlib(ctx, "(<= x 0)") == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            const rc1 = c_abi.lemma_check_sat(ctx);
+            if (rc1 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_UNSAT, rc1);
+
+            if (c_abi.lemma_pop(ctx, 1) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            var assumps = [_]?[*:0]const u8{"(= x 5)"};
+            const rc2 = c_abi.lemma_check_sat_assuming(ctx, &assumps, assumps.len);
+            if (rc2 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_SAT, rc2);
+
+            const mv = c_abi.lemma_get_model_value(ctx, "(+ x 1)") orelse {
+                if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+                return error.TestUnexpectedResult;
+            };
+            try testing.expectEqualStrings("6", std.mem.span(mv));
+        }
+    }.run, .{});
+
+    // 2. Exhaustive OOM on hybrid `QF_FP` (`FpAbsVal` pruning + `SoftFloat` witness + `FpBuilder` bit-blast):
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            // Fast `FpAbsVal` UNSAT path:
+            const out_u = try smtlib.SmtLibRunner.runToString(
+                allocator,
+                "(set-logic QF_FP) (declare-const a Float32) (assert (fp.geq a (_ +zero 8 24))) (assert (fp.isNaN (fp.sqrt RNE a))) (check-sat)",
+            );
+            defer allocator.free(out_u);
+            try testing.expectEqualStrings("unsat\n", out_u);
+
+            // `SoftFloat` directed-rounding SAT + `(get-value)` path:
+            const out_s = try smtlib.SmtLibRunner.runToString(
+                allocator,
+                "(set-logic QF_FP) (declare-const b Float16) (assert (= b (fp.sqrt RTP ((_ to_fp 5 11) RNE 2.0)))) (check-sat) (get-value (b))",
+            );
+            defer allocator.free(out_s);
+            try testing.expect(std.mem.startsWith(u8, out_s, "sat\n"));
+        }
+    }.run, .{});
+
+    // 3. Exhaustive OOM on `NLSAT` linear elimination + even-power reduction:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(allocator: Allocator) !void {
+            var cad = nlsat.NlsatSolver.init(allocator);
+            defer cad.deinit();
+            _ = try cad.newVar(); // x
+            _ = try cad.newVar(); // y
+            _ = try cad.newVar(); // r
+            // `r == 2.0` and `x^2 + y^2 == r^2`:
+            var p_r = try nlsat.MultiPoly.variable(allocator, 2);
+            defer p_r.deinit(allocator);
+            var p_two = try nlsat.MultiPoly.constant(allocator, 2.0);
+            defer p_two.deinit(allocator);
+            var eq_r = try nlsat.MultiPoly.sub(allocator, p_r, p_two);
+            defer eq_r.deinit(allocator);
+
+            var px = try nlsat.MultiPoly.variable(allocator, 0);
+            defer px.deinit(allocator);
+            var py = try nlsat.MultiPoly.variable(allocator, 1);
+            defer py.deinit(allocator);
+            var px2 = try nlsat.MultiPoly.mul(allocator, px, px);
+            defer px2.deinit(allocator);
+            var py2 = try nlsat.MultiPoly.mul(allocator, py, py);
+            defer py2.deinit(allocator);
+            var pr2 = try nlsat.MultiPoly.mul(allocator, p_r, p_r);
+            defer pr2.deinit(allocator);
+            var sum_xy = try nlsat.MultiPoly.add(allocator, px2, py2);
+            defer sum_xy.deinit(allocator);
+            var circle = try nlsat.MultiPoly.sub(allocator, sum_xy, pr2);
+            defer circle.deinit(allocator);
+
+            const a1 = try cad.addAtom(eq_r, .eq);
+            const a2 = try cad.addAtom(circle, .eq);
+            try cad.addClause(&.{nlsat.posAtom(a1)});
+            try cad.addClause(&.{nlsat.posAtom(a2)});
+
+            var res = try cad.solve();
+            defer res.deinit(allocator);
+            try testing.expect(res == .sat);
+            try testing.expectApproxEqAbs(@as(f64, 4.0), res.sat[0] * res.sat[0] + res.sat[1] * res.sat[1], 1e-4);
+        }
+    }.run, .{});
+}
+
+test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NRA subprocess" {
+    const gpa = testing.allocator;
+
+    // 1. Verify `--version` reports `lemma 1.0.0`:
+    {
+        const rv = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--version" },
+        });
+        defer gpa.free(rv.stdout);
+        defer gpa.free(rv.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.0.0"));
+    }
+
+    // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
+    {
+        const smt_path = ".zig-cache/v1_qffp_cli.smt2";
+        const prf_path = ".zig-cache/v1_qffp_cli.lmprf";
+        const smt_content =
+            \\(set-logic QF_FP)
+            \\(declare-const x Float16)
+            \\(assert (not (fp.isNaN x)))
+            \\(assert (distinct (fp.add RNE x (_ -zero 5 11)) x))
+            \\(check-sat)
+        ;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = smt_path, .data = smt_content });
+        defer std.Io.Dir.cwd().deleteFile(testing.io, smt_path) catch {};
+        defer std.Io.Dir.cwd().deleteFile(testing.io, prf_path) catch {};
+
+        const r1 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--emit-proof=" ++ prf_path, smt_path },
+        });
+        defer gpa.free(r1.stdout);
+        defer gpa.free(r1.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r1.term);
+        try testing.expectEqualStrings("unsat\n", r1.stdout);
+
+        const r2 = try std.process.run(gpa, testing.io, .{
+            .argv = &.{ "./zig-out/bin/lemma", "--check-proof=" ++ prf_path },
+        });
+        defer gpa.free(r2.stdout);
+        defer gpa.free(r2.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r2.term);
+        try testing.expectEqualStrings("valid\n", r2.stdout);
+    }
 }

@@ -13,13 +13,19 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check */
+    /* 1. Version check (v1.0.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "0.9.0") == 0, "lemma_version == 0.9.0");
+    require_true(ver != NULL && strcmp(ver, "1.0.0") == 0, "lemma_version == 1.0.0");
 
-    /* 2. Null-handle safety */
+    /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
     require_true(lemma_reset(NULL) == LEMMA_ERR_NULL_ARG, "null reset");
+    require_true(lemma_push(NULL, 1) == LEMMA_ERR_NULL_ARG, "null push");
+    require_true(lemma_pop(NULL, 1) == LEMMA_ERR_NULL_ARG, "null pop");
+    require_true(lemma_assert_smtlib(NULL, "true") == LEMMA_ERR_NULL_ARG, "null assert");
+    require_true(lemma_check_sat(NULL) == LEMMA_ERR_NULL_ARG, "null check_sat");
+    require_true(lemma_check_sat_assuming(NULL, NULL, 0) == LEMMA_ERR_NULL_ARG, "null check_sat_assuming");
+    require_true(lemma_get_model_value(NULL, "x") == NULL, "null get_model_value");
     require_true(lemma_eval_smtlib(NULL, "(check-sat)") == NULL, "null eval");
     require_true(lemma_check_proof(NULL, 0) == LEMMA_ERR_NULL_ARG, "null proof");
 
@@ -37,6 +43,8 @@ int main(void) {
     require_true(out1 != NULL && strcmp(out1, "unsat\n") == 0, "Gomory parity UNSAT");
     require_true(lemma_last_status(ctx) == LEMMA_UNSAT, "status == LEMMA_UNSAT");
     require_true(strcmp(lemma_last_error(ctx), "") == 0, "no error string");
+    require_true(lemma_get_model_value(ctx, "x") == NULL, "no model on UNSAT");
+    require_true(lemma_last_status(ctx) == LEMMA_ERR_NO_MODEL, "LEMMA_ERR_NO_MODEL after UNSAT");
 
     /* Emit binary LMPRF005 proof and verify via stateless lemma_check_proof */
     const uint8_t *bin_proof = NULL;
@@ -61,39 +69,121 @@ int main(void) {
     require_true(alethe_proof != NULL && alethe_len > 0, "Alethe non-empty");
     require_true(lemma_check_proof(alethe_proof, alethe_len) == 1, "ProofChecker verifies Alethe");
 
-    /* 4. Reset context and run Core-Guided RC2 Weighted MaxSAT / OMT + QF_ABV constant array */
-    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset");
-    const char *omt_script =
-        "(set-logic QF_LIA)\n"
-        "(declare-const a Bool)\n"
-        "(declare-const b Bool)\n"
-        "(declare-const c Bool)\n"
-        "(assert (or a b))\n"
-        "(assert (or b c))\n"
-        "(assert-soft (not a) :weight 10)\n"
-        "(assert-soft (not b) :weight 3)\n"
-        "(assert-soft (not c) :weight 10)\n"
-        "(check-sat)\n"
-        "(get-objectives)\n";
-    size_t omt_len = 0;
-    const char *out2 = lemma_eval_smtlib_len(ctx, omt_script, strlen(omt_script), &omt_len);
-    require_true(out2 != NULL && omt_len == strlen(out2), "eval_smtlib_len");
-    require_true(strcmp(out2, "sat\n(objectives\n  (soft-penalty 3)\n)\n") == 0, "RC2 weighted MaxSAT penalty == 3");
-    require_true(lemma_last_status(ctx) == LEMMA_SAT, "status == LEMMA_SAT");
+    /* 4. Stateful zero-reparse incremental C99 API (`push`/`pop`/`assert_smtlib`/`check_sat`/`check_sat_assuming`/`get_model_value`) */
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset incremental");
+    require_true(lemma_scope_depth(ctx) == 0u, "initial scope depth == 0");
+    require_true(lemma_pop(ctx, 1) == LEMMA_ERR_SCOPE, "scope underflow guarded");
 
-    /* 5. QF_ABV constant-initialized memory + pointer-offset non-aliasing */
-    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset 2");
-    const char *abv_script =
-        "(set-logic QF_ABV)\n"
-        "(declare-const p (_ BitVec 64))\n"
-        "(define-fun mem0 () (Array (_ BitVec 64) (_ BitVec 32)) ((as const (Array (_ BitVec 64) (_ BitVec 32))) #x00000000))\n"
-        "(define-fun mem1 () (Array (_ BitVec 64) (_ BitVec 32)) (store mem0 (bvadd p #x0000000000000000) #xDEADBEEF))\n"
-        "(define-fun mem2 () (Array (_ BitVec 64) (_ BitVec 32)) (store mem1 (bvadd p #x0000000000000004) #xCAFEBABE))\n"
-        "(assert (or (distinct (select mem2 p) #xDEADBEEF) (distinct (select mem2 (bvadd p #x0000000000000008)) #x00000000)))\n"
-        "(check-sat)\n";
-    const char *out3 = lemma_eval_smtlib(ctx, abv_script);
-    require_true(out3 != NULL && strcmp(out3, "unsat\n") == 0, "QF_ABV const-array + 64-bit offset RoW");
-    require_true(lemma_last_status(ctx) == LEMMA_UNSAT, "status == LEMMA_UNSAT after QF_ABV");
+    require_true(lemma_assert_smtlib(ctx, "(declare-const x Int) (declare-const y Int)") == LEMMA_OK, "declare x, y");
+    require_true(lemma_assert_smtlib(ctx, "(= (+ x y) 10)") == LEMMA_OK, "bare formula x + y == 10");
+    require_true(lemma_assert_smtlib(ctx, "(>= x 3)") == LEMMA_OK, "bare formula x >= 3");
+    require_true(lemma_check_sat(ctx) == LEMMA_SAT, "base SAT");
+
+    /* Check `lemma_check_sat_assuming` without mutating permanent scope */
+    {
+        const char *assumps_sat[2] = { "(= x 4)", "(= y 6)" };
+        const char *assumps_unsat[2] = { "(>= x 8)", "(>= y 5)" };
+        const char *val_x = NULL;
+        const char *val_y = NULL;
+        const char *val_diff = NULL;
+
+        require_true(lemma_check_sat_assuming(ctx, assumps_sat, 2) == LEMMA_SAT, "assuming x=4, y=6 SAT");
+        val_x = lemma_get_model_value(ctx, "x");
+        require_true(val_x != NULL && strcmp(val_x, "4") == 0, "model x == 4");
+        val_y = lemma_get_model_value(ctx, "y");
+        require_true(val_y != NULL && strcmp(val_y, "6") == 0, "model y == 6");
+        val_diff = lemma_get_model_value(ctx, "(- x y)");
+        require_true(val_diff != NULL && strcmp(val_diff, "(- 2)") == 0, "model x - y == -2");
+
+        require_true(lemma_check_sat_assuming(ctx, assumps_unsat, 2) == LEMMA_UNSAT, "assuming x>=8, y>=5 UNSAT");
+        /* Assumptions must not permanently constrain ctx! */
+        require_true(lemma_check_sat(ctx) == LEMMA_SAT, "still SAT after UNSAT assumptions");
+    }
+
+    /* Push scope, add conflicting constraint, verify UNSAT, pop scope, verify SAT & exact model */
+    require_true(lemma_push(ctx, 1) == LEMMA_OK, "push 1");
+    require_true(lemma_scope_depth(ctx) == 1u, "scope depth == 1");
+    require_true(lemma_assert_smtlib(ctx, "(>= y 8)") == LEMMA_OK, "scoped y >= 8");
+    require_true(lemma_check_sat(ctx) == LEMMA_UNSAT, "x>=3, y>=8, x+y=10 => UNSAT");
+    require_true(lemma_pop(ctx, 1) == LEMMA_OK, "pop 1");
+    require_true(lemma_scope_depth(ctx) == 0u, "scope depth == 0 after pop");
+
+    require_true(lemma_push(ctx, 1) == LEMMA_OK, "push 1 again");
+    require_true(lemma_assert_smtlib(ctx, "(= x 7)") == LEMMA_OK, "scoped x == 7");
+    require_true(lemma_check_sat(ctx) == LEMMA_SAT, "x==7, x+y=10 => SAT");
+    {
+        const char *vy = lemma_get_model_value(ctx, "y");
+        require_true(vy != NULL && strcmp(vy, "3") == 0, "model y == 3");
+    }
+    require_true(lemma_pop(ctx, 1) == LEMMA_OK, "pop 1 cleanup");
+
+    /* 5. Hybrid QF_FP (`Float32` + `Float64`, `RNE`/`RTP`/`RTN`, `fp.sqrt`, `FpAbsVal` NaN-pruning) via incremental C99 API */
+    {
+        LemmaContext *fp_ctx = lemma_new_with_proofs(0);
+        require_true(fp_ctx != NULL, "lemma_new_with_proofs(0)");
+        require_true(lemma_assert_smtlib(fp_ctx, "(set-logic QF_FP) (declare-const a Float32) (declare-const b Float64)") == LEMMA_OK, "declare FP vars");
+        require_true(lemma_assert_smtlib(fp_ctx, "(fp.geq a ((_ to_fp 8 24) RNE 4.0))") == LEMMA_OK, "a >= 4.0f");
+        require_true(lemma_assert_smtlib(fp_ctx, "(fp.leq a ((_ to_fp 8 24) RNE 9.0))") == LEMMA_OK, "a <= 9.0f");
+
+        /* Fast FpAbsVal pruning: a in [4, 9] => sqrt(a) cannot be NaN and is >= 2.0 */
+        require_true(lemma_push(fp_ctx, 1) == LEMMA_OK, "fp push 1");
+        require_true(lemma_assert_smtlib(fp_ctx, "(fp.isNaN (fp.sqrt RNE a))") == LEMMA_OK, "assert isNaN(sqrt(a))");
+        require_true(lemma_check_sat(fp_ctx) == LEMMA_UNSAT, "FpAbsVal proves sqrt([4,9]) not NaN");
+        require_true(lemma_pop(fp_ctx, 1) == LEMMA_OK, "fp pop 1");
+
+        /* Directed rounding separation in Float64: (1.0 + 2^-53) rounds UP in RTP vs stays 1.0 in RTN/RTZ */
+        require_true(lemma_assert_smtlib(
+            fp_ctx,
+            "(= b (fp.add RTP ((_ to_fp 11 53) RNE 1.0) (fp #b0 #b01111001010 #b0000000000000000000000000000000000000000000000000000)))"
+        ) == LEMMA_OK, "Float64 RTP sum");
+        require_true(lemma_check_sat(fp_ctx) == LEMMA_SAT, "Float64 RTP check_sat == SAT");
+        {
+            const char *vb = lemma_get_model_value(fp_ctx, "b");
+            /* 1.0 + ulp(1.0) in Float64 has lsb = 1 */
+            require_true(
+                vb != NULL && strcmp(vb, "(fp #b0 #b01111111111 #b0000000000000000000000000000000000000000000000000001)") == 0,
+                "Float64 RTP model exact 1-ULP increment"
+            );
+        }
+        lemma_free(fp_ctx);
+    }
+
+    /* 6. Core-Guided RC2 Weighted MaxSAT / OMT + QF_ABV constant array */
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset OMT");
+    {
+        const char *omt_script =
+            "(set-logic QF_LIA)\n"
+            "(declare-const a Bool)\n"
+            "(declare-const b Bool)\n"
+            "(declare-const c Bool)\n"
+            "(assert (or a b))\n"
+            "(assert (or b c))\n"
+            "(assert-soft (not a) :weight 10)\n"
+            "(assert-soft (not b) :weight 3)\n"
+            "(assert-soft (not c) :weight 10)\n"
+            "(check-sat)\n"
+            "(get-objectives)\n";
+        size_t omt_len = 0;
+        const char *out2 = lemma_eval_smtlib_len(ctx, omt_script, strlen(omt_script), &omt_len);
+        require_true(out2 != NULL && omt_len == strlen(out2), "eval_smtlib_len");
+        require_true(strcmp(out2, "sat\n(objectives\n  (soft-penalty 3)\n)\n") == 0, "RC2 weighted MaxSAT penalty == 3");
+        require_true(lemma_last_status(ctx) == LEMMA_SAT, "status == LEMMA_SAT");
+    }
+
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset QF_ABV");
+    {
+        const char *abv_script =
+            "(set-logic QF_ABV)\n"
+            "(declare-const p (_ BitVec 64))\n"
+            "(define-fun mem0 () (Array (_ BitVec 64) (_ BitVec 32)) ((as const (Array (_ BitVec 64) (_ BitVec 32))) #x00000000))\n"
+            "(define-fun mem1 () (Array (_ BitVec 64) (_ BitVec 32)) (store mem0 (bvadd p #x0000000000000000) #xDEADBEEF))\n"
+            "(define-fun mem2 () (Array (_ BitVec 64) (_ BitVec 32)) (store mem1 (bvadd p #x0000000000000004) #xCAFEBABE))\n"
+            "(assert (or (distinct (select mem2 p) #xDEADBEEF) (distinct (select mem2 (bvadd p #x0000000000000008)) #x00000000)))\n"
+            "(check-sat)\n";
+        const char *out3 = lemma_eval_smtlib(ctx, abv_script);
+        require_true(out3 != NULL && strcmp(out3, "unsat\n") == 0, "QF_ABV const-array + 64-bit offset RoW");
+        require_true(lemma_last_status(ctx) == LEMMA_UNSAT, "status == LEMMA_UNSAT after QF_ABV");
+    }
 
     lemma_free(ctx);
     return 0;

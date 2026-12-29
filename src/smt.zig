@@ -4,6 +4,7 @@ const sat = @import("sat.zig");
 const euf_mod = @import("euf.zig");
 const lia_mod = @import("lia.zig");
 const bv_mod = @import("bv.zig");
+const fp_mod = @import("fp.zig");
 const proof = @import("proof.zig");
 const expr = @import("expr.zig");
 const proof_io = @import("proof_io.zig");
@@ -26,6 +27,10 @@ pub const SatSolver = sat.SatSolver;
 pub const EufSolver = euf_mod.EufSolver;
 pub const BvBuilder = bv_mod.BvBuilder;
 pub const BvVal = bv_mod.BvVal;
+pub const FpBuilder = fp_mod.FpBuilder;
+pub const FpVal = fp_mod.FpVal;
+pub const FpFormat = fp_mod.FpFormat;
+pub const RoundingMode = fp_mod.RoundingMode;
 pub const TermId = euf_mod.TermId;
 pub const SolveResult = sat.SolveResult;
 
@@ -372,6 +377,18 @@ pub const SmtSolver = struct {
 
     /// Creates a boolean literal representing `sum(terms) <= rhs`.
     pub fn mkLiaLe(self: *SmtSolver, terms: []const lia_mod.Term, rhs: i128) sat.Error!sat.Lit {
+        for (self.lia_atoms.items) |at| {
+            if (at.rhs == rhs and at.terms.len == terms.len) {
+                var same = true;
+                for (at.terms, terms) |ta, tb| {
+                    if (ta.var_id != tb.var_id or ta.coeff != tb.coeff) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return sat.posLit(at.sat_var);
+            }
+        }
         const v = try self.sat.newVar();
         try self.syncVarTables();
         const copy = try self.allocator.dupe(lia_mod.Term, terms);
@@ -764,6 +781,14 @@ pub const SmtSolver = struct {
 
     pub fn getBvValue(self: *const SmtSolver, v: BvVal) u64 {
         return self.bv.evalModel(&self.sat, v);
+    }
+
+    pub fn fpBuilder(self: *SmtSolver) FpBuilder {
+        return FpBuilder.init(&self.bv);
+    }
+
+    pub fn getFpValue(self: *const SmtSolver, v: FpVal) u64 {
+        return self.bv.evalModel(&self.sat, v.bits);
     }
 
     // --- Theory of Strings & Regular Expressions (`QF_S` / `QF_SLIA`) API ---

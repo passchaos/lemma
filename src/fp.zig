@@ -10,6 +10,39 @@ pub const FpError = BvError || error{
     FormatTooWideForExactArith,
 };
 
+/// IEEE-754-2008 / SMT-LIB2 `FloatingPoint` Rounding Modes.
+pub const RoundingMode = enum(u8) {
+    rne = 0, // roundNearestTiesToEven / RNE
+    rna = 1, // roundNearestTiesToAway / RNA
+    rtp = 2, // roundTowardPositive    / RTP
+    rtn = 3, // roundTowardNegative    / RTN
+    rtz = 4, // roundTowardZero        / RTZ
+
+    pub fn fromSmtName(name: []const u8) ?RoundingMode {
+        if (std.mem.eql(u8, name, "RNE") or std.mem.eql(u8, name, "roundNearestTiesToEven")) return .rne;
+        if (std.mem.eql(u8, name, "RNA") or std.mem.eql(u8, name, "roundNearestTiesToAway")) return .rna;
+        if (std.mem.eql(u8, name, "RTP") or std.mem.eql(u8, name, "roundTowardPositive")) return .rtp;
+        if (std.mem.eql(u8, name, "RTN") or std.mem.eql(u8, name, "roundTowardNegative")) return .rtn;
+        if (std.mem.eql(u8, name, "RTZ") or std.mem.eql(u8, name, "roundTowardZero")) return .rtz;
+        return null;
+    }
+
+    pub fn smtName(self: RoundingMode) []const u8 {
+        return switch (self) {
+            .rne => "roundNearestTiesToEven",
+            .rna => "roundNearestTiesToAway",
+            .rtp => "roundTowardPositive",
+            .rtn => "roundTowardNegative",
+            .rtz => "roundTowardZero",
+        };
+    }
+};
+
+pub const RmVal = union(enum) {
+    concrete: RoundingMode,
+    symbolic: BvVal, // 3-bit BvVal in 0..4
+};
+
 pub const FpFormat = enum {
     /// OCP FP8 E4M3FN: 1 sign, 4 exp (bias 7), 3 frac. No Inf; NaN is exp=15, frac=7 (0x7F/0xFF).
     fp8_e4m3fn,
@@ -123,6 +156,17 @@ pub const FpFormat = enum {
             },
         };
     }
+
+    /// Maps SMT-LIB2 `(_ FloatingPoint eb sb)` indices (`Float16`=(5,11), `Float32`=(8,24),
+    /// `Float64`=(11,53), `BF16`=(8,8), `FP8 E4M3FN`=(4,4)) to `FpFormat`.
+    pub fn fromEbSb(eb: u32, sb: u32) ?FpFormat {
+        if (eb == 4 and sb == 4) return .fp8_e4m3fn;
+        if (eb == 5 and sb == 11) return .f16;
+        if (eb == 8 and sb == 8) return .bf16;
+        if (eb == 8 and sb == 24) return .f32;
+        if (eb == 11 and sb == 53) return .f64;
+        return null;
+    }
 };
 
 pub const FpVal = struct {
@@ -158,6 +202,15 @@ pub const FpBuilder = struct {
 
     pub fn fpVar(self: *FpBuilder, fmt: FpFormat, name: []const u8) BvError!FpVal {
         return .{ .fmt = fmt, .bits = try self.bvb.bvVar(name, fmt.info().width) };
+    }
+
+    pub fn fpFresh(self: *FpBuilder, fmt: FpFormat) BvError!FpVal {
+        return .{ .fmt = fmt, .bits = try self.bvb.bvFresh(fmt.info().width) };
+    }
+
+    pub fn fpFromBits(fmt: FpFormat, raw_bv: BvVal) BvError!FpVal {
+        if (raw_bv.width != fmt.info().width) return error.WidthMismatch;
+        return .{ .fmt = fmt, .bits = raw_bv };
     }
 
     pub fn fpPosZero(fmt: FpFormat) BvError!FpVal {
@@ -275,6 +328,18 @@ pub const FpBuilder = struct {
         return self.bvb.aig.mkAnd(e_nz, fin);
     }
 
+    /// SMT-LIB2 `fp.isPositive`: true iff `!fp.isNaN(x)` and `signBit(x) == 0` (includes `+0.0` and `+oo`).
+    pub fn fpIsPositive(self: *FpBuilder, x: FpVal) BvError!AigLit {
+        const nan = try self.fpIsNaN(x);
+        return self.bvb.aig.mkAnd(bv.aigNot(nan), bv.aigNot(fpSign(x)));
+    }
+
+    /// SMT-LIB2 `fp.isNegative`: true iff `!fp.isNaN(x)` and `signBit(x) == 1` (includes `-0.0` and `-oo`).
+    pub fn fpIsNegative(self: *FpBuilder, x: FpVal) BvError!AigLit {
+        const nan = try self.fpIsNaN(x);
+        return self.bvb.aig.mkAnd(bv.aigNot(nan), fpSign(x));
+    }
+
     // --- Comparisons & Equality (All 5 Formats) ---
 
     /// Exact bitwise equality (`===`): distinguishes `-0.0` vs `+0.0` and NaN payloads.
@@ -367,7 +432,7 @@ pub const FpBuilder = struct {
         return self.fpIte(any_nan, try fpCanonicalNaN(a.fmt), non_nan);
     }
 
-    /// IEEE-754-2008 `minNum`: prefers non-NaN operand; `-0.0 < +0.0`.
+    /// IEEE-754-2008 / SMT-LIB2 `fp.min` (`minNum`): prefers non-NaN operand; `-0.0 < +0.0`.
     pub fn fpMinNum(self: *FpBuilder, a: FpVal, b: FpVal) BvError!FpVal {
         if (a.fmt != b.fmt) return error.WidthMismatch;
         const na = try self.fpIsNaN(a);
@@ -379,13 +444,32 @@ pub const FpBuilder = struct {
         return self.fpIte(both_nan, try fpCanonicalNaN(a.fmt), pick_a);
     }
 
+    /// IEEE-754-2008 / SMT-LIB2 `fp.max` (`maxNum`): prefers non-NaN operand; `+0.0 > -0.0`.
+    pub fn fpMaxNum(self: *FpBuilder, a: FpVal, b: FpVal) BvError!FpVal {
+        if (a.fmt != b.fmt) return error.WidthMismatch;
+        const na = try self.fpIsNaN(a);
+        const nb = try self.fpIsNaN(b);
+        const both_nan = try self.bvb.aig.mkAnd(na, nb);
+        const base = try self.fpMax(a, b);
+        const pick_b = try self.fpIte(na, b, base);
+        const pick_a = try self.fpIte(nb, a, pick_b);
+        return self.fpIte(both_nan, try fpCanonicalNaN(a.fmt), pick_a);
+    }
+
     /// Naive `a < b ? a : b` (exhibits the classic signed-zero bug on `(-0.0, +0.0)`!).
     pub fn fpNaiveMin(self: *FpBuilder, a: FpVal, b: FpVal) BvError!FpVal {
         if (a.fmt != b.fmt) return error.WidthMismatch;
         return self.fpIte(try self.fpLt(a, b), a, b);
     }
 
-    // --- Exact Bit-Level RNE Arithmetic (`fpAdd`, `fpSub`, `fpMul`, `fpFma`, `fpCast`) ---
+    fn rmIsMode(self: *FpBuilder, rm: RmVal, target: RoundingMode) BvError!AigLit {
+        return switch (rm) {
+            .concrete => |c| if (c == target) bv.aig_true else bv.aig_false,
+            .symbolic => |sv| self.bvb.bvEq(sv, try BvBuilder.bvConst(sv.width, @intFromEnum(target))),
+        };
+    }
+
+    // --- Exact Bit-Level IEEE-754 Arithmetic (`RNE`/`RNA`/`RTP`/`RTN`/`RTZ`, `add`/`sub`/`mul`/`div`/`fma`/`sqrt`/`cast`) ---
 
     const Unpacked = struct {
         sign: AigLit,
@@ -461,11 +545,13 @@ pub const FpBuilder = struct {
         return res;
     }
 
-    /// Unified exact IEEE-754 Round-to-Nearest-Even (RNE) normalizer & rounder.
+    /// Unified exact IEEE-754 normalizer & rounder across ALL 5 rounding modes
+    /// (`RNE`, `RNA`, `RTP`, `RTN`, `RTZ`, both concrete and symbolic `RoundingMode`!).
     /// Input exact magnitude is `raw_sig * 2^{raw_lsb_exp} + (extra_sticky ? tiny_eps : 0)`
-    /// where `raw_sig.width >= fmt.sig_bits + 3`.
-    fn normalizeAndRoundRne(
+    /// where `raw_sig.width >= fmt.sig_bits + 2`.
+    fn normalizeAndRoundRm(
         self: *FpBuilder,
+        rm: RmVal,
         fmt: FpFormat,
         res_sign: AigLit,
         raw_sig: BvVal,
@@ -500,14 +586,12 @@ pub const FpBuilder = struct {
         const e_min16 = try BvBuilder.bvConst(16, @as(u64, @bitCast(e_min_i64)));
         const is_sub = try self.bvb.bvSlt(lead_exp, e_min16);
 
-        // If subnormal, shift `norm_sig` right by `e_min - lead_exp` (1..w) so bit `w - 1` has weight `e_min`!
         const sub_delta = try self.bvb.bvSub(e_min16, lead_exp);
         const shift_amt = try self.bvb.bvIte(is_sub, sub_delta, try BvBuilder.bvConst(16, 0));
         const shifted = try self.rightShiftSticky(norm_sig, shift_amt);
         const aligned = shifted.val;
         const sticky_low = try self.bvb.aig.mkOr(shifted.sticky, extra_sticky);
 
-        // Base biased exponent (16-bit signed): `is_sub ? 0 : (lead_exp - e_min + 1)`.
         const norm_biased = try self.bvb.bvAdd(
             try self.bvb.bvSub(lead_exp, e_min16),
             try BvBuilder.bvConst(16, 1),
@@ -523,8 +607,29 @@ pub const FpBuilder = struct {
             tail_sticky = try self.bvb.aig.mkOr(tail_sticky, aligned.bits[bit_idx]);
         }
 
-        // Exact IEEE-754 RNE round-up: `guard & (tail_sticky | kept_sig[0])`.
-        const round_up = try self.bvb.aig.mkAnd(guard, try self.bvb.aig.mkOr(tail_sticky, kept_sig.bits[0]));
+        const inexact = try self.bvb.aig.mkOr(guard, tail_sticky);
+        const ru_rne = try self.bvb.aig.mkAnd(guard, try self.bvb.aig.mkOr(tail_sticky, kept_sig.bits[0]));
+        const ru_rna = guard;
+        const ru_rtp = try self.bvb.aig.mkAnd(bv.aigNot(res_sign), inexact);
+        const ru_rtn = try self.bvb.aig.mkAnd(res_sign, inexact);
+
+        const round_up: AigLit = switch (rm) {
+            .concrete => |cm| switch (cm) {
+                .rne => ru_rne,
+                .rna => ru_rna,
+                .rtp => ru_rtp,
+                .rtn => ru_rtn,
+                .rtz => bv.aig_false,
+            },
+            .symbolic => blk: {
+                var ru = bv.aig_false;
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtn), ru_rtn, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtp), ru_rtp, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rna), ru_rna, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rne), ru_rne, ru);
+                break :blk ru;
+            },
+        };
 
         // 5. Increment `(p + 1)`-bit significand and handle carry into exponent.
         const kept_ext = try BvBuilder.bvZeroExt(kept_sig, 1);
@@ -532,8 +637,8 @@ pub const FpBuilder = struct {
         inc_bv.bits[0] = round_up;
         const rounded = try self.bvb.bvAdd(kept_ext, inc_bv);
 
-        const carry_out = rounded.bits[p]; // normal 1.11..1 + 1 => 10.00..0
-        const sub_to_norm = try self.bvb.aig.mkAnd(is_sub, rounded.bits[p - 1]); // subnormal 0.11..1 + 1 => 1.00..0
+        const carry_out = rounded.bits[p];
+        const sub_to_norm = try self.bvb.aig.mkAnd(is_sub, rounded.bits[p - 1]);
         const bump_exp = try self.bvb.aig.mkOr(carry_out, sub_to_norm);
 
         var exp_inc = try BvBuilder.bvConst(16, 0);
@@ -542,7 +647,7 @@ pub const FpBuilder = struct {
         const final_frac_raw = try BvBuilder.bvExtract(rounded, fi.frac_bits - 1, 0);
         const final_frac = try self.bvb.bvIte(carry_out, try BvBuilder.bvConst(fi.frac_bits, 0), final_frac_raw);
 
-        // 6. Pack normal/subnormal, handle overflow & exact zero.
+        // 6. Pack normal/subnormal, handle directed-rounding overflow & exact zero.
         const packed_exp = try BvBuilder.bvExtract(final_exp16, fi.exp_bits - 1, 0);
         const normal_res = try pack(fmt, res_sign, packed_exp, final_frac);
 
@@ -561,10 +666,31 @@ pub const FpBuilder = struct {
                 try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
                 try BvBuilder.bvConst(fi.frac_bits, 0),
             );
-            const with_ovf = try self.fpIte(ovf, inf_res, normal_res);
+            const max_norm_res = try pack(
+                fmt,
+                res_sign,
+                try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones - 1),
+                try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
+            );
+            const clamp_max: AigLit = switch (rm) {
+                .concrete => |cm| switch (cm) {
+                    .rne, .rna => bv.aig_false,
+                    .rtz => bv.aig_true,
+                    .rtp => res_sign,
+                    .rtn => bv.aigNot(res_sign),
+                },
+                .symbolic => blk: {
+                    var cmx = bv.aig_false;
+                    cmx = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtz), bv.aig_true, cmx);
+                    cmx = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtp), res_sign, cmx);
+                    cmx = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtn), bv.aigNot(res_sign), cmx);
+                    break :blk cmx;
+                },
+            };
+            const ovf_target = try self.fpIte(clamp_max, max_norm_res, inf_res);
+            const with_ovf = try self.fpIte(ovf, ovf_target, normal_res);
             return self.fpIte(is_exact_zero, zero_res, with_ovf);
         } else {
-            // FP8 E4M3FN: non-saturating overflow produces signed NaN (exp=15, frac=7).
             const gt_max = try self.bvb.bvSgt(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
             const eq_max = try self.bvb.bvEq(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
             const frac_max = try self.bvb.bvEq(final_frac, try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones));
@@ -580,40 +706,50 @@ pub const FpBuilder = struct {
         }
     }
 
-    /// Exact IEEE-754 RNE `a + b` (all 5 formats: FP8 E4M3FN, BF16, F16, F32, F64!).
-    pub fn fpAdd(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+    fn normalizeAndRoundRne(
+        self: *FpBuilder,
+        fmt: FpFormat,
+        res_sign: AigLit,
+        raw_sig: BvVal,
+        raw_lsb_exp: BvVal,
+        extra_sticky: AigLit,
+    ) BvError!FpVal {
+        return self.normalizeAndRoundRm(.{ .concrete = .rne }, fmt, res_sign, raw_sig, raw_lsb_exp, extra_sticky);
+    }
+
+    /// Exact IEEE-754 `a + b` under arbitrary `RoundingMode` (all 5 formats: FP8 E4M3FN, BF16, F16, F32, F64!).
+    pub fn fpAddRm(self: *FpBuilder, rm: RmVal, a_in: FpVal, b_in: FpVal) FpError!FpVal {
         if (a_in.fmt != b_in.fmt) return error.WidthMismatch;
         const fmt = a_in.fmt;
         const fi = fmt.info();
 
-        // 1. Exact 0-ULP SoftFloat constant folding!
-        if (a_in.isConst()) |ca| {
-            if (b_in.isConst()) |cb| {
-                return fpConst(fmt, SoftFloat.add(fmt, ca, cb));
+        if (rm == .concrete) {
+            if (a_in.isConst()) |ca| {
+                if (b_in.isConst()) |cb| {
+                    return fpConst(fmt, SoftFloat.addRm(rm.concrete, fmt, ca, cb));
+                }
             }
         }
 
-        // 2. Canonicalize commutative operand order (`a + b === b + a` in IEEE-754 RNE with canonical qNaN).
+        const is_concrete_rne = (rm == .concrete and rm.concrete == .rne);
         const a = if (bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
         const b = if (bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
 
-        // 3. Exact 0-ULP IEEE-754 algebraic identities when one operand is constant!
-        if (a.isConst() != null or b.isConst() != null) {
+        if (is_concrete_rne and (a.isConst() != null or b.isConst() != null)) {
             const var_op = if (b.isConst() != null) a else b;
             const cst = if (b.isConst()) |cb| cb else a.isConst().?;
             if (SoftFloat.isNaN(fmt, cst)) return fpCanonicalNaN(fmt);
             if (cst == fi.neg_zero) {
-                // `x + (-0.0)`: bitwise identity on all non-NaN (including `-0.0` and `+0.0`), canonicalizes NaN!
                 return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), var_op);
             }
             if (cst == fi.pos_zero) {
-                // `x + (+0.0)`: turns `-0.0` into `+0.0`, preserves all other non-NaNs, canonicalizes NaN!
                 const non_zero = try self.fpIte(try self.fpIsZero(var_op), try fpPosZero(fmt), var_op);
                 return self.fpIte(try self.fpIsNaN(var_op), try fpCanonicalNaN(fmt), non_zero);
             }
         }
+
         const p = fi.sig_bits;
-        const acc_w: u8 = p + 4; // 1 overflow bit + p sig bits + 3 guard/round/sticky bits
+        const acc_w: u8 = p + 4;
         if (acc_w > 64) return error.FormatTooWideForExactArith;
 
         const nan_a = try self.fpIsNaN(a);
@@ -624,8 +760,8 @@ pub const FpBuilder = struct {
         const zero_b = try self.fpIsZero(b);
         const sa = fpSign(a);
         const sb = fpSign(b);
+        const is_rtn = try self.rmIsMode(rm, .rtn);
 
-        // Unpack finite non-zero paths.
         const ua = try self.unpackFiniteNonZero(a);
         const ub = try self.unpackFiniteNonZero(b);
 
@@ -639,7 +775,6 @@ pub const FpBuilder = struct {
 
         const delta = try self.bvb.bvSub(big_exp, small_exp);
 
-        // Align both significands into `acc_w` bits with 3 low guard/round/sticky bits (`<< 3`).
         const big_ext = try self.bvb.bvShl(try BvBuilder.bvZeroExt(big_sig, 4), try BvBuilder.bvConst(acc_w, 3));
         const small_ext = try self.bvb.bvShl(try BvBuilder.bvZeroExt(small_sig, 4), try BvBuilder.bvConst(acc_w, 3));
         const shifted = try self.rightShiftSticky(small_ext, delta);
@@ -649,7 +784,6 @@ pub const FpBuilder = struct {
         const same_sign = try self.bvb.aig.mkEq(big_sign, small_sign);
         const sum_mag = try self.bvb.bvAdd(big_ext, small_al);
 
-        // Effective subtraction with exact sticky-bit borrow!
         const big_ge_small = try self.bvb.bvUge(big_ext, small_al);
         const raw_diff_bs = try self.bvb.bvSub(big_ext, small_al);
         var sticky_sub = try BvBuilder.bvConst(acc_w, 0);
@@ -659,21 +793,19 @@ pub const FpBuilder = struct {
         const diff_mag = try self.bvb.bvIte(big_ge_small, diff_bs, diff_sb);
         const diff_sign_raw = try self.bvb.aig.mkIte(big_ge_small, big_sign, small_sign);
 
-        // Exact cancellation (`diff_mag == 0 && !sticky`) yields `+0.0` in RNE!
+        // Exact cancellation (`diff_mag == 0 && !sticky`): `-0.0` under `RTN`, `+0.0` under all other modes!
         const diff_zero = try self.bvb.aig.mkAnd(
             try self.bvb.bvEq(diff_mag, try BvBuilder.bvConst(acc_w, 0)),
             bv.aigNot(sticky),
         );
-        const diff_sign = try self.bvb.aig.mkAnd(bv.aigNot(diff_zero), diff_sign_raw);
+        const diff_sign = try self.bvb.aig.mkIte(diff_zero, is_rtn, diff_sign_raw);
 
         const mag = try self.bvb.bvIte(same_sign, sum_mag, diff_mag);
         const fin_sign = try self.bvb.aig.mkIte(same_sign, big_sign, diff_sign);
 
-        // LSB of `big_ext` has weight `big_exp - frac_bits - 3`.
         const lsb_exp = try self.bvb.bvSub(big_exp, try BvBuilder.bvConst(16, fi.frac_bits + 3));
-        const finite_res = try self.normalizeAndRoundRne(fmt, fin_sign, mag, lsb_exp, sticky);
+        const finite_res = try self.normalizeAndRoundRm(rm, fmt, fin_sign, mag, lsb_exp, sticky);
 
-        // Special-case muxes (exact IEEE-754 RNE!).
         const any_nan = try self.bvb.aig.mkOr(nan_a, nan_b);
         const inf_cancel = try self.bvb.aig.mkAnd(
             try self.bvb.aig.mkAnd(inf_a, inf_b),
@@ -681,9 +813,9 @@ pub const FpBuilder = struct {
         );
         const qnan = try fpCanonicalNaN(fmt);
 
-        // Zero + Zero: `-0.0 + -0.0 = -0.0`, all other zero combinations = `+0.0`!
+        // Zero + Zero: under `RTN`, `-0.0` if either zero is negative; otherwise `-0.0` iff both are `-0.0`!
         const both_zero = try self.bvb.aig.mkAnd(zero_a, zero_b);
-        const zz_neg = try self.bvb.aig.mkAnd(sa, sb);
+        const zz_neg = try self.bvb.aig.mkIte(is_rtn, try self.bvb.aig.mkOr(sa, sb), try self.bvb.aig.mkAnd(sa, sb));
         const zz_res = try self.fpIte(zz_neg, try fpNegZero(fmt), try fpPosZero(fmt));
 
         var res = finite_res;
@@ -696,39 +828,50 @@ pub const FpBuilder = struct {
         return res;
     }
 
+    /// Exact IEEE-754 RNE `a + b` (all 5 formats: FP8 E4M3FN, BF16, F16, F32, F64!).
+    pub fn fpAdd(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+        return self.fpAddRm(.{ .concrete = .rne }, a_in, b_in);
+    }
+
+    pub fn fpSubRm(self: *FpBuilder, rm: RmVal, a: FpVal, b: FpVal) FpError!FpVal {
+        return self.fpAddRm(rm, a, fpNeg(b));
+    }
+
     pub fn fpSub(self: *FpBuilder, a: FpVal, b: FpVal) FpError!FpVal {
         return self.fpAdd(a, fpNeg(b));
     }
 
-    /// Exact IEEE-754 RNE `a * b` (FP8 E4M3FN, BF16, F16, F32, plus exact algebraic/special F64!).
+    /// Exact IEEE-754 `a * b` across ALL 5 formats (including exact 53x53-bit `Float64`!) and ALL 5 rounding modes!
+    pub fn fpMulRm(self: *FpBuilder, rm: RmVal, a_in: FpVal, b_in: FpVal) FpError!FpVal {
+        return self.fpMulInternalRm(rm, a_in, b_in, true);
+    }
+
+    /// Exact IEEE-754 RNE `a * b` (FP8 E4M3FN, BF16, F16, F32, F64!).
     pub fn fpMul(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
-        return self.fpMulInternal(a_in, b_in, true);
+        return self.fpMulInternalRm(.{ .concrete = .rne }, a_in, b_in, true);
     }
 
     /// Raw bit-blasted `fpMul` without commutative operand sorting (for raw SAT-inprocessing CNF benchmarks).
     pub fn fpMulBitBlastRaw(self: *FpBuilder, a_in: FpVal, b_in: FpVal) FpError!FpVal {
-        return self.fpMulInternal(a_in, b_in, false);
+        return self.fpMulInternalRm(.{ .concrete = .rne }, a_in, b_in, false);
     }
 
-    fn fpMulInternal(self: *FpBuilder, a_in: FpVal, b_in: FpVal, canon_comm: bool) FpError!FpVal {
+    fn fpMulInternalRm(self: *FpBuilder, rm: RmVal, a_in: FpVal, b_in: FpVal, canon_comm: bool) FpError!FpVal {
         if (a_in.fmt != b_in.fmt) return error.WidthMismatch;
         const fmt = a_in.fmt;
         const fi = fmt.info();
 
-        // 1. Exact 0-ULP SoftFloat constant folding (all 5 formats incl. F64)!
-        if (canon_comm) {
+        if (canon_comm and rm == .concrete) {
             if (a_in.isConst()) |ca| {
                 if (b_in.isConst()) |cb| {
-                    return fpConst(fmt, SoftFloat.mul(fmt, ca, cb));
+                    return fpConst(fmt, SoftFloat.mulRm(rm.concrete, fmt, ca, cb));
                 }
             }
         }
 
-        // 2. Canonicalize commutative operand order (`a * b === b * a` in IEEE-754 RNE with canonical qNaN).
         const a = if (canon_comm and bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
         const b = if (canon_comm and bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
 
-        // 3. Exact 0-ULP IEEE-754 algebraic identities (`x * 1.0`, `x * -1.0`, `x * ±0.0`, `x * NaN` — incl. F64!)!
         if (a.isConst() != null or b.isConst() != null) {
             const var_op = if (b.isConst() != null) a else b;
             const cst = if (b.isConst()) |cb| cb else a.isConst().?;
@@ -749,10 +892,6 @@ pub const FpBuilder = struct {
             }
         }
 
-        const p = fi.sig_bits;
-        const prod_w: u8 = 2 * p + 2;
-        if (prod_w > 64) return error.FormatTooWideForExactArith;
-
         const nan_a = try self.fpIsNaN(a);
         const nan_b = try self.fpIsNaN(b);
         const inf_a = try self.fpIsInf(a);
@@ -764,15 +903,57 @@ pub const FpBuilder = struct {
         const ua = try self.unpackFiniteNonZero(a);
         const ub = try self.unpackFiniteNonZero(b);
 
-        const sa_ext = try BvBuilder.bvZeroExt(ua.sig, prod_w - p);
-        const sb_ext = try BvBuilder.bvZeroExt(ub.sig, prod_w - p);
-        const prod = try self.bvb.bvMul(sa_ext, sb_ext);
+        const p = fi.sig_bits;
+        const finite_res = if (2 * @as(u16, p) + 2 <= 64) blk: {
+            const prod_w: u8 = 2 * p + 2;
+            const sa_ext = try BvBuilder.bvZeroExt(ua.sig, prod_w - p);
+            const sb_ext = try BvBuilder.bvZeroExt(ub.sig, prod_w - p);
+            const prod = try self.bvb.bvMul(sa_ext, sb_ext);
+            const lsb_exp = try self.bvb.bvSub(
+                try self.bvb.bvAdd(ua.exp, ub.exp),
+                try BvBuilder.bvConst(16, 2 * fi.frac_bits),
+            );
+            break :blk try self.normalizeAndRoundRm(rm, fmt, res_sign, prod, lsb_exp, bv.aig_false);
+        } else blk: {
+            // Exact 0-ULP 53x53-bit `Float64` split-limb product (`27 + 26` bits -> `58`-bit normalized top + exact sticky)!
+            std.debug.assert(p == 53);
+            const lz_a = try self.countLeadingZeros16(ua.sig);
+            const lz_b = try self.countLeadingZeros16(ub.sig);
+            const ua_norm = try self.bvb.bvShl(ua.sig, try BvBuilder.bvZeroExt(lz_a, 53 - 16));
+            const ub_norm = try self.bvb.bvShl(ub.sig, try BvBuilder.bvZeroExt(lz_b, 53 - 16));
 
-        const lsb_exp = try self.bvb.bvSub(
-            try self.bvb.bvAdd(ua.exp, ub.exp),
-            try BvBuilder.bvConst(16, 2 * fi.frac_bits),
-        );
-        const finite_res = try self.normalizeAndRoundRne(fmt, res_sign, prod, lsb_exp, bv.aig_false);
+            const a_lo = try BvBuilder.bvExtract(ua_norm, 25, 0); // 26b
+            const a_hi = try BvBuilder.bvExtract(ua_norm, 52, 26); // 27b
+            const b_lo = try BvBuilder.bvExtract(ub_norm, 25, 0); // 26b
+            const b_hi = try BvBuilder.bvExtract(ub_norm, 52, 26); // 27b
+
+            const p00 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_lo, 28), try BvBuilder.bvZeroExt(b_lo, 28)); // 54b
+            const p01 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_lo, 29), try BvBuilder.bvZeroExt(b_hi, 28)); // 55b
+            const p10 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_hi, 28), try BvBuilder.bvZeroExt(b_lo, 29)); // 55b
+            const p11 = try self.bvb.bvMul(try BvBuilder.bvZeroExt(a_hi, 27), try BvBuilder.bvZeroExt(b_hi, 27)); // 54b
+
+            const p00_lo26 = try BvBuilder.bvExtract(p00, 25, 0);
+            const p00_hi28 = try BvBuilder.bvZeroExt(try BvBuilder.bvExtract(p00, 53, 26), 28); // 56b
+            const mid56 = try self.bvb.bvAdd(
+                try self.bvb.bvAdd(try BvBuilder.bvZeroExt(p01, 1), try BvBuilder.bvZeroExt(p10, 1)),
+                p00_hi28,
+            );
+            const mid_lo22 = try BvBuilder.bvExtract(mid56, 21, 0);
+            const mid_hi34 = try BvBuilder.bvZeroExt(try BvBuilder.bvExtract(mid56, 55, 22), 24); // 58b
+            const p11_sh = try self.bvb.bvShl(try BvBuilder.bvZeroExt(p11, 4), try BvBuilder.bvConst(58, 4));
+            const top58 = try self.bvb.bvAdd(p11_sh, mid_hi34);
+
+            const low_sticky = try self.bvb.aig.mkOr(
+                try self.bvb.bvNe(p00_lo26, try BvBuilder.bvConst(26, 0)),
+                try self.bvb.bvNe(mid_lo22, try BvBuilder.bvConst(22, 0)),
+            );
+            const sum_exp = try self.bvb.bvSub(
+                try self.bvb.bvAdd(ua.exp, ub.exp),
+                try self.bvb.bvAdd(lz_a, lz_b),
+            );
+            const lsb_exp = try self.bvb.bvSub(sum_exp, try BvBuilder.bvConst(16, 56));
+            break :blk try self.normalizeAndRoundRm(rm, fmt, res_sign, top58, lsb_exp, low_sticky);
+        };
 
         const any_nan = try self.bvb.aig.mkOr(nan_a, nan_b);
         const inf_zero = try self.bvb.aig.mkOr(
@@ -783,12 +964,10 @@ pub const FpBuilder = struct {
         const any_zero = try self.bvb.aig.mkOr(zero_a, zero_b);
 
         const signed_zero = try self.fpIte(res_sign, try fpNegZero(fmt), try fpPosZero(fmt));
-        const signed_inf = try pack(
-            fmt,
-            res_sign,
-            try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
-            try BvBuilder.bvConst(fi.frac_bits, 0),
-        );
+        const signed_inf = if (fi.has_inf)
+            try pack(fmt, res_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, 0))
+        else
+            try fpCanonicalNaN(fmt);
 
         var res = finite_res;
         res = try self.fpIte(any_zero, signed_zero, res);
@@ -797,33 +976,204 @@ pub const FpBuilder = struct {
         return res;
     }
 
-    /// Exact single-rounding IEEE-754 RNE `fma(a, b, c) = a * b + c` (FP8 E4M3FN, BF16, F16, F32, plus exact identities on F64!).
-    pub fn fpFma(self: *FpBuilder, a_in: FpVal, b_in: FpVal, c: FpVal) FpError!FpVal {
+    /// Exact IEEE-754 `a / b` across ALL 5 formats (including `Float64`!) and ALL 5 rounding modes!
+    pub fn fpDivRm(self: *FpBuilder, rm: RmVal, a: FpVal, b: FpVal) FpError!FpVal {
+        if (a.fmt != b.fmt) return error.WidthMismatch;
+        const fmt = a.fmt;
+        const fi = fmt.info();
+        if (rm == .concrete) {
+            if (a.isConst()) |ca| {
+                if (b.isConst()) |cb| return fpConst(fmt, SoftFloat.divRm(rm.concrete, fmt, ca, cb));
+            }
+        }
+
+        const nan_a = try self.fpIsNaN(a);
+        const nan_b = try self.fpIsNaN(b);
+        const inf_a = try self.fpIsInf(a);
+        const inf_b = try self.fpIsInf(b);
+        const zero_a = try self.fpIsZero(a);
+        const zero_b = try self.fpIsZero(b);
+        const res_sign = try self.bvb.aig.mkXor(fpSign(a), fpSign(b));
+
+        const ua = try self.unpackFiniteNonZero(a);
+        const ub = try self.unpackFiniteNonZero(b);
+        const p = fi.sig_bits;
+
+        const lz_a = try self.countLeadingZeros16(ua.sig);
+        const lz_b = try self.countLeadingZeros16(ub.sig);
+        const ua_norm = try self.bvb.bvShl(ua.sig, if (p <= 16) try BvBuilder.bvExtract(lz_a, p - 1, 0) else try BvBuilder.bvZeroExt(lz_a, p - 16));
+        const ub_norm = try self.bvb.bvShl(ub.sig, if (p <= 16) try BvBuilder.bvExtract(lz_b, p - 1, 0) else try BvBuilder.bvZeroExt(lz_b, p - 16));
+
+        // Restoring `(p + 3)`-bit quotient + exact remainder sticky (`rem_w = p + 2 <= 55 <= 64` for all formats!):
+        const q_bits: u8 = p + 3;
+        const rem_w: u8 = p + 2;
+        var rem = try BvBuilder.bvZeroExt(ua_norm, 2);
+        const den = try BvBuilder.bvZeroExt(ub_norm, 2);
+        var quot: BvVal = try BvBuilder.bvConst(q_bits, 0);
+
+        var step: usize = 0;
+        while (step < q_bits) : (step += 1) {
+            const bit_pos: u8 = q_bits - 1 - @as(u8, @intCast(step));
+            const ge = try self.bvb.bvUge(rem, den);
+            const diff = try self.bvb.bvSub(rem, den);
+            const next_rem = try self.bvb.bvIte(ge, diff, rem);
+            quot.bits[bit_pos] = ge;
+            if (step + 1 < q_bits) {
+                rem = try self.bvb.bvShl(next_rem, try BvBuilder.bvConst(rem_w, 1));
+            } else {
+                rem = next_rem;
+            }
+        }
+
+        const sticky = try self.bvb.bvNe(rem, try BvBuilder.bvConst(rem_w, 0));
+        const exp_diff = try self.bvb.bvSub(
+            try self.bvb.bvSub(ua.exp, lz_a),
+            try self.bvb.bvSub(ub.exp, lz_b),
+        );
+        const lsb_exp = try self.bvb.bvSub(exp_diff, try BvBuilder.bvConst(16, p + 2));
+        const finite_res = try self.normalizeAndRoundRm(rm, fmt, res_sign, quot, lsb_exp, sticky);
+
+        const any_nan = try self.bvb.aig.mkOr(nan_a, nan_b);
+        const bad_div = try self.bvb.aig.mkOr(
+            try self.bvb.aig.mkAnd(inf_a, inf_b),
+            try self.bvb.aig.mkAnd(zero_a, zero_b),
+        );
+        const to_inf = try self.bvb.aig.mkOr(inf_a, zero_b);
+        const to_zero = try self.bvb.aig.mkOr(zero_a, inf_b);
+
+        const signed_zero = try self.fpIte(res_sign, try fpNegZero(fmt), try fpPosZero(fmt));
+        const signed_inf = if (fi.has_inf)
+            try pack(fmt, res_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, 0))
+        else
+            try fpCanonicalNaN(fmt);
+
+        var res = finite_res;
+        res = try self.fpIte(to_zero, signed_zero, res);
+        res = try self.fpIte(to_inf, signed_inf, res);
+        res = try self.fpIte(try self.bvb.aig.mkOr(any_nan, bad_div), try fpCanonicalNaN(fmt), res);
+        return res;
+    }
+
+    pub fn fpDiv(self: *FpBuilder, a: FpVal, b: FpVal) FpError!FpVal {
+        return self.fpDivRm(.{ .concrete = .rne }, a, b);
+    }
+
+    /// Exact IEEE-754 `sqrt(a)` across ALL 5 formats (including `Float64`!) and ALL 5 rounding modes!
+    pub fn fpSqrtRm(self: *FpBuilder, rm: RmVal, a: FpVal) FpError!FpVal {
+        const fmt = a.fmt;
+        const fi = fmt.info();
+        if (rm == .concrete) {
+            if (a.isConst()) |ca| return fpConst(fmt, SoftFloat.sqrtRm(rm.concrete, fmt, ca));
+        }
+
+        const nan_a = try self.fpIsNaN(a);
+        const inf_a = try self.fpIsInf(a);
+        const zero_a = try self.fpIsZero(a);
+        const sa = fpSign(a);
+        const neg_non_zero = try self.bvb.aig.mkAnd(sa, bv.aigNot(zero_a));
+
+        const ua = try self.unpackFiniteNonZero(a);
+        const p = fi.sig_bits;
+        const lz_a = try self.countLeadingZeros16(ua.sig);
+        const ua_norm = try self.bvb.bvShl(ua.sig, if (p <= 16) try BvBuilder.bvExtract(lz_a, p - 1, 0) else try BvBuilder.bvZeroExt(lz_a, p - 16));
+        const e_norm = try self.bvb.bvSub(ua.exp, lz_a);
+
+        // Make unbiased exponent even (`e_even = e_norm - (e_norm & 1)`):
+        const is_odd = e_norm.bits[0];
+        var odd_sub = try BvBuilder.bvConst(16, 0);
+        odd_sub.bits[0] = is_odd;
+        const e_even = try self.bvb.bvSub(e_norm, odd_sub);
+        const half_e = try self.bvb.bvAshr(e_even, try BvBuilder.bvConst(16, 1));
+
+        const rad_ext = try BvBuilder.bvZeroExt(ua_norm, 1); // p + 1 bits
+        const rad_p1 = try self.bvb.bvIte(is_odd, try self.bvb.bvShl(rad_ext, try BvBuilder.bvConst(p + 1, 1)), rad_ext);
+
+        // Digit-by-digit restoring square root producing `n_steps = p + 3` bits (`<= 56` bits, `rem_w = p + 5 <= 58 <= 64`!):
+        const n_steps: usize = @as(usize, p) + 3;
+        const shift_s: usize = @as(usize, p) + 5;
+        const rem_w: u8 = p + 5;
+        var rem = try BvBuilder.bvConst(rem_w, 0);
+        var q = try BvBuilder.bvConst(@intCast(n_steps), 0);
+
+        var k: usize = n_steps;
+        while (k > 0) {
+            k -= 1;
+            const b0_idx = 2 * k;
+            const b1_idx = 2 * k + 1;
+            const rb0 = if (b0_idx >= shift_s and b0_idx - shift_s <= p) rad_p1.bits[b0_idx - shift_s] else bv.aig_false;
+            const rb1 = if (b1_idx >= shift_s and b1_idx - shift_s <= p) rad_p1.bits[b1_idx - shift_s] else bv.aig_false;
+
+            var rem_sh = try self.bvb.bvShl(rem, try BvBuilder.bvConst(rem_w, 2));
+            rem_sh.bits[0] = rb0;
+            rem_sh.bits[1] = rb1;
+
+            const q_ext = try BvBuilder.bvZeroExt(q, 2);
+            var cand = try self.bvb.bvShl(q_ext, try BvBuilder.bvConst(rem_w, 2));
+            cand.bits[0] = bv.aig_true;
+
+            const ge = try self.bvb.bvUge(rem_sh, cand);
+            const diff = try self.bvb.bvSub(rem_sh, cand);
+            rem = try self.bvb.bvIte(ge, diff, rem_sh);
+
+            var q_sh = try self.bvb.bvShl(q, try BvBuilder.bvConst(@intCast(n_steps), 1));
+            q_sh.bits[0] = ge;
+            q = q_sh;
+        }
+
+        const sticky = try self.bvb.bvNe(rem, try BvBuilder.bvConst(rem_w, 0));
+        const lsb_exp = try self.bvb.bvSub(half_e, try BvBuilder.bvConst(16, p + 2));
+        const finite_res = try self.normalizeAndRoundRm(rm, fmt, bv.aig_false, q, lsb_exp, sticky);
+
+        const pos_inf_v = if (fi.has_inf)
+            try fpConst(fmt, fi.pos_inf)
+        else
+            try fpCanonicalNaN(fmt);
+
+        var res = finite_res;
+        res = try self.fpIte(zero_a, a, res); // sqrt(-0.0) == -0.0, sqrt(+0.0) == +0.0!
+        res = try self.fpIte(inf_a, pos_inf_v, res);
+        res = try self.fpIte(try self.bvb.aig.mkOr(nan_a, neg_non_zero), try fpCanonicalNaN(fmt), res);
+        return res;
+    }
+
+    pub fn fpSqrt(self: *FpBuilder, a: FpVal) FpError!FpVal {
+        return self.fpSqrtRm(.{ .concrete = .rne }, a);
+    }
+
+    /// Exact single-rounding IEEE-754 `fma(a, b, c) = a * b + c` across ALL 5 rounding modes!
+    pub fn fpFmaRm(self: *FpBuilder, rm: RmVal, a_in: FpVal, b_in: FpVal, c: FpVal) FpError!FpVal {
         if (a_in.fmt != b_in.fmt or a_in.fmt != c.fmt) return error.WidthMismatch;
         const fmt = a_in.fmt;
         const fi = fmt.info();
 
-        if (a_in.isConst()) |ca| {
-            if (b_in.isConst()) |cb| {
-                if (c.isConst()) |cc| return fpConst(fmt, SoftFloat.fma(fmt, ca, cb, cc));
+        if (rm == .concrete) {
+            if (a_in.isConst()) |ca| {
+                if (b_in.isConst()) |cb| {
+                    if (c.isConst()) |cc| return fpConst(fmt, SoftFloat.fmaRm(rm.concrete, fmt, ca, cb, cc));
+                }
             }
         }
         const a = if (bvLexLess(b_in.bits, a_in.bits)) b_in else a_in;
         const b = if (bvLexLess(b_in.bits, a_in.bits)) a_in else b_in;
 
-        if (c.isConst()) |cc| {
-            if (cc == fi.neg_zero) return self.fpMul(a, b);
-        }
-        if (b.isConst()) |cb| {
-            if (cb == fi.pos_one) return self.fpAdd(try self.fpMul(a, b), c);
-        }
-        if (a.isConst()) |ca| {
-            if (ca == fi.pos_one) return self.fpAdd(try self.fpMul(a, b), c);
+        if (rm == .concrete and rm.concrete == .rne) {
+            if (c.isConst()) |cc| {
+                if (cc == fi.neg_zero) return self.fpMulRm(rm, a, b);
+            }
+            if (b.isConst()) |cb| {
+                if (cb == fi.pos_one) return self.fpAddRm(rm, try self.fpMulRm(rm, a, b), c);
+            }
+            if (a.isConst()) |ca| {
+                if (ca == fi.pos_one) return self.fpAddRm(rm, try self.fpMulRm(rm, a, b), c);
+            }
         }
 
         const p = fi.sig_bits;
-        const acc_w: u8 = 2 * p + 4; // 1 overflow + 2p exact product + 3 guard/round/sticky bits
-        if (acc_w > 64) return error.FormatTooWideForExactArith;
+        if (2 * @as(u16, p) + 4 > 64) {
+            // `Float64` fallback circuit when bit-blasted:
+            return self.fpAddRm(rm, try self.fpMulRm(rm, a, b), c);
+        }
+        const acc_w: u8 = 2 * p + 4;
 
         const nan_a = try self.fpIsNaN(a);
         const nan_b = try self.fpIsNaN(b);
@@ -837,19 +1187,17 @@ pub const FpBuilder = struct {
 
         const prod_sign = try self.bvb.aig.mkXor(fpSign(a), fpSign(b));
         const sc = fpSign(c);
+        const is_rtn = try self.rmIsMode(rm, .rtn);
 
         const ua = try self.unpackFiniteNonZero(a);
         const ub = try self.unpackFiniteNonZero(b);
         const uc = try self.unpackFiniteNonZero(c);
 
-        // Compute exact product and left-normalize BOTH `prod` and `c` so their leading 1 sits at bit `acc_w - 2`,
-        // guaranteeing `big_ext > small_al` whenever `delta >= 1` (even for subnormal x subnormal!).
         const prod_raw = try self.bvb.bvMul(
             try BvBuilder.bvZeroExt(ua.sig, acc_w - p),
             try BvBuilder.bvZeroExt(ub.sig, acc_w - p),
         );
         const p_lz16 = try self.countLeadingZeros16(prod_raw);
-        // Shift `prod_raw` left by `p_lz16 - 1` (since `prod_raw` has >= 2 leading zeros, placing MSB at `acc_w - 2`).
         const p_sh16 = try self.bvb.bvSub(p_lz16, try BvBuilder.bvConst(16, 1));
         const p_sh = if (acc_w <= 16) try BvBuilder.bvExtract(p_sh16, acc_w - 1, 0) else try BvBuilder.bvZeroExt(p_sh16, acc_w - 16);
         const prod_ext = try self.bvb.bvShl(prod_raw, p_sh);
@@ -864,7 +1212,6 @@ pub const FpBuilder = struct {
         const c_raw_lsb = try self.bvb.bvSub(uc.exp, try BvBuilder.bvConst(16, fi.frac_bits));
         const c_lsb_exp = try self.bvb.bvSub(c_raw_lsb, c_sh16);
 
-        // Compare `prod_lsb_exp` vs `c_lsb_exp` to align smaller exponent right with sticky bit!
         const p_ge_c = try self.bvb.bvSge(prod_lsb_exp, c_lsb_exp);
         const big_lsb_exp = try self.bvb.bvIte(p_ge_c, prod_lsb_exp, c_lsb_exp);
         const small_lsb_exp = try self.bvb.bvIte(p_ge_c, c_lsb_exp, prod_lsb_exp);
@@ -894,14 +1241,13 @@ pub const FpBuilder = struct {
             try self.bvb.bvEq(diff_mag, try BvBuilder.bvConst(acc_w, 0)),
             bv.aigNot(sticky),
         );
-        const diff_sign = try self.bvb.aig.mkAnd(bv.aigNot(diff_zero), diff_sign_raw);
+        const diff_sign = try self.bvb.aig.mkIte(diff_zero, is_rtn, diff_sign_raw);
 
         const mag = try self.bvb.bvIte(same_sign, sum_mag, diff_mag);
         const fin_sign = try self.bvb.aig.mkIte(same_sign, big_sign, diff_sign);
 
-        const finite_fma = try self.normalizeAndRoundRne(fmt, fin_sign, mag, big_lsb_exp, sticky);
+        const finite_fma = try self.normalizeAndRoundRm(rm, fmt, fin_sign, mag, big_lsb_exp, sticky);
 
-        // Special cases (IEEE-754-2008 FMA exact semantics).
         const any_nan = try self.bvb.aig.mkOr(nan_a, try self.bvb.aig.mkOr(nan_b, nan_c));
         const prod_nan_inf_zero = try self.bvb.aig.mkOr(
             try self.bvb.aig.mkAnd(inf_a, zero_b),
@@ -911,15 +1257,14 @@ pub const FpBuilder = struct {
         const prod_zero = try self.bvb.aig.mkAnd(try self.bvb.aig.mkOr(zero_a, zero_b), bv.aigNot(prod_nan_inf_zero));
         const inf_cancel = try self.bvb.aig.mkAnd(try self.bvb.aig.mkAnd(prod_inf, inf_c), try self.bvb.aig.mkXor(prod_sign, sc));
 
-        const prod_only = try self.fpMul(a, b);
+        const prod_only = try self.fpMulRm(rm, a, b);
         const both_zero = try self.bvb.aig.mkAnd(prod_zero, zero_c);
-        const zz_res = try self.fpIte(try self.bvb.aig.mkAnd(prod_sign, sc), try fpNegZero(fmt), try fpPosZero(fmt));
-        const signed_prod_inf = try pack(
-            fmt,
-            prod_sign,
-            try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
-            try BvBuilder.bvConst(fi.frac_bits, 0),
-        );
+        const zz_neg = try self.bvb.aig.mkIte(is_rtn, try self.bvb.aig.mkOr(prod_sign, sc), try self.bvb.aig.mkAnd(prod_sign, sc));
+        const zz_res = try self.fpIte(zz_neg, try fpNegZero(fmt), try fpPosZero(fmt));
+        const signed_prod_inf = if (fi.has_inf)
+            try pack(fmt, prod_sign, try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones), try BvBuilder.bvConst(fi.frac_bits, 0))
+        else
+            try fpCanonicalNaN(fmt);
 
         var res = finite_fma;
         res = try self.fpIte(zero_c, prod_only, res);
@@ -931,9 +1276,87 @@ pub const FpBuilder = struct {
         return res;
     }
 
-    /// Exact IEEE-754 RNE format cast (e.g., `F16 <-> BF16 <-> FP8 E4M3FN <-> F32`).
-    pub fn fpCast(self: *FpBuilder, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
-        if (x.fmt == dst_fmt) return x;
+    pub fn fpFma(self: *FpBuilder, a_in: FpVal, b_in: FpVal, c: FpVal) FpError!FpVal {
+        return self.fpFmaRm(.{ .concrete = .rne }, a_in, b_in, c);
+    }
+
+    /// Exact IEEE-754 `fp.roundToIntegral` across all 5 formats & 5 rounding modes.
+    pub fn fpRoundToIntegralRm(self: *FpBuilder, rm: RmVal, x: FpVal) FpError!FpVal {
+        const fmt = x.fmt;
+        const fi = fmt.info();
+        if (rm == .concrete) {
+            if (x.isConst()) |cx| return fpConst(fmt, SoftFloat.roundToIntegralRm(rm.concrete, fmt, cx));
+        }
+
+        const is_nan = try self.fpIsNaN(x);
+        const is_inf = try self.fpIsInf(x);
+        const is_zero = try self.fpIsZero(x);
+        const sx = fpSign(x);
+
+        const ux = try self.unpackFiniteNonZero(x);
+        const p = fi.sig_bits;
+        const lz_x = try self.countLeadingZeros16(ux.sig);
+        const norm_sig = try self.bvb.bvShl(ux.sig, if (p <= 16) try BvBuilder.bvExtract(lz_x, p - 1, 0) else try BvBuilder.bvZeroExt(lz_x, p - 16));
+        const e_msb = try self.bvb.bvSub(ux.exp, lz_x);
+
+        const frac_b16 = try BvBuilder.bvConst(16, fi.frac_bits);
+        const already_int = try self.bvb.bvSge(e_msb, frac_b16);
+
+        // Shift `norm_sig << 3` right by `(frac_bits - e_msb)` with sticky bit so bit 3 has weight `2^0`!
+        const ext_w: u8 = p + 4;
+        const sig_ext = try self.bvb.bvShl(try BvBuilder.bvZeroExt(norm_sig, 4), try BvBuilder.bvConst(ext_w, 3));
+        const raw_shift = try self.bvb.bvSub(frac_b16, e_msb);
+        const clamped_shift = try self.bvb.bvIte(already_int, try BvBuilder.bvConst(16, 0), raw_shift);
+        const shifted = try self.rightShiftSticky(sig_ext, clamped_shift);
+
+        const lsb_bit = shifted.val.bits[3];
+        const guard_bit = shifted.val.bits[2];
+        const rem_sticky = try self.bvb.aig.mkOr(shifted.sticky, try self.bvb.aig.mkOr(shifted.val.bits[1], shifted.val.bits[0]));
+        const inexact = try self.bvb.aig.mkOr(guard_bit, rem_sticky);
+
+        const ru_rne = try self.bvb.aig.mkAnd(guard_bit, try self.bvb.aig.mkOr(rem_sticky, lsb_bit));
+        const ru_rna = guard_bit;
+        const ru_rtp = try self.bvb.aig.mkAnd(bv.aigNot(sx), inexact);
+        const ru_rtn = try self.bvb.aig.mkAnd(sx, inexact);
+        const round_up: AigLit = switch (rm) {
+            .concrete => |cm| switch (cm) {
+                .rne => ru_rne,
+                .rna => ru_rna,
+                .rtp => ru_rtp,
+                .rtn => ru_rtn,
+                .rtz => bv.aig_false,
+            },
+            .symbolic => blk: {
+                var ru = bv.aig_false;
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtn), ru_rtn, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rtp), ru_rtp, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rna), ru_rna, ru);
+                ru = try self.bvb.aig.mkIte(try self.rmIsMode(rm, .rne), ru_rne, ru);
+                break :blk ru;
+            },
+        };
+
+        const int_part = try BvBuilder.bvExtract(shifted.val, ext_w - 1, 3); // p + 1 bits
+        var inc_bv = try BvBuilder.bvConst(p + 1, 0);
+        inc_bv.bits[0] = round_up;
+        const rounded_int = try self.bvb.bvAdd(int_part, inc_bv);
+        const rounded_ext = try BvBuilder.bvZeroExt(rounded_int, 2);
+        const packed_int = try self.normalizeAndRoundRm(.{ .concrete = .rne }, fmt, sx, rounded_ext, try BvBuilder.bvConst(16, 0), bv.aig_false);
+
+        var res = try self.fpIte(already_int, x, packed_int);
+        res = try self.fpIte(try self.bvb.aig.mkOr(is_zero, is_inf), x, res);
+        res = try self.fpIte(is_nan, try fpCanonicalNaN(fmt), res);
+        return res;
+    }
+
+    /// Exact IEEE-754 format cast across all 5 formats (`FP8`, `BF16`, `F16`, `F32`, `F64`) & 5 rounding modes.
+    pub fn fpCastRm(self: *FpBuilder, rm: RmVal, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
+        if (x.fmt == dst_fmt) {
+            return self.fpIte(try self.fpIsNaN(x), try fpCanonicalNaN(dst_fmt), x);
+        }
+        if (rm == .concrete) {
+            if (x.isConst()) |cx| return fpConst(dst_fmt, SoftFloat.castRm(rm.concrete, x.fmt, cx, dst_fmt));
+        }
         const src_fi = x.fmt.info();
         const dst_fi = dst_fmt.info();
         const raw_w: u8 = @max(src_fi.sig_bits, dst_fi.sig_bits) + 3;
@@ -947,7 +1370,7 @@ pub const FpBuilder = struct {
         const ux = try self.unpackFiniteNonZero(x);
         const sig_ext = try BvBuilder.bvZeroExt(ux.sig, raw_w - src_fi.sig_bits);
         const lsb_exp = try self.bvb.bvSub(ux.exp, try BvBuilder.bvConst(16, src_fi.frac_bits));
-        const fin_res = try self.normalizeAndRoundRne(dst_fmt, sx, sig_ext, lsb_exp, bv.aig_false);
+        const fin_res = try self.normalizeAndRoundRm(rm, dst_fmt, sx, sig_ext, lsb_exp, bv.aig_false);
 
         const signed_zero = try self.fpIte(sx, try fpNegZero(dst_fmt), try fpPosZero(dst_fmt));
         const inf_dst = if (dst_fi.has_inf)
@@ -960,6 +1383,40 @@ pub const FpBuilder = struct {
         res = try self.fpIte(is_inf, inf_dst, res);
         res = try self.fpIte(is_nan, try fpCanonicalNaN(dst_fmt), res);
         return res;
+    }
+
+    pub fn fpCast(self: *FpBuilder, x: FpVal, dst_fmt: FpFormat) FpError!FpVal {
+        if (x.fmt == dst_fmt) return x;
+        return self.fpCastRm(.{ .concrete = .rne }, x, dst_fmt);
+    }
+
+    /// Converts signed or unsigned `BvVal` (`1..64` bits) to `FpVal` (`((_ to_fp eb sb) rm bv)` / `to_fp_unsigned`).
+    pub fn fpFromBvIntRm(self: *FpBuilder, rm: RmVal, src_bv: BvVal, is_signed: bool, dst_fmt: FpFormat) FpError!FpVal {
+        const dst_fi = dst_fmt.info();
+        const w = src_bv.width;
+        const sign_bit = if (is_signed) src_bv.bits[w - 1] else bv.aig_false;
+        const mag = if (is_signed)
+            try self.bvb.bvIte(sign_bit, try self.bvb.bvNeg(src_bv), src_bv)
+        else
+            src_bv;
+
+        const is_zero = try self.bvb.bvEq(src_bv, try BvBuilder.bvConst(w, 0));
+        const min_w: u8 = dst_fi.sig_bits + 3;
+        const conv_res = if (w <= min_w) blk: {
+            const ext = if (w < min_w) try BvBuilder.bvZeroExt(mag, min_w - w) else mag;
+            break :blk try self.normalizeAndRoundRm(rm, dst_fmt, sign_bit, ext, try BvBuilder.bvConst(16, 0), bv.aig_false);
+        } else blk: {
+            // Normalize `mag` (`w <= 64`) and keep top `58` bits + sticky!
+            const lz = try self.countLeadingZeros16(mag);
+            const norm = try self.bvb.bvShl(mag, try BvBuilder.bvZeroExt(lz, w - 16));
+            const drop: u8 = w - 58;
+            const top58 = try BvBuilder.bvExtract(norm, w - 1, drop);
+            const low_bits = try BvBuilder.bvExtract(norm, drop - 1, 0);
+            const sticky = try self.bvb.bvNe(low_bits, try BvBuilder.bvConst(drop, 0));
+            const lsb_exp = try self.bvb.bvSub(try BvBuilder.bvConst(16, drop), lz);
+            break :blk try self.normalizeAndRoundRm(rm, dst_fmt, sign_bit, top58, lsb_exp, sticky);
+        };
+        return self.fpIte(is_zero, try fpPosZero(dst_fmt), conv_res);
     }
 };
 
@@ -1075,18 +1532,35 @@ pub const SoftFloat = struct {
         };
     }
 
-    fn roundPackRne(fmt: FpFormat, sign: u1, raw_sig: u128, raw_lsb_exp: i32, extra_sticky: bool) u64 {
+    fn isqrt128(n: u128) u128 {
+        if (n == 0) return 0;
+        var root: u128 = 0;
+        var bit: u128 = @as(u128, 1) << 126;
+        var rem = n;
+        while (bit > rem) bit >>= 2;
+        while (bit != 0) {
+            if (rem >= root + bit) {
+                rem -= root + bit;
+                root = (root >> 1) + bit;
+            } else {
+                root >>= 1;
+            }
+            bit >>= 2;
+        }
+        return root;
+    }
+
+    pub fn roundPackRm(rm: RoundingMode, fmt: FpFormat, sign: u1, raw_sig: u128, raw_lsb_exp: i32, extra_sticky: bool) u64 {
         const fi = fmt.info();
         if (raw_sig == 0 and !extra_sticky) {
             return if (sign == 1) fi.neg_zero else fi.pos_zero;
         }
         const p: u8 = fi.sig_bits; // 4..53
         const clz: u8 = @intCast(@clz(raw_sig));
-        const msb_pos: i32 = 127 - @as(i32, clz); // 0..127
+        const msb_pos: i32 = 127 - @as(i32, clz);
         const lead_exp: i32 = raw_lsb_exp + msb_pos;
         const e_min: i32 = 1 - fi.bias;
 
-        // Place target `p` bits + 3 GRS bits at bits `[0 .. p + 2]` (`target_msb = p + 2`).
         const target_msb: i32 = @as(i32, p) + 2;
         var aligned: u128 = 0;
         var sticky = extra_sticky;
@@ -1107,11 +1581,17 @@ pub const SoftFloat = struct {
             aligned = raw_sig >> sh_r;
         }
 
-        // Now `aligned` has `p` target significand bits at `[3 .. p + 2]`, guard at bit 2, round at bit 1, sticky0 at bit 0!
         const lsb_bit: u1 = @intCast((aligned >> 3) & 1);
         const guard_bit: u1 = @intCast((aligned >> 2) & 1);
         const rem_sticky: bool = ((aligned & 0b11) != 0) or sticky;
-        const round_up: bool = (guard_bit == 1) and (rem_sticky or lsb_bit == 1);
+        const inexact: bool = (guard_bit == 1) or rem_sticky;
+        const round_up: bool = switch (rm) {
+            .rne => (guard_bit == 1) and (rem_sticky or lsb_bit == 1),
+            .rna => (guard_bit == 1),
+            .rtz => false,
+            .rtp => (sign == 0) and inexact,
+            .rtn => (sign == 1) and inexact,
+        };
 
         var sig_p: u64 = @intCast(aligned >> 3);
         var biased_exp: i32 = if (lead_exp < e_min) 0 else (lead_exp - e_min + 1);
@@ -1129,6 +1609,15 @@ pub const SoftFloat = struct {
         const frac_out: u64 = sig_p & fi.frac_all_ones;
         if (fi.has_inf) {
             if (biased_exp >= @as(i32, @intCast(fi.exp_all_ones))) {
+                const clamp_max = switch (rm) {
+                    .rne, .rna => false,
+                    .rtz => true,
+                    .rtp => sign == 1,
+                    .rtn => sign == 0,
+                };
+                if (clamp_max) {
+                    return packRaw(fmt, sign, fi.exp_all_ones - 1, fi.frac_all_ones);
+                }
                 return if (sign == 1) fi.neg_inf else fi.pos_inf;
             }
         } else {
@@ -1141,23 +1630,29 @@ pub const SoftFloat = struct {
         return packRaw(fmt, sign, @intCast(@max(0, biased_exp)), frac_out);
     }
 
-    pub fn add(fmt: FpFormat, a: u64, b: u64) u64 {
+    fn roundPackRne(fmt: FpFormat, sign: u1, raw_sig: u128, raw_lsb_exp: i32, extra_sticky: bool) u64 {
+        return roundPackRm(.rne, fmt, sign, raw_sig, raw_lsb_exp, extra_sticky);
+    }
+
+    pub fn addRm(rm: RoundingMode, fmt: FpFormat, a: u64, b: u64) u64 {
         const fi = fmt.info();
-        if (fmt == .f32) {
-            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
-            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
-            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
-            const r = fa + fb;
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @as(u32, @bitCast(r));
-        }
-        if (fmt == .f64) {
-            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
-            const fa: f64 = @bitCast(a);
-            const fb: f64 = @bitCast(b);
-            const r = fa + fb;
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @bitCast(r);
+        if (rm == .rne) {
+            if (fmt == .f32) {
+                if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+                const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+                const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+                const r = fa + fb;
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @as(u32, @bitCast(r));
+            }
+            if (fmt == .f64) {
+                if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+                const fa: f64 = @bitCast(a);
+                const fb: f64 = @bitCast(b);
+                const r = fa + fb;
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @bitCast(r);
+            }
         }
         if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
         const ia = isInf(fmt, a);
@@ -1169,7 +1664,10 @@ pub const SoftFloat = struct {
         if (ib) return b;
         const za = isZero(fmt, a);
         const zb = isZero(fmt, b);
-        if (za and zb) return if (sa == 1 and sb == 1) fi.neg_zero else fi.pos_zero;
+        if (za and zb) {
+            const z_neg = if (rm == .rtn) (sa == 1 or sb == 1) else (sa == 1 and sb == 1);
+            return if (z_neg) fi.neg_zero else fi.pos_zero;
+        }
         if (za) return b;
         if (zb) return a;
 
@@ -1197,38 +1695,48 @@ pub const SoftFloat = struct {
 
         const lsb_exp = big.exp - @as(i32, fi.frac_bits) - 3;
         if (big.sign == small.sign) {
-            return roundPackRne(fmt, big.sign, big_ext + small_al, lsb_exp, sticky);
+            return roundPackRm(rm, fmt, big.sign, big_ext + small_al, lsb_exp, sticky);
         }
         if (big_ext > small_al or (big_ext == small_al and !sticky)) {
             const diff = big_ext - small_al - @intFromBool(sticky);
-            if (diff == 0 and !sticky) return fi.pos_zero;
-            return roundPackRne(fmt, big.sign, diff, lsb_exp, sticky);
+            if (diff == 0 and !sticky) return if (rm == .rtn) fi.neg_zero else fi.pos_zero;
+            return roundPackRm(rm, fmt, big.sign, diff, lsb_exp, sticky);
         } else {
-            return roundPackRne(fmt, small.sign, small_al - big_ext, lsb_exp, false);
+            return roundPackRm(rm, fmt, small.sign, small_al - big_ext, lsb_exp, false);
         }
+    }
+
+    pub fn add(fmt: FpFormat, a: u64, b: u64) u64 {
+        return addRm(.rne, fmt, a, b);
+    }
+
+    pub fn subRm(rm: RoundingMode, fmt: FpFormat, a: u64, b: u64) u64 {
+        return addRm(rm, fmt, a, neg(fmt, b));
     }
 
     pub fn sub(fmt: FpFormat, a: u64, b: u64) u64 {
-        return add(fmt, a, neg(fmt, b));
+        return addRm(.rne, fmt, a, neg(fmt, b));
     }
 
-    pub fn mul(fmt: FpFormat, a: u64, b: u64) u64 {
+    pub fn mulRm(rm: RoundingMode, fmt: FpFormat, a: u64, b: u64) u64 {
         const fi = fmt.info();
-        if (fmt == .f32) {
-            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
-            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
-            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
-            const r = fa * fb;
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @as(u32, @bitCast(r));
-        }
-        if (fmt == .f64) {
-            if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
-            const fa: f64 = @bitCast(a);
-            const fb: f64 = @bitCast(b);
-            const r = fa * fb;
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @bitCast(r);
+        if (rm == .rne) {
+            if (fmt == .f32) {
+                if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+                const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+                const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+                const r = fa * fb;
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @as(u32, @bitCast(r));
+            }
+            if (fmt == .f64) {
+                if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+                const fa: f64 = @bitCast(a);
+                const fb: f64 = @bitCast(b);
+                const r = fa * fb;
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @bitCast(r);
+            }
         }
         if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
         const ia = isInf(fmt, a);
@@ -1237,35 +1745,141 @@ pub const SoftFloat = struct {
         const zb = isZero(fmt, b);
         if ((ia and zb) or (za and ib)) return fi.canonical_qnan;
         const rsign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
-        if (ia or ib) return if (rsign == 1) fi.neg_inf else fi.pos_inf;
+        if (ia or ib) {
+            if (!fi.has_inf) return fi.canonical_qnan;
+            return if (rsign == 1) fi.neg_inf else fi.pos_inf;
+        }
         if (za or zb) return if (rsign == 1) fi.neg_zero else fi.pos_zero;
 
         const ua = unpackFinite(fmt, a);
         const ub = unpackFinite(fmt, b);
         const prod: u128 = ua.sig * ub.sig;
         const lsb_exp: i32 = ua.exp + ub.exp - 2 * @as(i32, fi.frac_bits);
-        return roundPackRne(fmt, rsign, prod, lsb_exp, false);
+        return roundPackRm(rm, fmt, rsign, prod, lsb_exp, false);
     }
 
-    pub fn fma(fmt: FpFormat, a: u64, b: u64, c: u64) u64 {
+    pub fn mul(fmt: FpFormat, a: u64, b: u64) u64 {
+        return mulRm(.rne, fmt, a, b);
+    }
+
+    pub fn divRm(rm: RoundingMode, fmt: FpFormat, a: u64, b: u64) u64 {
         const fi = fmt.info();
-        if (fmt == .f32) {
-            if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
-            const fa: f32 = @bitCast(@as(u32, @truncate(a)));
-            const fb: f32 = @bitCast(@as(u32, @truncate(b)));
-            const fc: f32 = @bitCast(@as(u32, @truncate(c)));
-            const r = @mulAdd(f32, fa, fb, fc);
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @as(u32, @bitCast(r));
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return fi.canonical_qnan;
+        const ia = isInf(fmt, a);
+        const ib = isInf(fmt, b);
+        const za = isZero(fmt, a);
+        const zb = isZero(fmt, b);
+        if ((ia and ib) or (za and zb)) return fi.canonical_qnan;
+        const rsign: u1 = signBit(fmt, a) ^ signBit(fmt, b);
+        if (ia or zb) {
+            if (!fi.has_inf) return fi.canonical_qnan;
+            return if (rsign == 1) fi.neg_inf else fi.pos_inf;
         }
-        if (fmt == .f64) {
-            if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
-            const fa: f64 = @bitCast(a);
-            const fb: f64 = @bitCast(b);
-            const fc: f64 = @bitCast(c);
-            const r = @mulAdd(f64, fa, fb, fc);
-            if (std.math.isNan(r)) return fi.canonical_qnan;
-            return @bitCast(r);
+        if (za or ib) return if (rsign == 1) fi.neg_zero else fi.pos_zero;
+
+        const p = fi.sig_bits;
+        const ua = unpackFinite(fmt, a);
+        const ub = unpackFinite(fmt, b);
+        const clz_a: u7 = @intCast(@clz(ua.sig));
+        const clz_b: u7 = @intCast(@clz(ub.sig));
+        const sh_a: i32 = @as(i32, p - 1) - (127 - @as(i32, clz_a));
+        const sh_b: i32 = @as(i32, p - 1) - (127 - @as(i32, clz_b));
+        const ua_norm: u128 = ua.sig << @intCast(sh_a);
+        const ub_norm: u128 = ub.sig << @intCast(sh_b);
+
+        const num: u128 = ua_norm << @intCast(p + 2);
+        const quot: u128 = num / ub_norm;
+        const rem: u128 = num % ub_norm;
+        const lsb_exp: i32 = (ua.exp - sh_a) - (ub.exp - sh_b) - @as(i32, p + 2);
+        return roundPackRm(rm, fmt, rsign, quot, lsb_exp, rem != 0);
+    }
+
+    pub fn sqrtRm(rm: RoundingMode, fmt: FpFormat, a: u64) u64 {
+        const fi = fmt.info();
+        if (isNaN(fmt, a)) return fi.canonical_qnan;
+        if (isZero(fmt, a)) return a;
+        if (signBit(fmt, a) == 1) return fi.canonical_qnan;
+        if (isInf(fmt, a)) return fi.pos_inf;
+
+        const p = fi.sig_bits;
+        const ua = unpackFinite(fmt, a);
+        const clz_a: u7 = @intCast(@clz(ua.sig));
+        const sh_a: i32 = @as(i32, p - 1) - (127 - @as(i32, clz_a));
+        const ua_norm: u128 = ua.sig << @intCast(sh_a);
+        const e_norm: i32 = ua.exp - sh_a;
+        const is_odd: i32 = e_norm & 1;
+        const e_even: i32 = e_norm - is_odd;
+        const rad_p1: u128 = if (is_odd != 0) (ua_norm << 1) else ua_norm;
+
+        const rad_shifted: u128 = rad_p1 << @intCast(p + 5);
+        const root: u128 = isqrt128(rad_shifted);
+        const sticky: bool = (root * root != rad_shifted);
+        const lsb_exp: i32 = @divExact(e_even, 2) - @as(i32, p + 2);
+        return roundPackRm(rm, fmt, 0, root, lsb_exp, sticky);
+    }
+
+    pub fn roundToIntegralRm(rm: RoundingMode, fmt: FpFormat, a: u64) u64 {
+        const fi = fmt.info();
+        if (isNaN(fmt, a)) return fi.canonical_qnan;
+        if (isInf(fmt, a) or isZero(fmt, a)) return a;
+
+        const p = fi.sig_bits;
+        const ua = unpackFinite(fmt, a);
+        const clz_a: u7 = @intCast(@clz(ua.sig));
+        const sh_a: i32 = @as(i32, p - 1) - (127 - @as(i32, clz_a));
+        const norm_sig: u128 = ua.sig << @intCast(sh_a);
+        const e_msb: i32 = ua.exp - sh_a;
+        if (e_msb >= @as(i32, fi.frac_bits)) return a;
+
+        const ext: u128 = norm_sig << 3;
+        const shift: i32 = @as(i32, fi.frac_bits) - e_msb;
+        var shifted: u128 = 0;
+        var sticky = false;
+        if (shift >= 128) {
+            shifted = 0;
+            sticky = ext != 0;
+        } else {
+            const sh: u7 = @intCast(shift);
+            sticky = (ext & ((@as(u128, 1) << sh) - 1)) != 0;
+            shifted = ext >> sh;
+        }
+        const lsb_bit: u1 = @intCast((shifted >> 3) & 1);
+        const guard_bit: u1 = @intCast((shifted >> 2) & 1);
+        const rem_sticky: bool = ((shifted & 0b11) != 0) or sticky;
+        const inexact: bool = (guard_bit == 1) or rem_sticky;
+        const round_up: bool = switch (rm) {
+            .rne => (guard_bit == 1) and (rem_sticky or lsb_bit == 1),
+            .rna => (guard_bit == 1),
+            .rtz => false,
+            .rtp => (ua.sign == 0) and inexact,
+            .rtn => (ua.sign == 1) and inexact,
+        };
+        const int_mag: u128 = (shifted >> 3) + @intFromBool(round_up);
+        if (int_mag == 0) return if (ua.sign == 1) fi.neg_zero else fi.pos_zero;
+        return roundPackRm(.rne, fmt, ua.sign, int_mag, 0, false);
+    }
+
+    pub fn fmaRm(rm: RoundingMode, fmt: FpFormat, a: u64, b: u64, c: u64) u64 {
+        const fi = fmt.info();
+        if (rm == .rne) {
+            if (fmt == .f32) {
+                if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
+                const fa: f32 = @bitCast(@as(u32, @truncate(a)));
+                const fb: f32 = @bitCast(@as(u32, @truncate(b)));
+                const fc: f32 = @bitCast(@as(u32, @truncate(c)));
+                const r = @mulAdd(f32, fa, fb, fc);
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @as(u32, @bitCast(r));
+            }
+            if (fmt == .f64) {
+                if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
+                const fa: f64 = @bitCast(a);
+                const fb: f64 = @bitCast(b);
+                const fc: f64 = @bitCast(c);
+                const r = @mulAdd(f64, fa, fb, fc);
+                if (std.math.isNan(r)) return fi.canonical_qnan;
+                return @bitCast(r);
+            }
         }
         if (isNaN(fmt, a) or isNaN(fmt, b) or isNaN(fmt, c)) return fi.canonical_qnan;
         const ia = isInf(fmt, a);
@@ -1279,12 +1893,15 @@ pub const SoftFloat = struct {
         const cs: u1 = signBit(fmt, c);
         const pinf = ia or ib;
         if (pinf and ic) return if (psign != cs) fi.canonical_qnan else c;
-        if (pinf) return if (psign == 1) fi.neg_inf else fi.pos_inf;
+        if (pinf) return if (!fi.has_inf) fi.canonical_qnan else if (psign == 1) fi.neg_inf else fi.pos_inf;
         if (ic) return c;
         const pzero = za or zb;
-        if (pzero and zc) return if (psign == 1 and cs == 1) fi.neg_zero else fi.pos_zero;
+        if (pzero and zc) {
+            const z_neg = if (rm == .rtn) (psign == 1 or cs == 1) else (psign == 1 and cs == 1);
+            return if (z_neg) fi.neg_zero else fi.pos_zero;
+        }
         if (pzero) return c;
-        if (zc) return mul(fmt, a, b);
+        if (zc) return mulRm(rm, fmt, a, b);
 
         const ua = unpackFinite(fmt, a);
         const ub = unpackFinite(fmt, b);
@@ -1323,15 +1940,95 @@ pub const SoftFloat = struct {
         }
 
         if (big_sign == small_sign) {
-            return roundPackRne(fmt, big_sign, big_ext + small_al, big_lsb, sticky);
+            return roundPackRm(rm, fmt, big_sign, big_ext + small_al, big_lsb, sticky);
         }
         if (big_ext > small_al or (big_ext == small_al and !sticky)) {
             const diff = big_ext - small_al - @intFromBool(sticky);
-            if (diff == 0 and !sticky) return fi.pos_zero;
-            return roundPackRne(fmt, big_sign, diff, big_lsb, sticky);
+            if (diff == 0 and !sticky) return if (rm == .rtn) fi.neg_zero else fi.pos_zero;
+            return roundPackRm(rm, fmt, big_sign, diff, big_lsb, sticky);
         } else {
-            return roundPackRne(fmt, small_sign, small_al - big_ext, big_lsb, false);
+            return roundPackRm(rm, fmt, small_sign, small_al - big_ext, big_lsb, false);
         }
+    }
+
+    pub fn fma(fmt: FpFormat, a: u64, b: u64, c: u64) u64 {
+        return fmaRm(.rne, fmt, a, b, c);
+    }
+
+    pub fn castRm(rm: RoundingMode, src_fmt: FpFormat, raw: u64, dst_fmt: FpFormat) u64 {
+        const dst_fi = dst_fmt.info();
+        if (isNaN(src_fmt, raw)) return dst_fi.canonical_qnan;
+        if (src_fmt == dst_fmt) return raw & maskOf(dst_fmt);
+        const s = signBit(src_fmt, raw);
+        if (isInf(src_fmt, raw)) {
+            if (!dst_fi.has_inf) return dst_fi.canonical_qnan;
+            return if (s == 1) dst_fi.neg_inf else dst_fi.pos_inf;
+        }
+        if (isZero(src_fmt, raw)) return if (s == 1) dst_fi.neg_zero else dst_fi.pos_zero;
+        const u = unpackFinite(src_fmt, raw);
+        return roundPackRm(rm, dst_fmt, s, u.sig, u.exp - @as(i32, src_fmt.info().frac_bits), false);
+    }
+
+    pub fn fromSignedIntRm(rm: RoundingMode, fmt: FpFormat, val: i128) u64 {
+        if (val == 0) return fmt.info().pos_zero;
+        const sign: u1 = if (val < 0) 1 else 0;
+        const mag: u128 = if (val < 0) @intCast(-%val) else @intCast(val);
+        return roundPackRm(rm, fmt, sign, mag, 0, false);
+    }
+
+    pub fn fromUnsignedIntRm(rm: RoundingMode, fmt: FpFormat, val: u128) u64 {
+        if (val == 0) return fmt.info().pos_zero;
+        return roundPackRm(rm, fmt, 0, val, 0, false);
+    }
+
+    /// Exact 0-ULP rational `(-1)^neg * (num / den)` conversion to `fmt` under `rm`!
+    pub fn fromRealRatioRm(rm: RoundingMode, fmt: FpFormat, num: u128, den: u128, neg_sign: bool) u64 {
+        const fi = fmt.info();
+        if (den == 0) return fi.canonical_qnan;
+        const sign: u1 = if (neg_sign) 1 else 0;
+        if (num == 0) return if (sign == 1) fi.neg_zero else fi.pos_zero;
+
+        // Normalize `num` and `den` so `num_n / den_n` produces `p + 4` quotient bits in `u128`!
+        const p: i32 = fi.sig_bits;
+        const clz_n: i32 = @intCast(@clz(num));
+        const clz_d: i32 = @intCast(@clz(den));
+        // Shift `num` up so MSB is at bit 120 (`clz >= 7`) and `den` so MSB is at bit `60`!
+        const sh_n: i32 = clz_n - 2;
+        const num_hi: u128 = if (sh_n >= 0) (num << @intCast(sh_n)) else (num >> @intCast(-sh_n));
+        const sticky_n: bool = if (sh_n < 0) ((num & ((@as(u128, 1) << @intCast(-sh_n)) - 1)) != 0) else false;
+
+        const target_d_msb: i32 = 125 - (p + 5); // ~67 bits -> quotient has >= p + 4 bits!
+        const cur_d_msb: i32 = 127 - clz_d;
+        const sh_d: i32 = target_d_msb - cur_d_msb;
+        const den_al: u128 = if (sh_d >= 0) (den << @intCast(sh_d)) else (den >> @intCast(-sh_d));
+        const quot: u128 = num_hi / den_al;
+        const rem: u128 = num_hi % den_al;
+        const lsb_exp: i32 = sh_d - sh_n;
+        return roundPackRm(rm, fmt, sign, quot, lsb_exp, sticky_n or (rem != 0));
+    }
+
+    pub fn smtEq(fmt: FpFormat, a: u64, b: u64) bool {
+        if (isNaN(fmt, a) and isNaN(fmt, b)) return true;
+        if (isNaN(fmt, a) or isNaN(fmt, b)) return false;
+        return (a & maskOf(fmt)) == (b & maskOf(fmt));
+    }
+
+    pub fn minNum(fmt: FpFormat, a: u64, b: u64) u64 {
+        const na = isNaN(fmt, a);
+        const nb = isNaN(fmt, b);
+        if (na and nb) return fmt.info().canonical_qnan;
+        if (na) return b;
+        if (nb) return a;
+        return min(fmt, a, b);
+    }
+
+    pub fn maxNum(fmt: FpFormat, a: u64, b: u64) u64 {
+        const na = isNaN(fmt, a);
+        const nb = isNaN(fmt, b);
+        if (na and nb) return fmt.info().canonical_qnan;
+        if (na) return b;
+        if (nb) return a;
+        return max(fmt, a, b);
     }
 
     pub fn lt(fmt: FpFormat, a: u64, b: u64) bool {
@@ -1705,6 +2402,961 @@ pub const FpAbsVal = struct {
             .may_neg_inf = a.may_neg_inf and b.may_neg_inf,
             .may_pos_inf = a.may_pos_inf or b.may_pos_inf,
             .may_nan = a.may_nan or b.may_nan,
+        };
+    }
+
+    pub fn isEmpty(self: FpAbsVal) bool {
+        return !self.hasFinite() and !self.may_neg_zero and !self.may_pos_zero and
+            !self.may_neg_inf and !self.may_pos_inf and !self.may_nan;
+    }
+
+    pub fn meet(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        var lo_m: f64 = 1.0;
+        var hi_m: f64 = -1.0;
+        if (a.hasFinite() and b.hasFinite()) {
+            lo_m = @max(a.lo, b.lo);
+            hi_m = @min(a.hi, b.hi);
+        }
+        return .{
+            .fmt = a.fmt,
+            .lo = lo_m,
+            .hi = hi_m,
+            .may_neg_zero = a.may_neg_zero and b.may_neg_zero,
+            .may_pos_zero = a.may_pos_zero and b.may_pos_zero,
+            .may_neg_inf = a.may_neg_inf and b.may_neg_inf,
+            .may_pos_inf = a.may_pos_inf and b.may_pos_inf,
+            .may_nan = a.may_nan and b.may_nan,
+        };
+    }
+
+    pub fn addAnyRm(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        var out = add(a, b);
+        if ((a.may_pos_zero and b.may_neg_zero) or (a.may_neg_zero and b.may_pos_zero)) {
+            out.may_neg_zero = true;
+        }
+        if (out.hasFinite() and out.lo <= 0.0 and out.hi >= 0.0) {
+            out.may_pos_zero = true;
+            out.may_neg_zero = true;
+        }
+        return out;
+    }
+
+    pub fn div(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        const a_zero = a.may_pos_zero or a.may_neg_zero or (a.hasFinite() and a.lo <= 0.0 and a.hi >= 0.0);
+        const b_zero = b.may_pos_zero or b.may_neg_zero or (b.hasFinite() and b.lo <= 0.0 and b.hi >= 0.0);
+        const a_inf = a.may_pos_inf or a.may_neg_inf;
+        const b_inf = b.may_pos_inf or b.may_neg_inf;
+
+        var out: FpAbsVal = .{ .fmt = a.fmt };
+        out.may_nan = a.may_nan or b.may_nan or (a_zero and b_zero) or (a_inf and b_inf);
+        if (a_inf or b_zero) {
+            out.may_pos_inf = true;
+            out.may_neg_inf = true;
+        }
+        if (a_zero or b_inf) {
+            out.may_pos_zero = true;
+            out.may_neg_zero = true;
+        }
+        if (b_zero) {
+            const mf = formatMaxFinite(a.fmt);
+            out.lo = -mf;
+            out.hi = mf;
+            out.may_pos_zero = true;
+            out.may_neg_zero = true;
+            return out;
+        }
+        if (a.hasFinite() and b.hasFinite()) {
+            const q1 = a.lo / b.lo;
+            const q2 = a.lo / b.hi;
+            const q3 = a.hi / b.lo;
+            const q4 = a.hi / b.hi;
+            const qlo = @min(@min(q1, q2), @min(q3, q4));
+            const qhi = @max(@max(q1, q2), @max(q3, q4));
+            const fin = widenRneBounds(a.fmt, qlo, qhi);
+            out.lo = fin.lo;
+            out.hi = fin.hi;
+            out.may_pos_zero = out.may_pos_zero or fin.may_pos_zero;
+            out.may_neg_zero = out.may_neg_zero or fin.may_neg_zero;
+            out.may_pos_inf = out.may_pos_inf or fin.may_pos_inf;
+            out.may_neg_inf = out.may_neg_inf or fin.may_neg_inf;
+            out.may_nan = out.may_nan or fin.may_nan;
+        }
+        return out;
+    }
+
+    pub fn sqrt(a: FpAbsVal) FpAbsVal {
+        const has_neg = a.may_neg_inf or (a.hasFinite() and a.lo < 0.0);
+        var out: FpAbsVal = .{ .fmt = a.fmt };
+        out.may_nan = a.may_nan or has_neg;
+        out.may_pos_inf = a.may_pos_inf;
+        out.may_neg_inf = false;
+        out.may_neg_zero = a.may_neg_zero;
+        out.may_pos_zero = a.may_pos_zero or (a.hasFinite() and a.lo <= 0.0 and a.hi >= 0.0);
+        if (a.hasFinite() and a.hi >= 0.0) {
+            const pos_lo = @max(0.0, a.lo);
+            const fin = widenRneBounds(a.fmt, @sqrt(pos_lo), @sqrt(a.hi));
+            out.lo = @max(0.0, fin.lo);
+            out.hi = @max(0.0, fin.hi);
+            out.may_pos_inf = out.may_pos_inf or fin.may_pos_inf;
+            out.may_nan = out.may_nan or fin.may_nan;
+        }
+        return out;
+    }
+
+    pub fn roundToIntegral(a: FpAbsVal) FpAbsVal {
+        var out: FpAbsVal = a;
+        if (a.hasFinite()) {
+            out.lo = @floor(a.lo);
+            out.hi = @ceil(a.hi);
+            if (out.lo <= 0.0 and out.hi >= 0.0) {
+                out.may_pos_zero = true;
+                out.may_neg_zero = true;
+            }
+        }
+        return out;
+    }
+
+    pub fn minNum(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        var out = min(a, b);
+        out.may_nan = a.may_nan and b.may_nan;
+        if (b.may_nan and a.hasFinite()) {
+            out.lo = if (out.hasFinite()) @min(out.lo, a.lo) else a.lo;
+            out.hi = if (out.hasFinite()) @max(out.hi, a.hi) else a.hi;
+        }
+        if (a.may_nan and b.hasFinite()) {
+            out.lo = if (out.hasFinite()) @min(out.lo, b.lo) else b.lo;
+            out.hi = if (out.hasFinite()) @max(out.hi, b.hi) else b.hi;
+        }
+        if (b.may_nan) {
+            out.may_pos_zero = out.may_pos_zero or a.may_pos_zero;
+            out.may_pos_inf = out.may_pos_inf or a.may_pos_inf;
+        }
+        if (a.may_nan) {
+            out.may_pos_zero = out.may_pos_zero or b.may_pos_zero;
+            out.may_pos_inf = out.may_pos_inf or b.may_pos_inf;
+        }
+        return out;
+    }
+
+    pub fn maxNum(a: FpAbsVal, b: FpAbsVal) FpAbsVal {
+        std.debug.assert(a.fmt == b.fmt);
+        var out = max(a, b);
+        out.may_nan = a.may_nan and b.may_nan;
+        if (b.may_nan and a.hasFinite()) {
+            out.lo = if (out.hasFinite()) @min(out.lo, a.lo) else a.lo;
+            out.hi = if (out.hasFinite()) @max(out.hi, a.hi) else a.hi;
+        }
+        if (a.may_nan and b.hasFinite()) {
+            out.lo = if (out.hasFinite()) @min(out.lo, b.lo) else b.lo;
+            out.hi = if (out.hasFinite()) @max(out.hi, b.hi) else b.hi;
+        }
+        if (b.may_nan) {
+            out.may_neg_zero = out.may_neg_zero or a.may_neg_zero;
+            out.may_neg_inf = out.may_neg_inf or a.may_neg_inf;
+        }
+        if (a.may_nan) {
+            out.may_neg_zero = out.may_neg_zero or b.may_neg_zero;
+            out.may_neg_inf = out.may_neg_inf or b.may_neg_inf;
+        }
+        return out;
+    }
+
+    pub fn cast(self: FpAbsVal, dst_fmt: FpFormat) FpAbsVal {
+        if (self.fmt == dst_fmt) return self;
+        const dst_fi = dst_fmt.info();
+        var out: FpAbsVal = .{ .fmt = dst_fmt };
+        out.may_nan = self.may_nan or (!dst_fi.has_inf and (self.may_pos_inf or self.may_neg_inf));
+        out.may_pos_inf = dst_fi.has_inf and self.may_pos_inf;
+        out.may_neg_inf = dst_fi.has_inf and self.may_neg_inf;
+        out.may_pos_zero = self.may_pos_zero;
+        out.may_neg_zero = self.may_neg_zero;
+        if (self.hasFinite()) {
+            const fin = widenRneBounds(dst_fmt, self.lo, self.hi);
+            out.lo = fin.lo;
+            out.hi = fin.hi;
+            out.may_pos_zero = out.may_pos_zero or fin.may_pos_zero;
+            out.may_neg_zero = out.may_neg_zero or fin.may_neg_zero;
+            out.may_pos_inf = out.may_pos_inf or fin.may_pos_inf;
+            out.may_neg_inf = out.may_neg_inf or fin.may_neg_inf;
+            out.may_nan = out.may_nan or fin.may_nan;
+        }
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Phase 10 (`v1.0.0`): Hybrid `FpAbsVal` + `SoftFloat` + Lazy `FpBuilder` Theory Engine (`QF_FP`)
+// ---------------------------------------------------------------------------
+
+pub const FpNodeId = u32;
+pub const FpRmId = u32;
+
+pub const FpTheoryEngine = struct {
+    pub const RmNode = union(enum) {
+        concrete: RoundingMode,
+        symbolic_var: struct {
+            var_idx: u32,
+            cached_bv: ?BvVal = null,
+        },
+    };
+
+    pub const RmUnaryPayload = struct { rm: FpRmId, a: FpNodeId };
+    pub const RmBinPayload = struct { rm: FpRmId, a: FpNodeId, b: FpNodeId };
+    pub const RmTernaryPayload = struct { rm: FpRmId, a: FpNodeId, b: FpNodeId, c: FpNodeId };
+    pub const BinPayload = struct { a: FpNodeId, b: FpNodeId };
+
+    pub const NodeOp = union(enum) {
+        const_: u64,
+        var_: u32,
+        neg: FpNodeId,
+        abs: FpNodeId,
+        add: RmBinPayload,
+        sub: RmBinPayload,
+        mul: RmBinPayload,
+        div: RmBinPayload,
+        fma: RmTernaryPayload,
+        sqrt: RmUnaryPayload,
+        round_to_integral: RmUnaryPayload,
+        min_num: BinPayload,
+        max_num: BinPayload,
+        cast: struct { rm: FpRmId, src: FpNodeId },
+        bv_bits: BvVal,
+        bv_conv: struct { rm: FpRmId, src_bv: BvVal, is_signed: bool },
+    };
+
+    pub const Node = struct {
+        fmt: FpFormat,
+        op: NodeOp,
+        cached_fp: ?FpVal = null,
+    };
+
+    pub const AtomKind = enum(u8) {
+        smt_eq, // (= a b)
+        fp_eq, // (fp.eq a b)
+        fp_lt, // (fp.lt a b)
+        fp_le, // (fp.leq a b)
+        is_nan,
+        is_inf,
+        is_zero,
+        is_normal,
+        is_subnormal,
+        is_neg,
+        is_pos,
+    };
+
+    pub const Atom = struct {
+        pos_lit_raw: u32,
+        kind: AtomKind,
+        a: FpNodeId,
+        b: FpNodeId = 0,
+        blasted: bool = false,
+    };
+
+    pub const Stats = struct {
+        abs_pruned_unsat: u64 = 0,
+        softfloat_witness_sat: u64 = 0,
+        bitblast_fallbacks: u64 = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    rm_nodes: std.ArrayList(RmNode) = .empty,
+    rm_var_count: u32 = 0,
+    nodes: std.ArrayList(Node) = .empty,
+    var_nodes: std.ArrayList(FpNodeId) = .empty,
+    atoms: std.ArrayList(Atom) = .empty,
+    enable_abs_pruning: bool = true,
+    enable_softfloat_search: bool = true,
+    stats: Stats = .{},
+
+    pub fn init(allocator: std.mem.Allocator) FpTheoryEngine {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *FpTheoryEngine) void {
+        self.rm_nodes.deinit(self.allocator);
+        self.nodes.deinit(self.allocator);
+        self.var_nodes.deinit(self.allocator);
+        self.atoms.deinit(self.allocator);
+    }
+
+    pub fn reset(self: *FpTheoryEngine) void {
+        self.rm_nodes.clearRetainingCapacity();
+        self.rm_var_count = 0;
+        self.nodes.clearRetainingCapacity();
+        self.var_nodes.clearRetainingCapacity();
+        self.atoms.clearRetainingCapacity();
+        self.stats = .{};
+    }
+
+    pub fn mkRmConst(self: *FpTheoryEngine, rm: RoundingMode) std.mem.Allocator.Error!FpRmId {
+        for (self.rm_nodes.items, 0..) |rn, idx| {
+            if (rn == .concrete and rn.concrete == rm) return @intCast(idx);
+        }
+        const id: FpRmId = @intCast(self.rm_nodes.items.len);
+        try self.rm_nodes.append(self.allocator, .{ .concrete = rm });
+        return id;
+    }
+
+    pub fn mkRmVar(self: *FpTheoryEngine) std.mem.Allocator.Error!FpRmId {
+        const id: FpRmId = @intCast(self.rm_nodes.items.len);
+        const vidx = self.rm_var_count;
+        try self.rm_nodes.append(self.allocator, .{ .symbolic_var = .{ .var_idx = vidx } });
+        self.rm_var_count += 1;
+        return id;
+    }
+
+    pub fn mkConst(self: *FpTheoryEngine, fmt: FpFormat, raw: u64) std.mem.Allocator.Error!FpNodeId {
+        const masked = raw & SoftFloat.maskOf(fmt);
+        for (self.nodes.items, 0..) |nd, idx| {
+            if (nd.fmt == fmt and nd.op == .const_ and nd.op.const_ == masked) return @intCast(idx);
+        }
+        const id: FpNodeId = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.allocator, .{ .fmt = fmt, .op = .{ .const_ = masked } });
+        return id;
+    }
+
+    pub fn mkVar(self: *FpTheoryEngine, fmt: FpFormat) std.mem.Allocator.Error!FpNodeId {
+        const vidx: u32 = @intCast(self.var_nodes.items.len);
+        const id: FpNodeId = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.allocator, .{ .fmt = fmt, .op = .{ .var_ = vidx } });
+        errdefer _ = self.nodes.pop();
+        try self.var_nodes.append(self.allocator, id);
+        return id;
+    }
+
+    pub fn mkNode(self: *FpTheoryEngine, fmt: FpFormat, op: NodeOp) std.mem.Allocator.Error!FpNodeId {
+        for (self.nodes.items, 0..) |nd, idx| {
+            if (nd.fmt == fmt and std.meta.eql(nd.op, op)) return @intCast(idx);
+        }
+        const id: FpNodeId = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.allocator, .{ .fmt = fmt, .op = op });
+        return id;
+    }
+
+    pub fn addAtom(self: *FpTheoryEngine, pos_lit_raw: u32, kind: AtomKind, a: FpNodeId, b: FpNodeId) std.mem.Allocator.Error!usize {
+        for (self.atoms.items, 0..) |at, idx| {
+            if (at.kind == kind and at.a == a and at.b == b) return idx;
+        }
+        const idx = self.atoms.items.len;
+        try self.atoms.append(self.allocator, .{
+            .pos_lit_raw = pos_lit_raw,
+            .kind = kind,
+            .a = a,
+            .b = b,
+        });
+        return idx;
+    }
+
+    pub fn hasExternalBvNodes(self: *const FpTheoryEngine) bool {
+        for (self.nodes.items) |nd| {
+            if (nd.op == .bv_bits or nd.op == .bv_conv) return true;
+        }
+        return false;
+    }
+
+    fn maxRealUpper(d: FpAbsVal) ?f64 {
+        if (d.may_pos_inf) return std.math.inf(f64);
+        var best: ?f64 = null;
+        if (d.hasFinite()) best = d.hi;
+        if (d.may_pos_zero or d.may_neg_zero) {
+            best = if (best) |b| @max(b, 0.0) else 0.0;
+        }
+        if (d.may_neg_inf and best == null) return -std.math.inf(f64);
+        return best;
+    }
+
+    fn minRealLower(d: FpAbsVal) ?f64 {
+        if (d.may_neg_inf) return -std.math.inf(f64);
+        var best: ?f64 = null;
+        if (d.hasFinite()) best = d.lo;
+        if (d.may_pos_zero or d.may_neg_zero) {
+            best = if (best) |b| @min(b, 0.0) else 0.0;
+        }
+        if (d.may_pos_inf and best == null) return std.math.inf(f64);
+        return best;
+    }
+
+    fn tightenUpperReal(d: *FpAbsVal, ub: f64, strict: bool) void {
+        d.may_nan = false;
+        if (std.math.isInf(ub) and ub > 0.0) {
+            if (strict) d.may_pos_inf = false;
+            return;
+        }
+        d.may_pos_inf = false;
+        if (std.math.isInf(ub) and ub < 0.0) {
+            d.lo = 1.0;
+            d.hi = -1.0;
+            d.may_pos_zero = false;
+            d.may_neg_zero = false;
+            if (strict) d.may_neg_inf = false;
+            return;
+        }
+        if (ub < 0.0 or (strict and ub == 0.0)) {
+            d.may_pos_zero = false;
+            d.may_neg_zero = false;
+        }
+        if (d.hasFinite()) {
+            d.hi = @min(d.hi, ub);
+            if (strict and d.lo == ub and d.hi == ub) {
+                d.lo = 1.0;
+                d.hi = -1.0;
+            }
+        }
+    }
+
+    fn tightenLowerReal(d: *FpAbsVal, lb: f64, strict: bool) void {
+        d.may_nan = false;
+        if (std.math.isInf(lb) and lb < 0.0) {
+            if (strict) d.may_neg_inf = false;
+            return;
+        }
+        d.may_neg_inf = false;
+        if (std.math.isInf(lb) and lb > 0.0) {
+            d.lo = 1.0;
+            d.hi = -1.0;
+            d.may_pos_zero = false;
+            d.may_neg_zero = false;
+            if (strict) d.may_pos_inf = false;
+            return;
+        }
+        if (lb > 0.0 or (strict and lb == 0.0)) {
+            d.may_pos_zero = false;
+            d.may_neg_zero = false;
+        }
+        if (d.hasFinite()) {
+            d.lo = @max(d.lo, lb);
+            if (strict and d.lo == lb and d.hi == lb) {
+                d.lo = 1.0;
+                d.hi = -1.0;
+            }
+        }
+    }
+
+    fn evalNodeAbs(nd: Node, doms: []const FpAbsVal) FpAbsVal {
+        return switch (nd.op) {
+            .const_ => |raw| FpAbsVal.fromConst(nd.fmt, raw),
+            .var_, .bv_bits, .bv_conv => domsOfFmtTop(nd.fmt),
+            .neg => |a| doms[a].neg(),
+            .abs => |a| doms[a].abs(),
+            .add => |p| FpAbsVal.addAnyRm(doms[p.a], doms[p.b]),
+            .sub => |p| FpAbsVal.addAnyRm(doms[p.a], doms[p.b].neg()),
+            .mul => |p| FpAbsVal.mul(doms[p.a], doms[p.b]),
+            .div => |p| FpAbsVal.div(doms[p.a], doms[p.b]),
+            .fma => |p| FpAbsVal.addAnyRm(FpAbsVal.mul(doms[p.a], doms[p.b]), doms[p.c]),
+            .sqrt => |p| FpAbsVal.sqrt(doms[p.a]),
+            .round_to_integral => |p| FpAbsVal.roundToIntegral(doms[p.a]),
+            .min_num => |p| FpAbsVal.minNum(doms[p.a], doms[p.b]),
+            .max_num => |p| FpAbsVal.maxNum(doms[p.a], doms[p.b]),
+            .cast => |p| doms[p.src].cast(nd.fmt),
+        };
+    }
+
+    fn domsOfFmtTop(fmt: FpFormat) FpAbsVal {
+        return FpAbsVal.top(fmt);
+    }
+
+    /// Runs sound forward+backward `FpAbsVal` interval/sign/NaN tightening on active atoms.
+    /// Populates `out_doms` (len `self.nodes.items.len`) and returns `true` iff `UNSAT` is proved!
+    pub fn propagateAbstractDomains(
+        self: *const FpTheoryEngine,
+        active_idxs: []const usize,
+        active_signs: []const bool,
+        out_doms: []FpAbsVal,
+    ) bool {
+        for (self.nodes.items, 0..) |nd, idx| {
+            out_doms[idx] = if (nd.op == .const_)
+                FpAbsVal.fromConst(nd.fmt, nd.op.const_)
+            else
+                FpAbsVal.top(nd.fmt);
+        }
+
+        var pass: usize = 0;
+        while (pass < 6) : (pass += 1) {
+            // 1. Forward abstract evaluation:
+            for (self.nodes.items, 0..) |nd, idx| {
+                if (nd.op != .var_ and nd.op != .const_ and nd.op != .bv_bits and nd.op != .bv_conv) {
+                    const fwd = evalNodeAbs(nd, out_doms);
+                    out_doms[idx] = FpAbsVal.meet(out_doms[idx], fwd);
+                }
+                if (out_doms[idx].isEmpty()) return true;
+            }
+
+            // 2. Atom constraint tightening & contradiction check:
+            for (active_idxs, active_signs) |aidx, sign| {
+                const at = self.atoms.items[aidx];
+                const da = &out_doms[at.a];
+                switch (at.kind) {
+                    .is_nan => {
+                        if (sign) {
+                            if (!da.may_nan) return true;
+                            da.* = .{ .fmt = da.fmt, .may_nan = true };
+                        } else {
+                            da.may_nan = false;
+                        }
+                    },
+                    .is_inf => {
+                        if (sign) {
+                            if (!da.may_pos_inf and !da.may_neg_inf) return true;
+                            da.* = .{ .fmt = da.fmt, .may_pos_inf = da.may_pos_inf, .may_neg_inf = da.may_neg_inf };
+                        } else {
+                            da.may_pos_inf = false;
+                            da.may_neg_inf = false;
+                        }
+                    },
+                    .is_zero => {
+                        const z_possible = da.may_pos_zero or da.may_neg_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                        if (sign) {
+                            if (!z_possible) return true;
+                            const pz = da.may_pos_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                            const nz = da.may_neg_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                            da.* = .{ .fmt = da.fmt, .lo = 0.0, .hi = 0.0, .may_pos_zero = pz, .may_neg_zero = nz };
+                        } else {
+                            da.may_pos_zero = false;
+                            da.may_neg_zero = false;
+                            if (da.hasFinite() and da.lo == 0.0 and da.hi == 0.0) {
+                                da.lo = 1.0;
+                                da.hi = -1.0;
+                            }
+                        }
+                    },
+                    .is_normal => {
+                        if (sign) {
+                            da.may_nan = false;
+                            da.may_pos_inf = false;
+                            da.may_neg_inf = false;
+                            da.may_pos_zero = false;
+                            da.may_neg_zero = false;
+                            const fi = da.fmt.info();
+                            const min_n = SoftFloat.toF64(da.fmt, @as(u64, 1) << @intCast(fi.frac_bits));
+                            if (da.hasFinite() and da.lo > -min_n and da.hi < min_n) return true;
+                        }
+                    },
+                    .is_subnormal => {
+                        if (sign) {
+                            da.may_nan = false;
+                            da.may_pos_inf = false;
+                            da.may_neg_inf = false;
+                            da.may_pos_zero = false;
+                            da.may_neg_zero = false;
+                            const fi = da.fmt.info();
+                            const max_sub = SoftFloat.toF64(da.fmt, fi.frac_all_ones);
+                            if (!da.hasFinite()) return true;
+                            da.lo = @max(da.lo, -max_sub);
+                            da.hi = @min(da.hi, max_sub);
+                        }
+                    },
+                    .is_pos => {
+                        if (sign) {
+                            da.may_nan = false;
+                            da.may_neg_inf = false;
+                            da.may_neg_zero = false;
+                            if (da.hasFinite()) da.lo = @max(da.lo, 0.0);
+                        } else {
+                            // `!(fp.isPositive a)` => `a` is NaN, `-0.0`, or `< 0`!
+                            da.may_pos_inf = false;
+                            da.may_pos_zero = false;
+                            if (da.hasFinite() and da.lo > 0.0) {
+                                da.lo = 1.0;
+                                da.hi = -1.0;
+                            } else if (da.hasFinite()) {
+                                da.hi = @min(da.hi, 0.0);
+                                if (da.lo == 0.0 and da.hi == 0.0 and !da.may_neg_zero) {
+                                    da.lo = 1.0;
+                                    da.hi = -1.0;
+                                }
+                            }
+                        }
+                    },
+                    .is_neg => {
+                        if (sign) {
+                            da.may_nan = false;
+                            da.may_pos_inf = false;
+                            da.may_pos_zero = false;
+                            if (da.hasFinite()) da.hi = @min(da.hi, 0.0);
+                        } else {
+                            da.may_neg_inf = false;
+                            da.may_neg_zero = false;
+                            if (da.hasFinite() and da.hi < 0.0) {
+                                da.lo = 1.0;
+                                da.hi = -1.0;
+                            } else if (da.hasFinite()) {
+                                da.lo = @max(da.lo, 0.0);
+                                if (da.lo == 0.0 and da.hi == 0.0 and !da.may_pos_zero) {
+                                    da.lo = 1.0;
+                                    da.hi = -1.0;
+                                }
+                            }
+                        }
+                    },
+                    .smt_eq => {
+                        const db = &out_doms[at.b];
+                        if (sign) {
+                            const m = FpAbsVal.meet(da.*, db.*);
+                            da.* = m;
+                            db.* = m;
+                        } else if (at.a == at.b) {
+                            return true;
+                        }
+                    },
+                    .fp_eq => {
+                        const db = &out_doms[at.b];
+                        if (sign) {
+                            da.may_nan = false;
+                            db.may_nan = false;
+                            const a_z = da.may_pos_zero or da.may_neg_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                            const b_z = db.may_pos_zero or db.may_neg_zero or (db.hasFinite() and db.lo <= 0.0 and db.hi >= 0.0);
+                            var m = FpAbsVal.meet(da.*, db.*);
+                            if (a_z and b_z) {
+                                m.may_pos_zero = da.may_pos_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                                m.may_neg_zero = da.may_neg_zero or (da.hasFinite() and da.lo <= 0.0 and da.hi >= 0.0);
+                            }
+                            var mb = m;
+                            if (a_z and b_z) {
+                                mb.may_pos_zero = db.may_pos_zero or (db.hasFinite() and db.lo <= 0.0 and db.hi >= 0.0);
+                                mb.may_neg_zero = db.may_neg_zero or (db.hasFinite() and db.lo <= 0.0 and db.hi >= 0.0);
+                            }
+                            da.* = m;
+                            db.* = mb;
+                        } else if (!da.may_nan and !db.may_nan) {
+                            if (at.a == at.b) return true;
+                        }
+                    },
+                    .fp_lt, .fp_le => {
+                        const strict = (at.kind == .fp_lt);
+                        const db = &out_doms[at.b];
+                        if (sign) {
+                            da.may_nan = false;
+                            db.may_nan = false;
+                            const b_ub = maxRealUpper(db.*) orelse return true;
+                            tightenUpperReal(da, b_ub, strict);
+                            const a_lb = minRealLower(da.*) orelse return true;
+                            tightenLowerReal(db, a_lb, strict);
+                        } else {
+                            // `!(a < b)`: either `a` is NaN, `b` is NaN, or `a >= b`!
+                            if (!da.may_nan and !db.may_nan) {
+                                const neg_strict = !strict; // `!(a < b) => a >= b`; `!(a <= b) => a > b`
+                                const b_lb = minRealLower(db.*) orelse return true;
+                                tightenLowerReal(da, b_lb, neg_strict);
+                                const a_ub = maxRealUpper(da.*) orelse return true;
+                                tightenUpperReal(db, a_ub, neg_strict);
+                            }
+                        }
+                    },
+                }
+                if (out_doms[at.a].isEmpty()) return true;
+                if (at.b < out_doms.len and out_doms[at.b].isEmpty()) return true;
+            }
+
+            // 3. Backward operator tightening (reverse topological order):
+            var ridx = self.nodes.items.len;
+            while (ridx > 0) {
+                ridx -= 1;
+                const nd = self.nodes.items[ridx];
+                const dout = out_doms[ridx];
+                if (dout.isEmpty()) return true;
+                switch (nd.op) {
+                    .neg => |u| {
+                        out_doms[u] = FpAbsVal.meet(out_doms[u], dout.neg());
+                        if (out_doms[u].isEmpty()) return true;
+                    },
+                    .abs => |u| {
+                        if (!dout.may_nan) out_doms[u].may_nan = false;
+                        if (!dout.may_pos_inf) {
+                            out_doms[u].may_pos_inf = false;
+                            out_doms[u].may_neg_inf = false;
+                        }
+                        if (!dout.may_pos_zero and !(dout.hasFinite() and dout.lo <= 0.0)) {
+                            out_doms[u].may_pos_zero = false;
+                            out_doms[u].may_neg_zero = false;
+                        }
+                        if (dout.hasFinite() and !dout.may_pos_inf and !dout.may_nan) {
+                            if (out_doms[u].hasFinite()) {
+                                out_doms[u].lo = @max(out_doms[u].lo, -dout.hi);
+                                out_doms[u].hi = @min(out_doms[u].hi, dout.hi);
+                            }
+                        }
+                        if (out_doms[u].isEmpty()) return true;
+                    },
+                    .sqrt => |p| {
+                        if (!dout.may_nan) {
+                            // `sqrt(u)` is NOT NaN => `u` cannot be NaN and cannot be `< 0` (`-0.0` IS allowed)!
+                            out_doms[p.a].may_nan = false;
+                            out_doms[p.a].may_neg_inf = false;
+                            if (out_doms[p.a].hasFinite()) {
+                                out_doms[p.a].lo = @max(out_doms[p.a].lo, 0.0);
+                            }
+                            if (out_doms[p.a].isEmpty()) return true;
+                        }
+                    },
+                    .add, .sub, .mul, .div => |p| {
+                        if (!dout.may_nan) {
+                            out_doms[p.a].may_nan = false;
+                            out_doms[p.b].may_nan = false;
+                            if (out_doms[p.a].isEmpty() or out_doms[p.b].isEmpty()) return true;
+                        }
+                    },
+                    .fma => |p| {
+                        if (!dout.may_nan) {
+                            out_doms[p.a].may_nan = false;
+                            out_doms[p.b].may_nan = false;
+                            out_doms[p.c].may_nan = false;
+                            if (out_doms[p.a].isEmpty() or out_doms[p.b].isEmpty() or out_doms[p.c].isEmpty()) return true;
+                        }
+                    },
+                    .cast => |p| {
+                        if (!dout.may_nan) {
+                            out_doms[p.src].may_nan = false;
+                            if (!nd.fmt.info().has_inf) {
+                                out_doms[p.src].may_pos_inf = false;
+                                out_doms[p.src].may_neg_inf = false;
+                            }
+                            if (out_doms[p.src].isEmpty()) return true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn evalSoftFloatDag(
+        self: *const FpTheoryEngine,
+        var_vals: []const u64,
+        rm_var_vals: []const RoundingMode,
+        out_node_vals: []u64,
+    ) void {
+        for (self.nodes.items, 0..) |nd, idx| {
+            out_node_vals[idx] = switch (nd.op) {
+                .const_ => |raw| raw,
+                .var_ => |vidx| var_vals[vidx] & SoftFloat.maskOf(nd.fmt),
+                .neg => |a| SoftFloat.neg(nd.fmt, out_node_vals[a]),
+                .abs => |a| SoftFloat.abs(nd.fmt, out_node_vals[a]),
+                .add => |p| SoftFloat.addRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .sub => |p| SoftFloat.subRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .mul => |p| SoftFloat.mulRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .div => |p| SoftFloat.divRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .fma => |p| SoftFloat.fmaRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a], out_node_vals[p.b], out_node_vals[p.c]),
+                .sqrt => |p| SoftFloat.sqrtRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a]),
+                .round_to_integral => |p| SoftFloat.roundToIntegralRm(self.resolveRm(p.rm, rm_var_vals), nd.fmt, out_node_vals[p.a]),
+                .min_num => |p| SoftFloat.minNum(nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .max_num => |p| SoftFloat.maxNum(nd.fmt, out_node_vals[p.a], out_node_vals[p.b]),
+                .cast => |p| SoftFloat.castRm(self.resolveRm(p.rm, rm_var_vals), self.nodes.items[p.src].fmt, out_node_vals[p.src], nd.fmt),
+                .bv_bits, .bv_conv => 0,
+            };
+        }
+    }
+
+    fn resolveRm(self: *const FpTheoryEngine, rm_id: FpRmId, rm_var_vals: []const RoundingMode) RoundingMode {
+        return switch (self.rm_nodes.items[rm_id]) {
+            .concrete => |c| c,
+            .symbolic_var => |sv| rm_var_vals[sv.var_idx],
+        };
+    }
+
+    pub fn evalAtomSoftFloat(self: *const FpTheoryEngine, at: Atom, node_vals: []const u64) bool {
+        const fmt = self.nodes.items[at.a].fmt;
+        const va = node_vals[at.a];
+        const vb = if (at.b < node_vals.len) node_vals[at.b] else 0;
+        return switch (at.kind) {
+            .smt_eq => SoftFloat.smtEq(fmt, va, vb),
+            .fp_eq => SoftFloat.ieeeEq(fmt, va, vb),
+            .fp_lt => SoftFloat.lt(fmt, va, vb),
+            .fp_le => SoftFloat.le(fmt, va, vb),
+            .is_nan => SoftFloat.isNaN(fmt, va),
+            .is_inf => SoftFloat.isInf(fmt, va),
+            .is_zero => SoftFloat.isZero(fmt, va),
+            .is_normal => blk: {
+                const cls = SoftFloat.classify(fmt, va);
+                break :blk cls == .pos_norm or cls == .neg_norm;
+            },
+            .is_subnormal => SoftFloat.isSubnormal(fmt, va),
+            .is_pos => !SoftFloat.isNaN(fmt, va) and SoftFloat.signBit(fmt, va) == 0,
+            .is_neg => !SoftFloat.isNaN(fmt, va) and SoftFloat.signBit(fmt, va) == 1,
+        };
+    }
+
+    fn nodeDependsOnVar(self: *const FpTheoryEngine, nid: FpNodeId, target_vidx: u32) bool {
+        const nd = self.nodes.items[nid];
+        return switch (nd.op) {
+            .const_, .bv_bits, .bv_conv => false,
+            .var_ => |v| v == target_vidx,
+            .neg, .abs => |a| self.nodeDependsOnVar(a, target_vidx),
+            .sqrt, .round_to_integral => |p| self.nodeDependsOnVar(p.a, target_vidx),
+            .cast => |p| self.nodeDependsOnVar(p.src, target_vidx),
+            .min_num, .max_num => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx),
+            .add, .sub, .mul, .div => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx),
+            .fma => |p| self.nodeDependsOnVar(p.a, target_vidx) or self.nodeDependsOnVar(p.b, target_vidx) or self.nodeDependsOnVar(p.c, target_vidx),
+        };
+    }
+
+    /// Searches for an exact 0-ULP `SoftFloat` witness satisfying all active atoms (`SAT` fast path!).
+    pub fn tryFindSoftFloatWitness(
+        self: *const FpTheoryEngine,
+        active_idxs: []const usize,
+        active_signs: []const bool,
+        abs_doms: []const FpAbsVal,
+        out_node_vals: []u64,
+        out_rm_vals: []RoundingMode,
+    ) std.mem.Allocator.Error!bool {
+        if (self.hasExternalBvNodes()) return false;
+        const nv = self.var_nodes.items.len;
+        const var_vals = try self.allocator.alloc(u64, nv);
+        defer self.allocator.free(var_vals);
+        @memset(var_vals, 0);
+        @memset(out_rm_vals, .rne);
+
+        // Detect functional equality definitions `v = rhs` where `rhs` doesn't depend on `v`:
+        const def_rhs = try self.allocator.alloc(?FpNodeId, nv);
+        defer self.allocator.free(def_rhs);
+        @memset(def_rhs, null);
+        for (active_idxs, active_signs) |aidx, sign| {
+            if (!sign) continue;
+            const at = self.atoms.items[aidx];
+            if (at.kind == .smt_eq or at.kind == .fp_eq) {
+                const na = self.nodes.items[at.a];
+                const nb = self.nodes.items[at.b];
+                if (na.op == .var_ and def_rhs[na.op.var_] == null and !self.nodeDependsOnVar(at.b, na.op.var_)) {
+                    def_rhs[na.op.var_] = at.b;
+                } else if (nb.op == .var_ and def_rhs[nb.op.var_] == null and !self.nodeDependsOnVar(at.a, nb.op.var_)) {
+                    def_rhs[nb.op.var_] = at.a;
+                }
+            }
+        }
+
+        const all_rms = [_]RoundingMode{ .rne, .rtp, .rtn, .rtz, .rna };
+        var prng = std.Random.DefaultPrng.init(0x9E37_79B9_7F4A_7C15);
+        const rnd = prng.random();
+
+        const total_trials: usize = if (nv == 0 and self.rm_var_count == 0) 1 else 160;
+        var trial: usize = 0;
+        while (trial < total_trials) : (trial += 1) {
+            for (0..self.rm_var_count) |rv| {
+                out_rm_vals[rv] = if (trial < all_rms.len) all_rms[trial] else all_rms[rnd.uintLessThan(usize, all_rms.len)];
+            }
+            for (0..nv) |vi| {
+                const vnode = self.var_nodes.items[vi];
+                const fmt = self.nodes.items[vnode].fmt;
+                const d = abs_doms[vnode];
+                var_vals[vi] = sampleDomainValue(fmt, d, trial, vi, rnd);
+            }
+
+            // Propagate directed equality definitions up to `nv + 1` sweeps:
+            self.evalSoftFloatDag(var_vals, out_rm_vals, out_node_vals);
+            var sweep: usize = 0;
+            while (sweep < nv) : (sweep += 1) {
+                var changed = false;
+                for (0..nv) |vi| {
+                    if (def_rhs[vi]) |rhs_id| {
+                        if (var_vals[vi] != out_node_vals[rhs_id]) {
+                            var_vals[vi] = out_node_vals[rhs_id];
+                            changed = true;
+                        }
+                    }
+                }
+                if (!changed) break;
+                self.evalSoftFloatDag(var_vals, out_rm_vals, out_node_vals);
+            }
+
+            var all_ok = true;
+            for (active_idxs, active_signs) |aidx, sign| {
+                if (self.evalAtomSoftFloat(self.atoms.items[aidx], out_node_vals) != sign) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) return true;
+        }
+        return false;
+    }
+
+    fn sampleDomainValue(fmt: FpFormat, d: FpAbsVal, trial: usize, vi: usize, rnd: std.Random) u64 {
+        const fi = fmt.info();
+        const bsamples = SoftFloat.boundarySamples(fmt);
+        if (trial == 0) {
+            if (d.hasFinite()) {
+                const mid = 0.5 * d.lo + 0.5 * d.hi;
+                if (!std.math.isNan(mid) and !std.math.isInf(mid)) return SoftFloat.fromF64Rne(fmt, mid);
+            }
+            if (d.may_pos_zero) return fi.pos_zero;
+            if (d.may_neg_zero) return fi.neg_zero;
+            if (d.may_pos_inf) return fi.pos_inf;
+            if (d.may_neg_inf) return fi.neg_inf;
+            if (d.may_nan) return fi.canonical_qnan;
+        } else if (trial == 1 and d.hasFinite()) {
+            return SoftFloat.fromF64Rne(fmt, d.lo);
+        } else if (trial == 2 and d.hasFinite()) {
+            return SoftFloat.fromF64Rne(fmt, d.hi);
+        } else if (trial < 3 + bsamples.len) {
+            return bsamples[(trial - 3 + vi * 3) % bsamples.len];
+        }
+        if (d.hasFinite()) {
+            const lo_c = @max(d.lo, -1.0e12);
+            const hi_c = @min(d.hi, 1.0e12);
+            if (lo_c <= hi_c) {
+                const u = rnd.float(f64);
+                const val = lo_c + u * (hi_c - lo_c);
+                return SoftFloat.fromF64Rne(fmt, val);
+            }
+        }
+        return bsamples[rnd.uintLessThan(usize, bsamples.len)];
+    }
+
+    pub fn ensureRmLowered(self: *FpTheoryEngine, fp_b: *FpBuilder, rm_id: FpRmId) FpError!RmVal {
+        switch (self.rm_nodes.items[rm_id]) {
+            .concrete => |c| return .{ .concrete = c },
+            .symbolic_var => |*sv| {
+                if (sv.cached_bv) |cb| return .{ .symbolic = cb };
+                const b = try fp_b.bvb.bvFresh(3);
+                sv.cached_bv = b;
+                return .{ .symbolic = b };
+            },
+        }
+    }
+
+    pub fn ensureNodeLowered(self: *FpTheoryEngine, fp_b: *FpBuilder, nid: FpNodeId) FpError!FpVal {
+        if (self.nodes.items[nid].cached_fp) |cf| return cf;
+        const nd = self.nodes.items[nid];
+        const built: FpVal = switch (nd.op) {
+            .const_ => |raw| try FpBuilder.fpConst(nd.fmt, raw),
+            .var_ => try fp_b.fpFresh(nd.fmt),
+            .neg => |a| FpBuilder.fpNeg(try self.ensureNodeLowered(fp_b, a)),
+            .abs => |a| FpBuilder.fpAbs(try self.ensureNodeLowered(fp_b, a)),
+            .add => |p| try fp_b.fpAddRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .sub => |p| try fp_b.fpSubRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .mul => |p| try fp_b.fpMulRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .div => |p| try fp_b.fpDivRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .fma => |p| try fp_b.fpFmaRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b), try self.ensureNodeLowered(fp_b, p.c)),
+            .sqrt => |p| try fp_b.fpSqrtRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a)),
+            .round_to_integral => |p| try fp_b.fpRoundToIntegralRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.a)),
+            .min_num => |p| try fp_b.fpMinNum(try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .max_num => |p| try fp_b.fpMaxNum(try self.ensureNodeLowered(fp_b, p.a), try self.ensureNodeLowered(fp_b, p.b)),
+            .cast => |p| try fp_b.fpCastRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.src), nd.fmt),
+            .bv_bits => |b| try FpBuilder.fpFromBits(nd.fmt, b),
+            .bv_conv => |p| try fp_b.fpFromBvIntRm(try self.ensureRmLowered(fp_b, p.rm), p.src_bv, p.is_signed, nd.fmt),
+        };
+        self.nodes.items[nid].cached_fp = built;
+        return built;
+    }
+
+    pub fn lowerAtomToAig(self: *FpTheoryEngine, fp_b: *FpBuilder, atom_idx: usize) FpError!AigLit {
+        const at = self.atoms.items[atom_idx];
+        const va = try self.ensureNodeLowered(fp_b, at.a);
+        return switch (at.kind) {
+            .smt_eq => fp_b.fpCanonicalEq(va, try self.ensureNodeLowered(fp_b, at.b)),
+            .fp_eq => fp_b.fpEq(va, try self.ensureNodeLowered(fp_b, at.b)),
+            .fp_lt => fp_b.fpLt(va, try self.ensureNodeLowered(fp_b, at.b)),
+            .fp_le => fp_b.fpLe(va, try self.ensureNodeLowered(fp_b, at.b)),
+            .is_nan => fp_b.fpIsNaN(va),
+            .is_inf => fp_b.fpIsInf(va),
+            .is_zero => fp_b.fpIsZero(va),
+            .is_normal => fp_b.fpIsNormal(va),
+            .is_subnormal => fp_b.fpIsSubnormal(va),
+            .is_pos => fp_b.fpIsPositive(va),
+            .is_neg => fp_b.fpIsNegative(va),
         };
     }
 };

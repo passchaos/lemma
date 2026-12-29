@@ -2428,6 +2428,333 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 10 (v1.0.0): Incremental C99 FFI, Hybrid SMT-LIB2 QF_FP & 3D-4D NLSAT Preprocessing\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 48. Incremental Stateful C99 FFI (`lemma_push`/`pop`/`check_sat_assuming`) vs Full Re-Parse:
+    {
+        var sink: usize = 0;
+        const base_decl: [:0]const u8 =
+            \\(set-logic QF_LIA)
+            \\(declare-const i0 Int) (declare-const i1 Int) (declare-const i2 Int) (declare-const i3 Int)
+            \\(declare-const s0 Int) (declare-const s1 Int) (declare-const s2 Int) (declare-const s3 Int)
+            \\(assert (and (>= i0 0) (< i0 128) (>= i1 0) (< i1 128) (>= i2 0) (< i2 64) (>= i3 0) (< i3 64)))
+            \\(assert (= s0 (* 64 i0)))
+            \\(assert (= s1 (+ s0 (* 16 i1))))
+            \\(assert (= s2 (+ s1 (* 4 i2))))
+            \\(assert (= s3 (+ s2 i3)))
+        ;
+        const full_reparse_unsat: [:0]const u8 =
+            \\(set-logic QF_LIA)
+            \\(declare-const i0 Int) (declare-const i1 Int) (declare-const i2 Int) (declare-const i3 Int)
+            \\(declare-const s0 Int) (declare-const s1 Int) (declare-const s2 Int) (declare-const s3 Int)
+            \\(assert (and (>= i0 0) (< i0 128) (>= i1 0) (< i1 128) (>= i2 0) (< i2 64) (>= i3 0) (< i3 64)))
+            \\(assert (= s0 (* 64 i0)))
+            \\(assert (= s1 (+ s0 (* 16 i1))))
+            \\(assert (= s2 (+ s1 (* 4 i2))))
+            \\(assert (= s3 (+ s2 i3)))
+            \\(assert (>= s3 16384))
+            \\(check-sat)
+        ;
+
+        const reparse_iters: usize = 2_000;
+        const ctx_rp = lemma.c_abi.lemma_new_with_proofs(0).?;
+        defer lemma.c_abi.lemma_free(ctx_rp);
+        const t0_rp = Io.Clock.now(.awake, io);
+        for (0..reparse_iters) |_| {
+            _ = lemma.c_abi.lemma_reset(ctx_rp);
+            const res_s = lemma.c_abi.lemma_eval_smtlib(ctx_rp, full_reparse_unsat.ptr).?;
+            sink +%= res_s[0];
+        }
+        const t1_rp = Io.Clock.now(.awake, io);
+        const ns_rp = nsPerOp(t0_rp, t1_rp, reparse_iters);
+        try printRow(out, "C99 FFI 8-Var Tile Bounds (Full Re-Parse)", reparse_iters, ns_rp);
+
+        const pp_iters: usize = 2_000;
+        const ctx_inc = lemma.c_abi.lemma_new_with_proofs(0).?;
+        defer lemma.c_abi.lemma_free(ctx_inc);
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, base_decl.ptr);
+        const t0_pp = Io.Clock.now(.awake, io);
+        for (0..pp_iters) |_| {
+            _ = lemma.c_abi.lemma_push(ctx_inc, 1);
+            _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, "(>= s3 16384)");
+            sink +%= @intCast(lemma.c_abi.lemma_check_sat(ctx_inc));
+            _ = lemma.c_abi.lemma_pop(ctx_inc, 1);
+        }
+        const t1_pp = Io.Clock.now(.awake, io);
+        const ns_pp = nsPerOp(t0_pp, t1_pp, pp_iters);
+        try printRow(out, "C99 FFI 8-Var Tile Bounds (push/assert/pop)", pp_iters, ns_pp);
+
+        const as_iters: usize = 10_000;
+        const ctx_as = lemma.c_abi.lemma_new_with_proofs(0).?;
+        defer lemma.c_abi.lemma_free(ctx_as);
+        _ = lemma.c_abi.lemma_assert_smtlib(ctx_as, base_decl.ptr);
+        var assumps = [_]?[*:0]const u8{"(>= s3 16384)"};
+        const t0_as = Io.Clock.now(.awake, io);
+        for (0..as_iters) |_| {
+            sink +%= @intCast(lemma.c_abi.lemma_check_sat_assuming(ctx_as, &assumps, assumps.len));
+        }
+        const t1_as = Io.Clock.now(.awake, io);
+        const ns_as = nsPerOp(t0_as, t1_as, as_iters);
+        try printRow(out, "C99 FFI 8-Var Tile Bounds (check_sat_assuming)", as_iters, ns_as);
+
+        try out.print("  -> Incremental C99 FFI speedup vs Re-Parse: {d:.1}x (push/pop) | {d:.1}x (assuming)\n", .{
+            ns_rp / ns_pp,
+            ns_rp / ns_as,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 49. Hybrid `FpAbsVal` + `SoftFloat` + Full SMT-LIB2 `QF_FP` (`Float32`/`Float64`, `RNE`/`RTP`/`RTN`/`RTZ`, `fp.sqrt`):
+    {
+        var sink: usize = 0;
+
+        // A. `Float32` `sqrt(x + 4.0)` NaN-Freedom & Bound Proof (`x in [0, 12] => !isNaN(sqrt(x+4)) & sqrt(x+4) >= 2.0`):
+        //    Pure Exact Bit-Blast (`FpBuilder` `fpAddRm` + `fpSqrtRm` 32-bit circuits) vs Hybrid `FpTheoryEngine`!
+        const bb_fp_iters: usize = 5;
+        const t0_bbfp = Io.Clock.now(.awake, io);
+        for (0..bb_fp_iters) |_| {
+            var bvb = try lemma.BvBuilder.init(gpa);
+            defer bvb.deinit();
+            var fpb = lemma.FpBuilder.init(&bvb);
+            var s = lemma.SatSolver.init(gpa);
+            defer s.deinit();
+            const rne = lemma.fp.RmVal{ .concrete = .rne };
+            const x = try fpb.fpFresh(.f32);
+            const c0 = try lemma.FpBuilder.fpConst(.f32, @as(u32, @bitCast(@as(f32, 0.0))));
+            const c12 = try lemma.FpBuilder.fpConst(.f32, @as(u32, @bitCast(@as(f32, 12.0))));
+            const c4 = try lemma.FpBuilder.fpConst(.f32, @as(u32, @bitCast(@as(f32, 4.0))));
+            const c2 = try lemma.FpBuilder.fpConst(.f32, @as(u32, @bitCast(@as(f32, 2.0))));
+            try bvb.aig.assertTrue(&s, try fpb.fpLe(c0, x));
+            try bvb.aig.assertTrue(&s, try fpb.fpLe(x, c12));
+            const sum_v = try fpb.fpAddRm(rne, x, c4);
+            const sq = try fpb.fpSqrtRm(rne, sum_v);
+            const bad = try bvb.aig.mkOr(try fpb.fpIsNaN(sq), try fpb.fpLt(sq, c2));
+            try bvb.aig.assertTrue(&s, bad);
+            sink +%= @intFromBool((try s.solve()) == .unsat);
+        }
+        const t1_bbfp = Io.Clock.now(.awake, io);
+        const ns_bb_fp = nsPerOp(t0_bbfp, t1_bbfp, bb_fp_iters);
+        try printRow(out, "QF_FP F32 sqrt(x+4) Safety (Exact Bit-Blast)", bb_fp_iters, ns_bb_fp);
+
+        // Incremental Hybrid `FpTheoryEngine` (`FpAbsVal` Nanosecond Domain Pruning) on `Float64` (`!isNaN` & `>= 2.0`) via C99 FFI:
+        const hyb_fp_iters: usize = 20_000;
+        const fp_ctx = lemma.c_abi.lemma_new_with_proofs(0).?;
+        defer lemma.c_abi.lemma_free(fp_ctx);
+        _ = lemma.c_abi.lemma_assert_smtlib(fp_ctx,
+            \\(set-logic QF_FP)
+            \\(declare-const x Float64)
+            \\(declare-const y Float64)
+            \\(assert (and (fp.geq x ((_ to_fp 11 53) RNE 4.0)) (fp.leq x ((_ to_fp 11 53) RNE 16.0))))
+            \\(assert (and (fp.geq y ((_ to_fp 11 53) RNE 1.0)) (fp.leq y ((_ to_fp 11 53) RNE 2.0))))
+        );
+        var fp_assumps = [_]?[*:0]const u8{
+            "(or (fp.isNaN (fp.sqrt RNE (fp.fma RNE x y ((_ to_fp 11 53) RNE 5.0)))) (fp.lt (fp.sqrt RNE x) ((_ to_fp 11 53) RNE 2.0)))",
+        };
+        const t0_hybfp = Io.Clock.now(.awake, io);
+        for (0..hyb_fp_iters) |_| {
+            sink +%= @intCast(lemma.c_abi.lemma_check_sat_assuming(fp_ctx, &fp_assumps, fp_assumps.len));
+        }
+        const t1_hybfp = Io.Clock.now(.awake, io);
+        const ns_hyb_fp = nsPerOp(t0_hybfp, t1_hybfp, hyb_fp_iters);
+        try printRow(out, "QF_FP F64 sqrt(fma(x,y,5)) Safety (Hybrid Abs)", hyb_fp_iters, ns_hyb_fp);
+
+        // Full end-to-end SMT-LIB2 `Float64` `RTP`/`RTN` + `fp.sqrt` SAT + `(get-value)`:
+        const f64_smt =
+            \\(set-logic QF_FP)
+            \\(declare-const s Float64)
+            \\(assert (= s (fp.sqrt RTP ((_ to_fp 11 53) RNE 2.0))))
+            \\(assert (fp.gt s (fp.sqrt RTN ((_ to_fp 11 53) RNE 2.0))))
+            \\(check-sat)
+            \\(get-value (s))
+        ;
+        const f64_smt_iters: usize = 5_000;
+        const t0_f64s = Io.Clock.now(.awake, io);
+        for (0..f64_smt_iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, f64_smt);
+            sink +%= resp.len;
+            gpa.free(resp);
+        }
+        const t1_f64s = Io.Clock.now(.awake, io);
+        try printRow(out, "QF_FP F64 sqrt(2) RTP>RTN SMT-LIB2 + Model", f64_smt_iters, nsPerOp(t0_f64s, t1_f64s, f64_smt_iters));
+
+        try out.print("  -> Hybrid FpAbsVal QF_FP sqrt+fma safety speedup vs Bit-Blast: {d:.1}x\n", .{
+            ns_bb_fp / ns_hyb_fp,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 50. Multivariate `NLSAT` Polynomial Preprocessing + Degree-Aware Variable Ordering (3D-4D `QF_NRA`):
+    {
+        var sink: usize = 0;
+
+        // A. 4D Coulomb Friction Cone (`mu = 0.5, 0 <= fn <= 2, fx^2 + fy^2 <= mu^2 * fn^2, fx^2 + fy^2 >= 1.05` -> UNSAT!):
+        const buildFrictionCone = struct {
+            fn setup(gpa_in: std.mem.Allocator, cad: *lemma.NlsatSolver) !void {
+                _ = try cad.newVar(); // 0: fx
+                _ = try cad.newVar(); // 1: fy
+                _ = try cad.newVar(); // 2: fn
+                _ = try cad.newVar(); // 3: mu
+
+                var fx = try lemma.MultiPoly.variable(gpa_in, 0);
+                defer fx.deinit(gpa_in);
+                var fy = try lemma.MultiPoly.variable(gpa_in, 1);
+                defer fy.deinit(gpa_in);
+                var fn_v = try lemma.MultiPoly.variable(gpa_in, 2);
+                defer fn_v.deinit(gpa_in);
+                var mu = try lemma.MultiPoly.variable(gpa_in, 3);
+                defer mu.deinit(gpa_in);
+
+                // `mu - 0.5 == 0`:
+                var half = try lemma.MultiPoly.constant(gpa_in, 0.5);
+                defer half.deinit(gpa_in);
+                var eq_mu = try lemma.MultiPoly.sub(gpa_in, mu, half);
+                defer eq_mu.deinit(gpa_in);
+                try cad.assertPoly(eq_mu, .eq);
+
+                // `fn >= 0` and `2 - fn >= 0`:
+                try cad.assertPoly(fn_v, .ge);
+                var two = try lemma.MultiPoly.constant(gpa_in, 2.0);
+                defer two.deinit(gpa_in);
+                var fn_hi = try lemma.MultiPoly.sub(gpa_in, two, fn_v);
+                defer fn_hi.deinit(gpa_in);
+                try cad.assertPoly(fn_hi, .ge);
+
+                // `mu^2 * fn^2 - (fx^2 + fy^2) >= 0`:
+                var fx2 = try lemma.MultiPoly.mul(gpa_in, fx, fx);
+                defer fx2.deinit(gpa_in);
+                var fy2 = try lemma.MultiPoly.mul(gpa_in, fy, fy);
+                defer fy2.deinit(gpa_in);
+                var ft2 = try lemma.MultiPoly.add(gpa_in, fx2, fy2);
+                defer ft2.deinit(gpa_in);
+                var mu2 = try lemma.MultiPoly.mul(gpa_in, mu, mu);
+                defer mu2.deinit(gpa_in);
+                var fn2 = try lemma.MultiPoly.mul(gpa_in, fn_v, fn_v);
+                defer fn2.deinit(gpa_in);
+                var cap = try lemma.MultiPoly.mul(gpa_in, mu2, fn2);
+                defer cap.deinit(gpa_in);
+                var cone = try lemma.MultiPoly.sub(gpa_in, cap, ft2);
+                defer cone.deinit(gpa_in);
+                try cad.assertPoly(cone, .ge);
+
+                // `fx^2 + fy^2 - 1.05 >= 0`:
+                var thr = try lemma.MultiPoly.constant(gpa_in, 1.05);
+                defer thr.deinit(gpa_in);
+                var viol = try lemma.MultiPoly.sub(gpa_in, ft2, thr);
+                defer viol.deinit(gpa_in);
+                try cad.assertPoly(viol, .ge);
+            }
+        }.setup;
+
+        const raw_4d_iters: usize = 100;
+        const t0_r4 = Io.Clock.now(.awake, io);
+        for (0..raw_4d_iters) |_| {
+            var cad = lemma.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_preprocessing = false;
+            try buildFrictionCone(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_r4 = Io.Clock.now(.awake, io);
+        const ns_raw_4d = nsPerOp(t0_r4, t1_r4, raw_4d_iters);
+        try printRow(out, "NLSAT 4D Coulomb Friction Cone (Raw CAD)", raw_4d_iters, ns_raw_4d);
+
+        const pre_4d_iters: usize = 2_000;
+        const t0_p4 = Io.Clock.now(.awake, io);
+        for (0..pre_4d_iters) |_| {
+            var cad = lemma.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_preprocessing = true;
+            try buildFrictionCone(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_p4 = Io.Clock.now(.awake, io);
+        const ns_pre_4d = nsPerOp(t0_p4, t1_p4, pre_4d_iters);
+        try printRow(out, "NLSAT 4D Coulomb Friction Cone (v1.0 Preproc)", pre_4d_iters, ns_pre_4d);
+
+        // B. 3D Sphere-Plane Tangent Separation (`x^2 + y^2 + z^2 <= 1 /\ x + y + z == 1.75` -> UNSAT, since max `x+y+z` on unit sphere is `sqrt(3) = 1.73205`!):
+        const buildSpherePlane = struct {
+            fn setup(gpa_in: std.mem.Allocator, cad: *lemma.NlsatSolver) !void {
+                _ = try cad.newVar(); // x
+                _ = try cad.newVar(); // y
+                _ = try cad.newVar(); // z
+                var x = try lemma.MultiPoly.variable(gpa_in, 0);
+                defer x.deinit(gpa_in);
+                var y = try lemma.MultiPoly.variable(gpa_in, 1);
+                defer y.deinit(gpa_in);
+                var z = try lemma.MultiPoly.variable(gpa_in, 2);
+                defer z.deinit(gpa_in);
+
+                var x2 = try lemma.MultiPoly.mul(gpa_in, x, x);
+                defer x2.deinit(gpa_in);
+                var y2 = try lemma.MultiPoly.mul(gpa_in, y, y);
+                defer y2.deinit(gpa_in);
+                var z2 = try lemma.MultiPoly.mul(gpa_in, z, z);
+                defer z2.deinit(gpa_in);
+                var xy2 = try lemma.MultiPoly.add(gpa_in, x2, y2);
+                defer xy2.deinit(gpa_in);
+                var r2 = try lemma.MultiPoly.add(gpa_in, xy2, z2);
+                defer r2.deinit(gpa_in);
+                var one = try lemma.MultiPoly.constant(gpa_in, 1.0);
+                defer one.deinit(gpa_in);
+                var sph = try lemma.MultiPoly.sub(gpa_in, one, r2);
+                defer sph.deinit(gpa_in);
+                try cad.assertPoly(sph, .ge);
+
+                var xy = try lemma.MultiPoly.add(gpa_in, x, y);
+                defer xy.deinit(gpa_in);
+                var xyz = try lemma.MultiPoly.add(gpa_in, xy, z);
+                defer xyz.deinit(gpa_in);
+                var c = try lemma.MultiPoly.constant(gpa_in, 1.75);
+                defer c.deinit(gpa_in);
+                var pl = try lemma.MultiPoly.sub(gpa_in, xyz, c);
+                defer pl.deinit(gpa_in);
+                try cad.assertPoly(pl, .eq);
+            }
+        }.setup;
+
+        const sp_raw_iters: usize = 200;
+        const t0_spr = Io.Clock.now(.awake, io);
+        for (0..sp_raw_iters) |_| {
+            var cad = lemma.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_preprocessing = false;
+            try buildSpherePlane(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_spr = Io.Clock.now(.awake, io);
+        const ns_sp_raw = nsPerOp(t0_spr, t1_spr, sp_raw_iters);
+        try printRow(out, "NLSAT 3D Sphere-Plane x+y+z=1.75 (Raw CAD)", sp_raw_iters, ns_sp_raw);
+
+        const sp_pre_iters: usize = 2_000;
+        const t0_spp = Io.Clock.now(.awake, io);
+        for (0..sp_pre_iters) |_| {
+            var cad = lemma.NlsatSolver.init(gpa);
+            defer cad.deinit();
+            cad.enable_preprocessing = true;
+            try buildSpherePlane(gpa, &cad);
+            var r = try cad.solve();
+            sink +%= @intFromBool(r == .unsat);
+            r.deinit(gpa);
+        }
+        const t1_spp = Io.Clock.now(.awake, io);
+        const ns_sp_pre = nsPerOp(t0_spp, t1_spp, sp_pre_iters);
+        try printRow(out, "NLSAT 3D Sphere-Plane x+y+z=1.75 (v1.0 Preproc)", sp_pre_iters, ns_sp_pre);
+
+        try out.print("  -> NLSAT v1.0 Preproc speedup: {d:.1}x (4D Friction Cone) | {d:.1}x (3D Sphere-Plane)\n", .{
+            ns_raw_4d / ns_pre_4d,
+            ns_sp_raw / ns_sp_pre,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

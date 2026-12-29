@@ -1,5 +1,5 @@
-//! Zero-overhead C99 ABI (`liblemma.a` / `liblemma.so`) for embedding `lemma` into
-//! C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.0.0`) for embedding `lemma`
+//! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -17,12 +17,14 @@ pub const LEMMA_ERR_NULL_ARG: c_int = -1;
 pub const LEMMA_ERR_OOM: c_int = -2;
 pub const LEMMA_ERR_PARSE: c_int = -3;
 pub const LEMMA_ERR_PROOF_INVALID: c_int = -4;
+pub const LEMMA_ERR_NO_MODEL: c_int = -5;
+pub const LEMMA_ERR_SCOPE: c_int = -6;
 
 pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "0.9.0";
+pub const version_cstr: [:0]const u8 = "1.0.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -69,6 +71,15 @@ pub const LemmaContext = struct {
 
     fn clearError(self: *LemmaContext) void {
         self.error_buf.clearRetainingCapacity();
+    }
+
+    fn mapRunnerError(err: smtlib.SmtLibError) c_int {
+        return switch (err) {
+            error.OutOfMemory => LEMMA_ERR_OOM,
+            error.NoModelAvailable => LEMMA_ERR_NO_MODEL,
+            error.ScopeUnderflow => LEMMA_ERR_SCOPE,
+            else => LEMMA_ERR_PARSE,
+        };
     }
 };
 
@@ -149,6 +160,154 @@ pub export fn lemma_set_threads(ctx_opt: ?*LemmaContext, threads: u32) c_int {
     return LEMMA_OK;
 }
 
+pub export fn lemma_push(ctx_opt: ?*LemmaContext, levels: u32) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    ctx.clearError();
+    ctx.runner.pushScopes(levels) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.status = LEMMA_OK;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_pop(ctx_opt: ?*LemmaContext, levels: u32) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    ctx.clearError();
+    ctx.runner.popScopes(levels) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.status = LEMMA_OK;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_scope_depth(ctx_opt: ?*const LemmaContext) u32 {
+    const ctx = ctx_opt orelse return 0;
+    return @intCast(ctx.runner.smt.sat.scope_lits.items.len);
+}
+
+pub export fn lemma_assert_smtlib_len(
+    ctx_opt: ?*LemmaContext,
+    formula_ptr: ?[*]const u8,
+    len: usize,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const fptr = formula_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullFormulaPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    ctx.clearError();
+    ctx.runner.assertSmtlib(fptr[0..len]) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.status = LEMMA_OK;
+    return LEMMA_OK;
+}
+
+pub export fn lemma_assert_smtlib(
+    ctx_opt: ?*LemmaContext,
+    formula_cstr: ?[*:0]const u8,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const cstr = formula_cstr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullFormulaPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const slice = std.mem.span(cstr);
+    return lemma_assert_smtlib_len(ctx, slice.ptr, slice.len);
+}
+
+pub export fn lemma_check_sat(ctx_opt: ?*LemmaContext) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    ctx.clearError();
+    const res = ctx.runner.checkSatDirect() catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.status = switch (res) {
+        .sat => LEMMA_SAT,
+        .unsat => LEMMA_UNSAT,
+        .unknown => LEMMA_UNKNOWN,
+    };
+    return ctx.status;
+}
+
+pub export fn lemma_check_sat_assuming(
+    ctx_opt: ?*LemmaContext,
+    assumptions_ptr: ?[*]const ?[*:0]const u8,
+    num_assumptions: usize,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    if (num_assumptions > 0 and assumptions_ptr == null) {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullAssumptionsArray");
+        return LEMMA_ERR_NULL_ARG;
+    }
+
+    ctx.clearError();
+    const slices = ctx.allocator.alloc([]const u8, num_assumptions) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return LEMMA_ERR_OOM;
+    };
+    defer ctx.allocator.free(slices);
+
+    if (num_assumptions > 0) {
+        const arr = assumptions_ptr.?[0..num_assumptions];
+        for (arr, 0..) |item_opt, idx| {
+            const item = item_opt orelse {
+                ctx.setError(LEMMA_ERR_NULL_ARG, "NullAssumptionElement");
+                return LEMMA_ERR_NULL_ARG;
+            };
+            slices[idx] = std.mem.span(item);
+        }
+    }
+
+    const res = ctx.runner.checkSatAssumingStrings(slices) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.status = switch (res) {
+        .sat => LEMMA_SAT,
+        .unsat => LEMMA_UNSAT,
+        .unknown => LEMMA_UNKNOWN,
+    };
+    return ctx.status;
+}
+
+pub export fn lemma_get_model_value(
+    ctx_opt: ?*LemmaContext,
+    expr_cstr: ?[*:0]const u8,
+) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    const cstr = expr_cstr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullExprPointer");
+        return null;
+    };
+
+    ctx.clearError();
+    const val_str = ctx.runner.evalModelValueToString(std.mem.span(cstr)) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return null;
+    };
+    defer ctx.allocator.free(val_str);
+
+    ctx.output_buf.clearRetainingCapacity();
+    ctx.output_buf.ensureTotalCapacity(ctx.allocator, val_str.len + 1) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return null;
+    };
+    ctx.output_buf.appendSliceAssumeCapacity(val_str);
+    ctx.output_buf.appendAssumeCapacity(0);
+    return @ptrCast(ctx.output_buf.items[0..val_str.len :0].ptr);
+}
+
 pub export fn lemma_eval_smtlib_len(
     ctx_opt: ?*LemmaContext,
     script_ptr: ?[*]const u8,
@@ -166,7 +325,7 @@ pub export fn lemma_eval_smtlib_len(
     var writer = BufWriter{ .allocator = ctx.allocator, .list = &ctx.output_buf };
 
     ctx.runner.run(sptr[0..script_len], &writer) catch |err| {
-        const code: c_int = if (err == error.OutOfMemory) LEMMA_ERR_OOM else LEMMA_ERR_PARSE;
+        const code = LemmaContext.mapRunnerError(err);
         ctx.setError(code, @errorName(err));
         return null;
     };

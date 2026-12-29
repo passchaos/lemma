@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const nia = @import("nia.zig");
 
-pub const max_vars: usize = 8;
+pub const max_vars: usize = 12;
 pub const VarId = u8;
 pub const AtomId = u32;
 pub const AtomLit = u32;
@@ -345,6 +345,87 @@ pub const MultiPoly = struct {
                 cm.exp[v] = 0;
                 try list.append(allocator, cm);
             }
+        }
+        return fromMonomialsOwned(allocator, &list);
+    }
+
+    pub fn maxTotalDegree(self: MultiPoly) u16 {
+        var d: u16 = 0;
+        for (self.terms) |m| {
+            const td = m.totalDegree();
+            if (td > d) d = td;
+        }
+        return d;
+    }
+
+    pub fn constantValue(self: MultiPoly) ?f64 {
+        if (self.terms.len == 0) return 0.0;
+        if (self.terms.len == 1 and self.terms[0].totalDegree() == 0) return self.terms[0].coeff;
+        return null;
+    }
+
+    /// Substitutes `x_v <- repl` into `self` (`R[x_0, ..., x_{max_vars-1}]`).
+    pub fn substituteVar(self: MultiPoly, allocator: Allocator, v: VarId, repl: MultiPoly) Allocator.Error!MultiPoly {
+        if (self.degreeIn(v) == 0) return self.clone(allocator);
+        var acc = zero();
+        errdefer acc.deinit(allocator);
+
+        for (self.terms) |m| {
+            const ev = m.exp[v];
+            var base_m = m;
+            base_m.exp[v] = 0;
+            var base_list: std.ArrayList(Monomial) = .empty;
+            defer base_list.deinit(allocator);
+            try base_list.append(allocator, base_m);
+            var base_p = try fromMonomialsOwned(allocator, &base_list);
+            defer base_p.deinit(allocator);
+
+            if (ev == 0) {
+                const next = try add(allocator, acc, base_p);
+                acc.deinit(allocator);
+                acc = next;
+            } else {
+                var pw = try pow(allocator, repl, ev);
+                defer pw.deinit(allocator);
+                var term_p = try mul(allocator, base_p, pw);
+                defer term_p.deinit(allocator);
+                const next = try add(allocator, acc, term_p);
+                acc.deinit(allocator);
+                acc = next;
+            }
+        }
+        return acc;
+    }
+
+    /// Halves all exponents of `x_v` (`x_v^{2k} -> u_v^k`, assuming every `exp[v]` is even).
+    pub fn halveVarExponent(self: MultiPoly, allocator: Allocator, v: VarId) Allocator.Error!MultiPoly {
+        if (self.terms.len == 0) return zero();
+        var list: std.ArrayList(Monomial) = .empty;
+        defer list.deinit(allocator);
+        try list.ensureTotalCapacity(allocator, self.terms.len);
+        for (self.terms) |m| {
+            var nm = m;
+            std.debug.assert((nm.exp[v] & 1) == 0);
+            nm.exp[v] >>= 1;
+            list.appendAssumeCapacity(nm);
+        }
+        return fromMonomialsOwned(allocator, &list);
+    }
+
+    /// Permutes variable indices (`old_v -> old_to_new[old_v]`) and re-sorts canonically.
+    pub fn permuteVars(self: MultiPoly, allocator: Allocator, old_to_new: []const u8) Allocator.Error!MultiPoly {
+        if (self.terms.len == 0) return zero();
+        var list: std.ArrayList(Monomial) = .empty;
+        defer list.deinit(allocator);
+        try list.ensureTotalCapacity(allocator, self.terms.len);
+        for (self.terms) |m| {
+            var nm: Monomial = .{ .coeff = m.coeff };
+            for (0..max_vars) |ov| {
+                if (m.exp[ov] > 0) {
+                    nm.exp[old_to_new[ov]] = m.exp[ov];
+                }
+            }
+            list.appendAssumeCapacity(nm);
         }
         return fromMonomialsOwned(allocator, &list);
     }
@@ -714,10 +795,13 @@ pub const NlsatSolver = struct {
         cad_conflicts: u64 = 0,
         learned_clauses: u64 = 0,
         projected_polys: u64 = 0,
+        eliminated_vars: u64 = 0,
+        even_reduced_vars: u64 = 0,
     };
 
     allocator: Allocator,
     num_vars: u8 = 0,
+    enable_preprocessing: bool = true,
     atoms: std.ArrayList(NlsatAtom) = .empty,
     clauses: std.ArrayList([]AtomLit) = .empty,
     stats: Stats = .{},
@@ -1123,7 +1207,470 @@ pub const NlsatSolver = struct {
         return self.solveWithBudget(2048);
     }
 
+    const ElimStep = struct {
+        var_id: VarId,
+        poly: MultiPoly,
+    };
+
+    fn allClausesSatisfied(self: *const NlsatSolver, vals: []const f64, eps: f64) bool {
+        for (self.clauses.items) |cl| {
+            var sat_cl = false;
+            for (cl) |lit| {
+                if (self.evalLitAt(lit, vals, eps)) {
+                    sat_cl = true;
+                    break;
+                }
+            }
+            if (!sat_cl) return false;
+        }
+        return true;
+    }
+
+    fn evalPowerInterval(lo: f64, hi: f64, exp_e: u8) struct { lo: f64, hi: f64 } {
+        if (exp_e == 0) return .{ .lo = 1.0, .hi = 1.0 };
+        if ((exp_e & 1) == 0) {
+            const a = @abs(lo);
+            const b = @abs(hi);
+            const max_mag = @max(a, b);
+            const min_mag = if (lo <= 0.0 and hi >= 0.0) 0.0 else @min(a, b);
+            var plo: f64 = 1.0;
+            var phi: f64 = 1.0;
+            for (0..exp_e) |_| {
+                plo *= min_mag;
+                phi *= max_mag;
+            }
+            return .{ .lo = plo, .hi = phi };
+        }
+        var plo: f64 = 1.0;
+        var phi: f64 = 1.0;
+        for (0..exp_e) |_| {
+            plo *= lo;
+            phi *= hi;
+        }
+        return .{ .lo = @min(plo, phi), .hi = @max(plo, phi) };
+    }
+
+    fn evalPolyInterval(poly: MultiPoly, var_lo: *const [max_vars]f64, var_hi: *const [max_vars]f64) ?struct { lo: f64, hi: f64 } {
+        var sum_lo: f64 = 0.0;
+        var sum_hi: f64 = 0.0;
+        for (poly.terms) |m| {
+            var m_lo: f64 = 1.0;
+            var m_hi: f64 = 1.0;
+            for (0..max_vars) |v| {
+                const e = m.exp[v];
+                if (e == 0) continue;
+                if (std.math.isInf(var_lo[v]) and std.math.isInf(var_hi[v]) and (e & 1) == 1) return null;
+                if ((e & 1) == 0) {
+                    const crosses_zero = var_lo[v] <= 0.0 and var_hi[v] >= 0.0;
+                    const min_mag = if (crosses_zero) 0.0 else @min(@abs(var_lo[v]), @abs(var_hi[v]));
+                    var f_lo: f64 = 1.0;
+                    for (0..e) |_| f_lo *= min_mag;
+                    var f_hi: f64 = std.math.inf(f64);
+                    if (!std.math.isInf(var_lo[v]) and !std.math.isInf(var_hi[v])) {
+                        const max_mag = @max(@abs(var_lo[v]), @abs(var_hi[v]));
+                        f_hi = 1.0;
+                        for (0..e) |_| f_hi *= max_mag;
+                    }
+                    m_lo *= f_lo;
+                    m_hi = if (std.math.isInf(m_hi) or std.math.isInf(f_hi)) std.math.inf(f64) else m_hi * f_hi;
+                } else {
+                    if (std.math.isInf(var_lo[v]) or std.math.isInf(var_hi[v])) return null;
+                    const piv = evalPowerInterval(var_lo[v], var_hi[v], e);
+                    const p1 = m_lo * piv.lo;
+                    const p2 = m_lo * piv.hi;
+                    const p3 = m_hi * piv.lo;
+                    const p4 = m_hi * piv.hi;
+                    m_lo = @min(@min(p1, p2), @min(p3, p4));
+                    m_hi = @max(@max(p1, p2), @max(p3, p4));
+                }
+            }
+            if (m.coeff >= 0.0) {
+                sum_lo = if (std.math.isInf(sum_lo) and sum_lo < 0.0) sum_lo else sum_lo + m.coeff * m_lo;
+                sum_hi = if (std.math.isInf(m_hi)) std.math.inf(f64) else sum_hi + m.coeff * m_hi;
+            } else {
+                sum_lo = if (std.math.isInf(m_hi)) -std.math.inf(f64) else sum_lo + m.coeff * m_hi;
+                sum_hi = if (std.math.isInf(sum_hi) and sum_hi > 0.0) sum_hi else sum_hi + m.coeff * m_lo;
+            }
+        }
+        if (std.math.isNan(sum_lo) or std.math.isNan(sum_hi)) return null;
+        return .{ .lo = sum_lo, .hi = sum_hi };
+    }
+
     pub fn solveWithBudget(self: *NlsatSolver, max_conflicts: u64) Allocator.Error!NlsatResult {
+        if (!self.enable_preprocessing or self.num_vars == 0 or self.atoms.items.len == 0) {
+            return self.solveRawWithBudget(max_conflicts);
+        }
+
+        // Check empty clauses upfront:
+        for (self.clauses.items) |cl| {
+            if (cl.len == 0) return .unsat;
+        }
+
+        const n_atoms = self.atoms.items.len;
+        const work_polys = try self.allocator.alloc(MultiPoly, n_atoms);
+        var built_wp: usize = 0;
+        defer {
+            for (work_polys[0..built_wp]) |*p| p.deinit(self.allocator);
+            self.allocator.free(work_polys);
+        }
+        for (self.atoms.items, 0..) |at, idx| {
+            work_polys[idx] = try at.poly.clone(self.allocator);
+            built_wp = idx + 1;
+        }
+
+        var eliminated: [max_vars]bool = .{false} ** max_vars;
+        var elim_steps: std.ArrayList(ElimStep) = .empty;
+        defer {
+            for (elim_steps.items) |*es| es.poly.deinit(self.allocator);
+            elim_steps.deinit(self.allocator);
+        }
+
+        // Pass 1: Iterative unit-clause linear & bounded-quadratic variable elimination (`c * x_v + r == 0`).
+        var elim_progress = true;
+        while (elim_progress) {
+            elim_progress = false;
+            clause_scan: for (self.clauses.items) |cl| {
+                if (cl.len != 1) continue;
+                const lit = cl[0];
+                const aidx = atomOf(lit);
+                const base_k = self.atoms.items[aidx].kind;
+                const eff_k = if (isNegAtom(lit)) base_k.negate() else base_k;
+                if (eff_k != .eq) continue;
+
+                const poly = work_polys[aidx];
+                if (poly.terms.len == 0) continue;
+
+                // Pick lowest-cost variable occurring linearly with constant coefficient:
+                var best_v: ?VarId = null;
+                var best_deg_rem: u16 = std.math.maxInt(u16);
+                for (0..self.num_vars) |vv| {
+                    const v: VarId = @intCast(vv);
+                    if (eliminated[v]) continue;
+                    if (poly.degreeIn(v) != 1) continue;
+
+                    var c1 = try poly.coeffInVar(self.allocator, v, 1);
+                    defer c1.deinit(self.allocator);
+                    const c_val = c1.constantValue() orelse continue;
+                    if (@abs(c_val) <= 1e-9) continue;
+
+                    var c0 = try poly.coeffInVar(self.allocator, v, 0);
+                    defer c0.deinit(self.allocator);
+                    const rem_deg = c0.maxTotalDegree();
+                    // Allow exact linear (`deg <= 1`) and compact quadratic (`deg == 2`, `<= 8` terms) substitutions!
+                    if (rem_deg > 2 or c0.terms.len > 8) continue;
+                    if (rem_deg < best_deg_rem) {
+                        best_deg_rem = rem_deg;
+                        best_v = v;
+                    }
+                }
+
+                if (best_v) |v| {
+                    var c1 = try poly.coeffInVar(self.allocator, v, 1);
+                    defer c1.deinit(self.allocator);
+                    const c_val = c1.constantValue().?;
+                    var c0 = try poly.coeffInVar(self.allocator, v, 0);
+                    defer c0.deinit(self.allocator);
+
+                    var repl = try c0.scale(self.allocator, -1.0 / c_val);
+                    errdefer repl.deinit(self.allocator);
+
+                    for (0..n_atoms) |i| {
+                        if (work_polys[i].degreeIn(v) > 0) {
+                            const next_p = try work_polys[i].substituteVar(self.allocator, v, repl);
+                            work_polys[i].deinit(self.allocator);
+                            work_polys[i] = next_p;
+                        }
+                    }
+
+                    eliminated[v] = true;
+                    try elim_steps.append(self.allocator, .{ .var_id = v, .poly = repl });
+                    self.stats.eliminated_vars += 1;
+                    elim_progress = true;
+                    break :clause_scan;
+                }
+            }
+        }
+
+        // Pass 2: Unit-clause interval propagation + sum-of-even-powers definiteness contradiction pruning.
+        var var_lo: [max_vars]f64 = .{-std.math.inf(f64)} ** max_vars;
+        var var_hi: [max_vars]f64 = .{std.math.inf(f64)} ** max_vars;
+
+        var bound_pass: usize = 0;
+        while (bound_pass < 3) : (bound_pass += 1) {
+            for (self.clauses.items) |cl| {
+                if (cl.len != 1) continue;
+                const lit = cl[0];
+                const aidx = atomOf(lit);
+                const base_k = self.atoms.items[aidx].kind;
+                const eff_k = if (isNegAtom(lit)) base_k.negate() else base_k;
+                const poly = work_polys[aidx];
+
+                // Univariate linear bound extraction: `a * x_v + b <= 0` / `>= 0` / `== 0`:
+                var single_v: ?VarId = null;
+                var multi_v = false;
+                for (poly.terms) |m| {
+                    for (0..self.num_vars) |vv| {
+                        if (m.exp[vv] > 0) {
+                            const vid: VarId = @intCast(vv);
+                            if (single_v == null) single_v = vid else if (single_v.? != vid) multi_v = true;
+                        }
+                    }
+                }
+                if (!multi_v) {
+                    if (single_v) |sv| {
+                        if (poly.degreeIn(sv) == 1) {
+                            var a_c: f64 = 0.0;
+                            var b_c: f64 = 0.0;
+                            for (poly.terms) |m| {
+                                if (m.exp[sv] == 1) a_c += m.coeff else b_c += m.coeff;
+                            }
+                            if (@abs(a_c) > 1e-12) {
+                                const root = -b_c / a_c;
+                                switch (eff_k) {
+                                    .eq => {
+                                        var_lo[sv] = @max(var_lo[sv], root - 1e-12);
+                                        var_hi[sv] = @min(var_hi[sv], root + 1e-12);
+                                    },
+                                    .le, .lt => {
+                                        if (a_c > 0.0) var_hi[sv] = @min(var_hi[sv], root) else var_lo[sv] = @max(var_lo[sv], root);
+                                    },
+                                    .ge, .gt => {
+                                        if (a_c > 0.0) var_lo[sv] = @max(var_lo[sv], root) else var_hi[sv] = @min(var_hi[sv], root);
+                                    },
+                                    .ne => {},
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Sum-of-even-powers bound extraction (`c_0 + sum c_i x^{2k} <= 0` with all `c_i > 0`):
+                if (eff_k == .le or eff_k == .lt or eff_k == .eq) {
+                    var all_pos_even = poly.terms.len > 0;
+                    var c0_val: f64 = 0.0;
+                    for (poly.terms) |m| {
+                        if (m.totalDegree() == 0) {
+                            c0_val += m.coeff;
+                        } else {
+                            if (m.coeff < 0.0) all_pos_even = false;
+                            for (m.exp) |e| if ((e & 1) != 0) {
+                                all_pos_even = false;
+                            };
+                        }
+                    }
+                    if (all_pos_even) {
+                        if ((eff_k == .lt and c0_val >= 0.0) or ((eff_k == .le or eff_k == .eq) and c0_val > 1e-12)) {
+                            return .unsat;
+                        }
+                        if (c0_val < 0.0) {
+                            for (poly.terms) |m| {
+                                if (m.totalDegree() == 2 and m.coeff > 1e-12) {
+                                    for (0..self.num_vars) |vv| {
+                                        if (m.exp[vv] == 2) {
+                                            const rad = @sqrt((-c0_val) / m.coeff) + 1e-9;
+                                            var_lo[vv] = @max(var_lo[vv], -rad);
+                                            var_hi[vv] = @min(var_hi[vv], rad);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (0..self.num_vars) |vv| {
+                    if (var_lo[vv] > var_hi[vv] + 1e-10) return .unsat;
+                }
+            }
+        }
+
+        // Sound outward interval check on all unit clauses:
+        for (self.clauses.items) |cl| {
+            if (cl.len != 1) continue;
+            const lit = cl[0];
+            const aidx = atomOf(lit);
+            const base_k = self.atoms.items[aidx].kind;
+            const eff_k = if (isNegAtom(lit)) base_k.negate() else base_k;
+            if (evalPolyInterval(work_polys[aidx], &var_lo, &var_hi)) |iv| {
+                const margin: f64 = 1e-9 * (1.0 + @max(@abs(iv.lo), @abs(iv.hi)));
+                switch (eff_k) {
+                    .lt => if (iv.lo >= margin) return .unsat,
+                    .le => if (iv.lo > margin) return .unsat,
+                    .gt => if (iv.hi <= -margin) return .unsat,
+                    .ge => if (iv.hi < -margin) return .unsat,
+                    .eq => if (iv.lo > margin or iv.hi < -margin) return .unsat,
+                    .ne => if (@abs(iv.lo) == 0.0 and @abs(iv.hi) == 0.0 and work_polys[aidx].terms.len == 0) return .unsat,
+                }
+            }
+        }
+
+        // Pass 3: Even-power quadratic symmetry reduction (`x_v^{2k} -> u_v^k` with `u_v >= 0`).
+        var even_reduced: [max_vars]bool = .{false} ** max_vars;
+        for (0..self.num_vars) |vv| {
+            const v: VarId = @intCast(vv);
+            if (eliminated[v]) continue;
+            var has_pos_deg = false;
+            var all_even = true;
+            for (0..n_atoms) |i| {
+                for (work_polys[i].terms) |m| {
+                    const e = m.exp[v];
+                    if (e > 0) {
+                        has_pos_deg = true;
+                        if ((e & 1) != 0) {
+                            all_even = false;
+                            break;
+                        }
+                    }
+                }
+                if (!all_even) break;
+            }
+            if (has_pos_deg and all_even) {
+                for (0..n_atoms) |i| {
+                    if (work_polys[i].degreeIn(v) > 0) {
+                        const hp = try work_polys[i].halveVarExponent(self.allocator, v);
+                        work_polys[i].deinit(self.allocator);
+                        work_polys[i] = hp;
+                    }
+                }
+                even_reduced[v] = true;
+                self.stats.even_reduced_vars += 1;
+            }
+        }
+
+        // Pass 4: Active variable compaction + Brown/McCallum degree-aware variable ordering.
+        // In `solveRawWithBudget`, `stage = num_vars - 1` is eliminated FIRST by `projectMcCallum`,
+        // while `stage = 0` is instantiated first as a concrete real number.
+        // Ordering variables from highest `(max_deg, sum_total_deg, term_occ)` at `0` down to
+        // lowest `(max_deg, sum_total_deg, term_occ)` at `active_cnt - 1` minimizes resultant blowup!
+        var active_vars: [max_vars]VarId = .{0} ** max_vars;
+        var max_deg_v: [max_vars]usize = .{0} ** max_vars;
+        var sum_tdeg_v: [max_vars]usize = .{0} ** max_vars;
+        var occ_v: [max_vars]usize = .{0} ** max_vars;
+
+        for (0..n_atoms) |i| {
+            for (work_polys[i].terms) |m| {
+                const td: usize = m.totalDegree();
+                for (0..self.num_vars) |vv| {
+                    const e = m.exp[vv];
+                    if (e > 0) {
+                        if (e > max_deg_v[vv]) max_deg_v[vv] = e;
+                        sum_tdeg_v[vv] += td;
+                        occ_v[vv] += 1;
+                    }
+                }
+            }
+        }
+
+        var active_cnt: u8 = 0;
+        for (0..self.num_vars) |vv| {
+            const v: VarId = @intCast(vv);
+            if (!eliminated[v] and (max_deg_v[vv] > 0 or even_reduced[vv])) {
+                active_vars[active_cnt] = v;
+                active_cnt += 1;
+            }
+        }
+
+        // Insertion sort `active_vars[0..active_cnt]` descending by Brown projection cost:
+        var si: usize = 1;
+        while (si < active_cnt) : (si += 1) {
+            const cur = active_vars[si];
+            var sj: usize = si;
+            while (sj > 0) {
+                const prev = active_vars[sj - 1];
+                const cur_heavier = if (max_deg_v[cur] != max_deg_v[prev])
+                    max_deg_v[cur] > max_deg_v[prev]
+                else if (sum_tdeg_v[cur] != sum_tdeg_v[prev])
+                    sum_tdeg_v[cur] > sum_tdeg_v[prev]
+                else
+                    occ_v[cur] > occ_v[prev];
+                if (!cur_heavier) break;
+                active_vars[sj] = prev;
+                sj -= 1;
+            }
+            active_vars[sj] = cur;
+        }
+
+        var old_to_new: [max_vars]u8 = .{0} ** max_vars;
+        for (0..active_cnt) |nidx| {
+            old_to_new[active_vars[nidx]] = @intCast(nidx);
+        }
+
+        var sub = NlsatSolver.init(self.allocator);
+        sub.enable_preprocessing = false;
+        sub.num_vars = active_cnt;
+        defer sub.deinit();
+
+        const atom_map = try self.allocator.alloc(AtomId, n_atoms);
+        defer self.allocator.free(atom_map);
+        for (0..n_atoms) |i| {
+            var perm_p = try work_polys[i].permuteVars(self.allocator, &old_to_new);
+            defer perm_p.deinit(self.allocator);
+            atom_map[i] = try sub.addAtom(perm_p, self.atoms.items[i].kind);
+        }
+
+        var tmp_lits: std.ArrayList(AtomLit) = .empty;
+        defer tmp_lits.deinit(self.allocator);
+        for (self.clauses.items) |cl| {
+            tmp_lits.clearRetainingCapacity();
+            for (cl) |lit| {
+                const mapped_aid = atom_map[atomOf(lit)];
+                try tmp_lits.append(self.allocator, if (isNegAtom(lit)) negAtom(mapped_aid) else posAtom(mapped_aid));
+            }
+            try sub.addClause(tmp_lits.items);
+        }
+
+        // Enforce `u_v >= 0` (`-u_v <= 0`) for every even-power reduced variable:
+        for (0..active_cnt) |nidx| {
+            const ov = active_vars[nidx];
+            if (even_reduced[ov]) {
+                var vp = try MultiPoly.variable(self.allocator, @intCast(nidx));
+                defer vp.deinit(self.allocator);
+                var neg_vp = try vp.neg(self.allocator);
+                defer neg_vp.deinit(self.allocator);
+                const ge0_aid = try sub.addAtom(neg_vp, .le);
+                try sub.addClause(&.{posAtom(ge0_aid)});
+            }
+        }
+
+        const sub_res = try sub.solveRawWithBudget(max_conflicts);
+        self.stats.stages_entered += sub.stats.stages_entered;
+        self.stats.cad_conflicts += sub.stats.cad_conflicts;
+        self.stats.learned_clauses += sub.stats.learned_clauses;
+        self.stats.projected_polys += sub.stats.projected_polys;
+
+        switch (sub_res) {
+            .unsat => return .unsat,
+            .unknown => return .unknown,
+            .sat => |sub_vals| {
+                defer self.allocator.free(sub_vals);
+                const full_vals = try self.allocator.alloc(f64, self.num_vars);
+                errdefer self.allocator.free(full_vals);
+                @memset(full_vals, 0.0);
+
+                for (0..active_cnt) |nidx| {
+                    const ov = active_vars[nidx];
+                    const raw_v = sub_vals[nidx];
+                    full_vals[ov] = if (even_reduced[ov]) @sqrt(@max(0.0, raw_v)) else raw_v;
+                }
+
+                var es_idx = elim_steps.items.len;
+                while (es_idx > 0) {
+                    es_idx -= 1;
+                    const step = elim_steps.items[es_idx];
+                    full_vals[step.var_id] = step.poly.evalFull(full_vals);
+                }
+
+                self.polishModel(full_vals);
+                if (self.allClausesSatisfied(full_vals, 1e-6)) {
+                    return .{ .sat = full_vals };
+                }
+                self.allocator.free(full_vals);
+                return self.solveRawWithBudget(max_conflicts);
+            },
+        }
+    }
+
+    pub fn solveRawWithBudget(self: *NlsatSolver, max_conflicts: u64) Allocator.Error!NlsatResult {
         // Check pure constant clauses at stage 0 first:
         for (self.clauses.items) |cl| {
             if (cl.len == 0) return .unsat;
@@ -1142,6 +1689,106 @@ pub const NlsatSolver = struct {
 
         if (self.num_vars == 0) {
             return .{ .sat = try self.allocator.alloc(f64, 0) };
+        }
+
+        // Fast Stage-0 Sum-of-Squares (SOS) & Non-Negative Orthant Cone Definiteness Refutation:
+        // Detects unit bounds `x_v >= 0` (both user-asserted and from even-power substitution) and
+        // immediately refutes clauses whose polynomial literals are sign-definite outside the required cone!
+        {
+            var nonneg_var = [_]bool{false} ** max_vars;
+            for (self.clauses.items) |cl| {
+                if (cl.len != 1) continue;
+                const lit = cl[0];
+                const atom = self.atoms.items[atomOf(lit)];
+                if (atom.poly.terms.len != 1) continue;
+                const m = atom.poly.terms[0];
+                var single_v: ?u8 = null;
+                var total_deg: u16 = 0;
+                for (0..self.num_vars) |v| {
+                    if (m.exp[v] != 0) {
+                        if (single_v != null) {
+                            single_v = null;
+                            total_deg = 99;
+                            break;
+                        }
+                        single_v = @intCast(v);
+                        total_deg = m.exp[v];
+                    }
+                }
+                if (single_v != null and total_deg == 1) {
+                    const neg = isNegAtom(lit);
+                    const eff_ge = (!neg and (atom.kind == .ge or atom.kind == .gt)) or
+                        (neg and (atom.kind == .lt or atom.kind == .le));
+                    const eff_le = (!neg and (atom.kind == .le or atom.kind == .lt)) or
+                        (neg and (atom.kind == .gt or atom.kind == .ge));
+                    if ((m.coeff > 0.0 and eff_ge) or (m.coeff < 0.0 and eff_le)) {
+                        nonneg_var[single_v.?] = true;
+                    }
+                }
+            }
+
+            for (self.clauses.items) |cl| {
+                var any_possible = false;
+                for (cl) |lit| {
+                    const atom = self.atoms.items[atomOf(lit)];
+                    var const_c: f64 = 0.0;
+                    var all_ge = true;
+                    var all_le = true;
+                    for (atom.poly.terms) |m| {
+                        var is_const = true;
+                        var odd_nonneg = true;
+                        for (0..self.num_vars) |v| {
+                            if (m.exp[v] != 0) {
+                                is_const = false;
+                                if ((m.exp[v] & 1) == 1 and !nonneg_var[v]) {
+                                    odd_nonneg = false;
+                                }
+                            }
+                        }
+                        if (is_const) {
+                            const_c += m.coeff;
+                        } else if (!odd_nonneg) {
+                            all_ge = false;
+                            all_le = false;
+                            break;
+                        } else if (m.coeff > 0.0) {
+                            all_le = false;
+                        } else if (m.coeff < 0.0) {
+                            all_ge = false;
+                        }
+                    }
+
+                    const neg = isNegAtom(lit);
+                    var impossible = false;
+                    if (all_ge) {
+                        // `poly(x) >= const_c` everywhere on the feasible orthant:
+                        impossible = switch (atom.kind) {
+                            .lt => if (!neg) const_c >= -1e-14 else false,
+                            .le => if (!neg) const_c > 1e-12 else false,
+                            .eq => if (!neg) const_c > 1e-12 else false,
+                            .ge => if (neg) const_c >= -1e-14 else false,
+                            .gt => if (neg) const_c > 1e-12 else false,
+                            .ne => false,
+                        };
+                    }
+                    if (!impossible and all_le) {
+                        // `poly(x) <= const_c` everywhere on the feasible orthant:
+                        impossible = switch (atom.kind) {
+                            .gt => if (!neg) const_c <= 1e-14 else false,
+                            .ge => if (!neg) const_c < -1e-12 else false,
+                            .eq => if (!neg) const_c < -1e-12 else false,
+                            .le => if (neg) const_c <= 1e-14 else false,
+                            .lt => if (neg) const_c < -1e-12 else false,
+                            .ne => false,
+                        };
+                    }
+                    if (!impossible) {
+                        any_possible = true;
+                        break;
+                    }
+                }
+                if (!any_possible) return .unsat;
+            }
         }
 
         const vals = try self.allocator.alloc(f64, self.num_vars);

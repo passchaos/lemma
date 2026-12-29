@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.2.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.3.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -24,7 +24,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.2.0";
+pub const version_cstr: [:0]const u8 = "1.3.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -163,6 +163,7 @@ pub export fn lemma_set_threads(ctx_opt: ?*LemmaContext, threads: u32) c_int {
 pub export fn lemma_set_bv_word_prop(ctx_opt: ?*LemmaContext, enable: c_int) c_int {
     const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
     ctx.runner.opt_bv_word_prop = enable != 0;
+    ctx.runner.opt_bv_word_prop_explicit = true;
     return LEMMA_OK;
 }
 
@@ -481,6 +482,43 @@ pub export fn lemma_emit_proof(
     return LEMMA_OK;
 }
 
+pub export fn lemma_get_unsat_core(ctx_opt: ?*LemmaContext) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    if (ctx.runner.lastResult() != .unsat) {
+        ctx.setError(LEMMA_ERR_PROOF_INVALID, "NoUnsatCoreAvailable");
+        return null;
+    }
+    ctx.clearError();
+    const core_str = ctx.runner.getUnsatCoreToString(ctx.allocator) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return null;
+    };
+    defer ctx.allocator.free(core_str);
+
+    ctx.output_buf.clearRetainingCapacity();
+    ctx.output_buf.ensureTotalCapacity(ctx.allocator, core_str.len + 1) catch {
+        ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+        return null;
+    };
+    ctx.output_buf.appendSliceAssumeCapacity(core_str);
+    ctx.output_buf.appendAssumeCapacity(0);
+    return @ptrCast(ctx.output_buf.items[0..core_str.len :0].ptr);
+}
+
+pub export fn lemma_get_proof_alethe(ctx_opt: ?*LemmaContext, out_len_opt: ?*usize) ?[*:0]const u8 {
+    const ctx = ctx_opt orelse return null;
+    var raw_ptr: [*]const u8 = undefined;
+    var raw_len: usize = 0;
+    const rc = lemma_emit_proof(ctx, LEMMA_PROOF_ALETHE, &raw_ptr, &raw_len);
+    if (rc != LEMMA_OK) return null;
+    if (out_len_opt) |ol| ol.* = raw_len;
+    return @ptrCast(ctx.proof_buf.items[0..raw_len :0].ptr);
+}
+
 pub export fn lemma_check_proof(proof_bytes: ?[*]const u8, proof_len: usize) c_int {
+    return checkProofWithAllocator(std.heap.smp_allocator, proof_bytes, proof_len);
+}
+
+pub export fn lemma_verify_proof_buffer(proof_bytes: ?[*]const u8, proof_len: usize) c_int {
     return checkProofWithAllocator(std.heap.smp_allocator, proof_bytes, proof_len);
 }

@@ -327,6 +327,45 @@ pub const BvAbsVal = struct {
         return r.normalize();
     }
 
+    pub const NatBridgeBounds = struct {
+        lo: i128,
+        hi: i128,
+        /// Exact power-of-two low-bit modulus `2^k` (`k <= 62`, or `0` if bit 0 is unknown).
+        low_mod: i128,
+        /// Exact remainder `0 <= low_rem < low_mod`.
+        low_rem: i128,
+    };
+
+    /// Extracts exact unsigned integer interval `[lo, hi]` and low-bit power-of-two congruence
+    /// `low_mod | (nat - low_rem)` for bridging `BvPropSolver` into `LiaSolver` (`width <= 127`).
+    pub fn toNatBridgeBounds(self: BvAbsVal) ?NatBridgeBounds {
+        if (self.empty or self.width > 127) return null;
+        const max_i128_u: u128 = @intCast(std.math.maxInt(i128));
+        if (self.umin > max_i128_u) return null;
+        const lo_i: i128 = @intCast(self.umin);
+        const hi_i: i128 = @intCast(@min(self.umax, max_i128_u));
+        const known_mask = (self.known_zero | self.known_one) & widthMask128(self.width);
+        const k_low: u8 = @min(@as(u8, @intCast(@ctz(~known_mask))), @min(self.width, @as(u8, 62)));
+        if (k_low == 0) {
+            return .{ .lo = lo_i, .hi = hi_i, .low_mod = 0, .low_rem = 0 };
+        }
+        const mod_i: i128 = @as(i128, 1) << @intCast(k_low);
+        const rem_mask: u128 = (@as(u128, 1) << @intCast(k_low)) - 1;
+        const rem_i: i128 = @intCast(self.known_one & rem_mask);
+        return .{ .lo = lo_i, .hi = hi_i, .low_mod = mod_i, .low_rem = rem_i };
+    }
+
+    /// Converts integer bounds `[lo_in, hi_in]` on `bv2nat(x)` into an unsigned `BvAbsVal` refinement.
+    pub fn fromNatBounds(width: u8, lo_in: i128, hi_in: i128) BvAbsVal {
+        if (width == 0 or width > 128 or lo_in > hi_in or hi_in < 0) return bottom(width);
+        const m = widthMask128(width);
+        const lo_u: u128 = if (lo_in <= 0) 0 else @intCast(lo_in);
+        if (lo_u > m) return bottom(width);
+        const hi_u: u128 = @min(m, @as(u128, @intCast(hi_in)));
+        if (lo_u > hi_u) return bottom(width);
+        return fromUnsignedRange(width, lo_u, hi_u);
+    }
+
     pub fn isEmpty(self: BvAbsVal) bool {
         return self.empty;
     }

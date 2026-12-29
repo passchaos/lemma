@@ -90,6 +90,14 @@ pub const SharedBvPropTerm = struct {
     node: BvPropNodeId,
 };
 
+/// Word-level `QF_BV` <-> `QF_LIA` cross-theory bridge item (`lia_var == bv2nat(bv_node)`).
+pub const BvPropLiaBridge = struct {
+    bv_node: BvPropNodeId,
+    width: u8,
+    lia_var: u32,
+    src_lia_var: ?u32 = null,
+};
+
 /// Combined CDCL(T) + Nelson-Oppen SMT Solver supporting:
 /// - Pure propositional SAT (`src/sat.zig`)
 /// - `QF_UF`: Incremental EUF congruence closure + O(log N) LCA explanations (`src/euf.zig`)
@@ -129,11 +137,14 @@ pub const SmtSolver = struct {
     euf_to_bv_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     bv_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
-    // Incremental `1..128`-bit word-level `BvPropSolver` atoms & `QF_ABV` shared terms
+    // Incremental `1..128`-bit word-level `BvPropSolver` atoms, `QF_ABV` shared terms & `bv2nat`/`int2bv` LIA bridge
     bv_prop_atoms: std.ArrayList(BvPropAtom) = .empty,
     shared_bv_prop_terms: std.ArrayList(SharedBvPropTerm) = .empty,
     euf_to_bv_prop_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     bv_prop_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    bv_lia_bridges: std.ArrayList(BvPropLiaBridge) = .empty,
+    bv2nat_cache: std.AutoHashMapUnmanaged(BvPropNodeId, u32) = .empty,
+    int2bv_cache: std.AutoHashMapUnmanaged(u64, BvPropNodeId) = .empty,
     last_bv_prop_model: ?[]u128 = null,
     bv_prop_incomplete: bool = false,
 
@@ -208,6 +219,9 @@ pub const SmtSolver = struct {
         self.shared_bv_prop_terms.deinit(self.allocator);
         self.euf_to_bv_prop_idx.deinit(self.allocator);
         self.bv_prop_eq_linked.deinit(self.allocator);
+        self.bv_lia_bridges.deinit(self.allocator);
+        self.bv2nat_cache.deinit(self.allocator);
+        self.int2bv_cache.deinit(self.allocator);
         for (self.smt_steps.items) |*st| st.deinit(self.allocator);
         self.smt_steps.deinit(self.allocator);
         self.theory_conflict_buf.deinit(self.allocator);
@@ -597,6 +611,10 @@ pub const SmtSolver = struct {
             return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
         }
         defer self.backtrackToRoot();
+        if ((try self.sat.propagate()) != null) {
+            self.sat.unsat_at_root = true;
+            return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+        }
         if (self.sat.scope_lits.items.len > 0) {
             try self.sat.trail_lim.append(self.allocator, @intCast(self.sat.trail.items.len));
             for (self.sat.scope_lits.items) |act_lit| {
@@ -620,10 +638,170 @@ pub const SmtSolver = struct {
                 self.bv_prop.assertTrue(wa.neg_prop_node) catch |err| return mapBvPropErr(err);
             }
         }
+        // Also propagate active unit LIA bounds across any `bv2nat` / `(_ int2bv w)` bridges!
+        if (self.bv_lia_bridges.items.len > 0) {
+            for (self.bv_lia_bridges.items) |br| {
+                var lo_b: i128 = 0;
+                var hi_b: i128 = if (br.width <= 126) (@as(i128, 1) << @intCast(br.width)) - 1 else std.math.maxInt(i128);
+                for (self.lia_atoms.items) |at| {
+                    if (at.terms.len != 1 or at.terms[0].var_id != br.lia_var) continue;
+                    const av = self.sat.litVal(sat.posLit(at.sat_var));
+                    if (av == .unassigned) continue;
+                    const neg = (av == .false_);
+                    const c_eff: i128 = if (!neg) at.terms[0].coeff else (expr.checkedSub(0, at.terms[0].coeff) orelse continue);
+                    const rhs_eff: i128 = if (!neg)
+                        at.rhs
+                    else
+                        (expr.checkedSub(expr.checkedSub(0, at.rhs) orelse continue, 1) orelse continue);
+                    if (c_eff > 0) {
+                        if (expr.floorDiv(rhs_eff, c_eff)) |ub| hi_b = @min(hi_b, ub);
+                    } else if (c_eff < 0) {
+                        const abs_c = expr.checkedSub(0, c_eff) orelse continue;
+                        if (expr.floorDiv(rhs_eff, abs_c)) |neg_lb| {
+                            if (expr.checkedSub(0, neg_lb)) |lb| lo_b = @max(lo_b, lb);
+                        }
+                    }
+                }
+                if (br.src_lia_var) |src_v| {
+                    if (br.width <= 126) {
+                        var src_lo: ?i128 = null;
+                        var src_hi: ?i128 = null;
+                        for (self.lia_atoms.items) |at| {
+                            if (at.terms.len != 1 or at.terms[0].var_id != src_v) continue;
+                            const av = self.sat.litVal(sat.posLit(at.sat_var));
+                            if (av == .unassigned) continue;
+                            const neg = (av == .false_);
+                            const c_eff: i128 = if (!neg) at.terms[0].coeff else (expr.checkedSub(0, at.terms[0].coeff) orelse continue);
+                            const rhs_eff: i128 = if (!neg)
+                                at.rhs
+                            else
+                                (expr.checkedSub(expr.checkedSub(0, at.rhs) orelse continue, 1) orelse continue);
+                            if (c_eff > 0) {
+                                if (expr.floorDiv(rhs_eff, c_eff)) |ub| src_hi = if (src_hi) |cur| @min(cur, ub) else ub;
+                            } else if (c_eff < 0) {
+                                const abs_c = expr.checkedSub(0, c_eff) orelse continue;
+                                if (expr.floorDiv(rhs_eff, abs_c)) |neg_lb| {
+                                    if (expr.checkedSub(0, neg_lb)) |lb| src_lo = if (src_lo) |cur| @max(cur, lb) else lb;
+                                }
+                            }
+                        }
+                        if (src_lo != null and src_hi != null) {
+                            const sl = src_lo.?;
+                            const sh = src_hi.?;
+                            if (sl > sh) return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+                            const modulus: i128 = @as(i128, 1) << @intCast(br.width);
+                            const q_lo = expr.floorDiv(sl, modulus) orelse 0;
+                            const q_hi = expr.floorDiv(sh, modulus) orelse 1;
+                            if (q_lo == q_hi) {
+                                const rem_lo = expr.floorMod(sl, modulus) orelse 0;
+                                const rem_hi = expr.floorMod(sh, modulus) orelse (modulus - 1);
+                                lo_b = @max(lo_b, rem_lo);
+                                hi_b = @min(hi_b, rem_hi);
+                            }
+                        }
+                    }
+                }
+                if (lo_b > hi_b) return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+                const nat_dom = BvAbsVal.fromNatBounds(br.width, lo_b, hi_b);
+                if (!(self.bv_prop.assumeAbsVal(br.bv_node, nat_dom) catch |err| return mapBvPropErr(err))) {
+                    return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
+                }
+            }
+        }
         if (!(self.bv_prop.propagateFixpoint(24) catch |err| return mapBvPropErr(err))) {
             return BvAbsVal.bottom(self.bv_prop.widthOf(node_id));
         }
         return self.bv_prop.getAbsVal(node_id);
+    }
+
+    /// Word-level `bv2nat` (`1..127`-bit): bridges `bv_node` in `BvPropSolver` to an exact `LiaSolver`
+    /// variable `r_var` (`0 <= r_var < 2^width`) without bit-blasting!
+    pub fn mkBvProp2Nat(self: *SmtSolver, bv_node: BvPropNodeId) Error!u32 {
+        const w = self.bv_prop.widthOf(bv_node);
+        if (w == 0 or w > 127) return error.InvalidConstraint;
+        if (self.bv2nat_cache.get(bv_node)) |existing| return existing;
+
+        self.backtrackToRoot();
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        if (self.bv_prop.nodes.items[bv_node].op == .const_) {
+            const raw = self.bv_prop.nodes.items[bv_node].imm & bv_prop_mod.widthMask128(w);
+            if (raw > @as(u128, @intCast(std.math.maxInt(i128)))) return error.Overflow;
+            const cval: i128 = @intCast(raw);
+            try self.bv2nat_cache.ensureUnusedCapacity(self.allocator, 1);
+            const lv = try self.newIntVar();
+            const eq_lit = try self.mkLiaEq(&.{.{ .var_id = lv, .coeff = 1 }}, cval);
+            try self.assertLit(eq_lit);
+            self.bv2nat_cache.putAssumeCapacity(bv_node, lv);
+            return lv;
+        }
+
+        try self.bv_lia_bridges.ensureUnusedCapacity(self.allocator, 1);
+        try self.bv2nat_cache.ensureUnusedCapacity(self.allocator, 1);
+        try self.int2bv_cache.ensureUnusedCapacity(self.allocator, 1);
+
+        const r_var = try self.newIntVar();
+        const ge0 = try self.mkLiaGe(&.{.{ .var_id = r_var, .coeff = 1 }}, 0);
+        try self.assertLit(ge0);
+        if (w <= 126) {
+            const max_u: i128 = (@as(i128, 1) << @intCast(w)) - 1;
+            const le_max = try self.mkLiaLe(&.{.{ .var_id = r_var, .coeff = 1 }}, max_u);
+            try self.assertLit(le_max);
+        }
+
+        self.bv_lia_bridges.appendAssumeCapacity(.{ .bv_node = bv_node, .width = w, .lia_var = r_var });
+        self.bv2nat_cache.putAssumeCapacity(bv_node, r_var);
+        if (w <= 126) {
+            const key: u64 = (@as(u64, r_var) << 8) | w;
+            if (!self.int2bv_cache.contains(key)) {
+                self.int2bv_cache.putAssumeCapacity(key, bv_node);
+            }
+        }
+        return r_var;
+    }
+
+    /// Word-level `(_ int2bv width)` (`1..126`-bit): bridges an integer `lia_var` in `LiaSolver`
+    /// (`lia_var == 2^width * q_var + r_var`, `0 <= r_var < 2^width`) to a `BvPropSolver` node without bit-blasting!
+    pub fn mkInt2BvProp(self: *SmtSolver, width: u8, lia_var: u32) Error!BvPropNodeId {
+        if (width == 0 or width > 126) return error.InvalidConstraint;
+        const key: u64 = (@as(u64, lia_var) << 8) | width;
+        if (self.int2bv_cache.get(key)) |existing| return existing;
+
+        self.backtrackToRoot();
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+
+        try self.bv_lia_bridges.ensureUnusedCapacity(self.allocator, 1);
+        try self.bv2nat_cache.ensureUnusedCapacity(self.allocator, 1);
+        try self.int2bv_cache.ensureUnusedCapacity(self.allocator, 2);
+
+        const bv_node = self.bv_prop.bvVar(width) catch |err| return mapBvPropErr(err);
+        const r_var = try self.newIntVar();
+        const q_var = try self.newIntVar();
+        const modulus: i128 = @as(i128, 1) << @intCast(width);
+
+        const ge0 = try self.mkLiaGe(&.{.{ .var_id = r_var, .coeff = 1 }}, 0);
+        try self.assertLit(ge0);
+        const le_max = try self.mkLiaLe(&.{.{ .var_id = r_var, .coeff = 1 }}, modulus - 1);
+        try self.assertLit(le_max);
+        const mod_eq = try self.mkLiaEq(&.{
+            .{ .var_id = lia_var, .coeff = 1 },
+            .{ .var_id = q_var, .coeff = -modulus },
+            .{ .var_id = r_var, .coeff = -1 },
+        }, 0);
+        try self.assertLit(mod_eq);
+
+        self.bv_lia_bridges.appendAssumeCapacity(.{ .bv_node = bv_node, .width = width, .lia_var = r_var, .src_lia_var = lia_var });
+        self.int2bv_cache.putAssumeCapacity(key, bv_node);
+        const r_key: u64 = (@as(u64, r_var) << 8) | width;
+        if (!self.int2bv_cache.contains(r_key)) {
+            self.int2bv_cache.putAssumeCapacity(r_key, bv_node);
+        }
+        self.bv2nat_cache.putAssumeCapacity(bv_node, r_var);
+        return bv_node;
     }
 
     pub fn mkConstArray(self: *SmtSolver, sort_id: ArraySortId, default_val: TermId) Error!TermId {
@@ -1063,7 +1241,6 @@ pub const SmtSolver = struct {
                 .delete => |l| try self.smt_steps.append(self.allocator, .{ .rup_del = l }),
             };
             self.sat.rup_steps.clearRetainingCapacity();
-            self.sat.lock_orig_clauses = true;
             self.sat.proof_step_sink = &self.smt_steps;
         }
         defer if (self.enable_proof_log) {
@@ -1081,6 +1258,103 @@ pub const SmtSolver = struct {
         };
         if (res == .sat and (self.mbqi_incomplete or self.bv_prop_incomplete)) return .unknown;
         return res;
+    }
+
+    /// Computes a strictly 1-minimal (MUS) unsat core of `assumptions` via backward-cone
+    /// CDCL `unsatCore()` pruning followed by Junker's divide-and-conquer QuickXplain (`O(k log(n/k))`).
+    /// Caller owns the returned slice (`allocator.free`).
+    pub fn minimizeAssumptionsQuickXplain(self: *SmtSolver, assumptions: []const sat.Lit) Error![]sat.Lit {
+        if (assumptions.len == 0) return self.allocator.alloc(sat.Lit, 0);
+
+        // Check if root/scopes are already UNSAT with zero extra assumptions:
+        if ((try self.checkSatWithAssumptions(&.{})) == .unsat) {
+            return self.allocator.alloc(sat.Lit, 0);
+        }
+
+        // Initial solve + backward-cone `sat.unsatCore()` filter + deduplication:
+        if ((try self.checkSatWithAssumptions(assumptions)) != .unsat) {
+            return self.allocator.dupe(sat.Lit, assumptions);
+        }
+        var cands: std.ArrayList(sat.Lit) = .empty;
+        defer cands.deinit(self.allocator);
+        {
+            const raw_core = self.sat.unsatCore();
+            for (assumptions) |al| {
+                var in_raw = (raw_core.len == 0);
+                for (raw_core) |cl| if (cl == al) {
+                    in_raw = true;
+                    break;
+                };
+                if (!in_raw) continue;
+                var dup = false;
+                for (cands.items) |prev| if (prev == al) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) try cands.append(self.allocator, al);
+            }
+        }
+        if (cands.items.len <= 1) {
+            return cands.toOwnedSlice(self.allocator);
+        }
+
+        var bg: std.ArrayList(sat.Lit) = .empty;
+        defer bg.deinit(self.allocator);
+        var out_core: std.ArrayList(sat.Lit) = .empty;
+        errdefer out_core.deinit(self.allocator);
+        try self.quickXplainRec(&bg, cands.items, &out_core);
+        return out_core.toOwnedSlice(self.allocator);
+    }
+
+    fn quickXplainRec(
+        self: *SmtSolver,
+        bg: *std.ArrayList(sat.Lit),
+        cands: []const sat.Lit,
+        out_core: *std.ArrayList(sat.Lit),
+    ) Error!void {
+        if (cands.len == 0) return;
+        if (cands.len == 1) {
+            try out_core.append(self.allocator, cands[0]);
+            return;
+        }
+        const mid = cands.len / 2;
+        const c1 = cands[0..mid];
+        const c2 = cands[mid..];
+
+        const bg_mark = bg.items.len;
+        defer bg.shrinkRetainingCapacity(bg_mark);
+        try bg.appendSlice(self.allocator, c1);
+
+        if ((try self.checkSatWithAssumptions(bg.items)) == .unsat) {
+            // `bg U c1` is already UNSAT -> `c2` is completely redundant!
+            // Narrow `c1` further by intersecting with `sat.unsatCore()`:
+            var narrowed: std.ArrayList(sat.Lit) = .empty;
+            defer narrowed.deinit(self.allocator);
+            const rc = self.sat.unsatCore();
+            for (c1) |l| {
+                var hit = (rc.len == 0);
+                for (rc) |cl| if (cl == l) {
+                    hit = true;
+                    break;
+                };
+                if (hit) try narrowed.append(self.allocator, l);
+            }
+            bg.shrinkRetainingCapacity(bg_mark);
+            return self.quickXplainRec(bg, narrowed.items, out_core);
+        }
+
+        // `bg U c1` is SAT: find `delta2 = QX(bg U c1, c2)`.
+        var delta2: std.ArrayList(sat.Lit) = .empty;
+        defer delta2.deinit(self.allocator);
+        try self.quickXplainRec(bg, c2, &delta2);
+
+        // Reset `bg` to `bg_mark`, push `delta2`, and check if `bg U delta2` is already UNSAT!
+        bg.shrinkRetainingCapacity(bg_mark);
+        try bg.appendSlice(self.allocator, delta2.items);
+        if ((try self.checkSatWithAssumptions(bg.items)) != .unsat) {
+            try self.quickXplainRec(bg, c1, out_core);
+        }
+        try out_core.appendSlice(self.allocator, delta2.items);
     }
 
     pub fn getBoolValue(self: *const SmtSolver, lit: sat.Lit) bool {
@@ -2092,6 +2366,11 @@ pub const SmtSolver = struct {
                                     try self.theory_conflict_buf.append(self.allocator, sat.neg(al));
                                 }
                             }
+                            if (self.enable_proof_log and sat_solver.scope_lits.items.len == 0) {
+                                const ccopy = try self.allocator.dupe(sat.Lit, self.theory_conflict_buf.items);
+                                errdefer self.allocator.free(ccopy);
+                                try sat_solver.orig_clauses_log.append(self.allocator, ccopy);
+                            }
                             return .{ .conflict = self.theory_conflict_buf.items };
                         },
                     }
@@ -2137,11 +2416,14 @@ pub const SmtSolver = struct {
             }
         }
 
-        if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0 and !self.strings.hasStrings()) {
+        if (self.lia_trail.items.len == 0 and self.shared_int_terms.items.len == 0 and
+            self.bv_lia_bridges.items.len == 0 and !self.strings.hasStrings())
+        {
             return self.runMbqiFinalCheck(sat_solver);
         }
 
-        // Build LIA system: active LIA assertions + all EUF-entailed equalities between shared Int terms.
+        // Build LIA system: active LIA assertions + all EUF-entailed equalities between shared Int terms
+        // + bidirectional word-level `BvPropSolver` <-> `LiaSolver` (`bv2nat` / `int2bv`) reduced-product bounds!
         const SharedEqInfo = struct { a: TermId, b: TermId, base_cidx: u32 };
         var shared_eqs: std.ArrayList(SharedEqInfo) = .empty;
         defer shared_eqs.deinit(self.allocator);
@@ -2177,19 +2459,176 @@ pub const SmtSolver = struct {
             }
         }
 
+        const n_bridges = self.bv_lia_bridges.items.len;
+        const pure_lia_base: u32 = @intCast(solver.ineqs.items.len);
+
+        var bv_active_nodes: std.ArrayList(BvPropNodeId) = .empty;
+        defer bv_active_nodes.deinit(self.allocator);
+        var bv_active_lits: std.ArrayList(sat.Lit) = .empty;
+        defer bv_active_lits.deinit(self.allocator);
+        var bridge_lia_lits: std.ArrayList(sat.Lit) = .empty;
+        defer bridge_lia_lits.deinit(self.allocator);
+
+        var bridge_lia_lo: []i128 = &.{};
+        defer if (bridge_lia_lo.len > 0) self.allocator.free(bridge_lia_lo);
+        var bridge_lia_hi: []i128 = &.{};
+        defer if (bridge_lia_hi.len > 0) self.allocator.free(bridge_lia_hi);
+        var bridge_abs: []BvAbsVal = &.{};
+        defer if (bridge_abs.len > 0) self.allocator.free(bridge_abs);
+
+        if (n_bridges > 0) {
+            bridge_lia_lo = try self.allocator.alloc(i128, n_bridges);
+            bridge_lia_hi = try self.allocator.alloc(i128, n_bridges);
+            bridge_abs = try self.allocator.alloc(BvAbsVal, n_bridges);
+
+            for (self.bv_prop_atoms.items) |wa| {
+                const lv = sat_solver.litVal(wa.pos_lit);
+                if (lv == .true_) {
+                    try bv_active_nodes.append(self.allocator, wa.prop_node);
+                    try bv_active_lits.append(self.allocator, wa.pos_lit);
+                } else if (lv == .false_) {
+                    try bv_active_nodes.append(self.allocator, wa.neg_prop_node);
+                    try bv_active_lits.append(self.allocator, sat.neg(wa.pos_lit));
+                }
+            }
+
+            // Collect tightest active unit LIA bounds `[lo, hi]` on bridged variables (`LIA` -> `BvProp`):
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                var lo_b: i128 = 0;
+                var hi_b: i128 = if (br.width <= 126) (@as(i128, 1) << @intCast(br.width)) - 1 else std.math.maxInt(i128);
+                var lo_lit: ?sat.Lit = null;
+                var hi_lit: ?sat.Lit = null;
+                for (self.lia_trail.items) |entry| {
+                    const at = self.lia_atoms.items[entry.atom_idx];
+                    if (at.terms.len != 1 or at.terms[0].var_id != br.lia_var) continue;
+                    const c_eff: i128 = if (!entry.negated) at.terms[0].coeff else (expr.checkedSub(0, at.terms[0].coeff) orelse continue);
+                    const rhs_eff: i128 = if (!entry.negated)
+                        at.rhs
+                    else
+                        (expr.checkedSub(expr.checkedSub(0, at.rhs) orelse continue, 1) orelse continue);
+                    if (c_eff > 0) {
+                        if (expr.floorDiv(rhs_eff, c_eff)) |ub| {
+                            if (ub < hi_b or hi_lit == null) {
+                                if (ub <= hi_b) {
+                                    hi_b = ub;
+                                    hi_lit = entry.lit;
+                                }
+                            }
+                        }
+                    } else if (c_eff < 0) {
+                        const abs_c = expr.checkedSub(0, c_eff) orelse continue;
+                        if (expr.floorDiv(rhs_eff, abs_c)) |neg_lb| {
+                            if (expr.checkedSub(0, neg_lb)) |lb| {
+                                if (lb > lo_b or lo_lit == null) {
+                                    if (lb >= lo_b) {
+                                        lo_b = lb;
+                                        lo_lit = entry.lit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bridge_lia_lo[bi] = lo_b;
+                bridge_lia_hi[bi] = hi_b;
+                if (lo_lit) |ll| try bridge_lia_lits.append(self.allocator, ll);
+                if (hi_lit) |hl| try bridge_lia_lits.append(self.allocator, hl);
+            }
+
+            // Run reduced-product fixpoint (`BvProp` + `LIA` bounds) and export `[lo, hi]` + `low_mod` to `LiaSolver`!
+            try self.bv_prop.push();
+            var pushed_bvp = true;
+            defer if (pushed_bvp) self.bv_prop.pop();
+
+            for (bv_active_nodes.items) |an| {
+                self.bv_prop.assertTrue(an) catch |err| return mapBvPropErr(err);
+            }
+            var dom_ok = true;
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                const nat_dom = BvAbsVal.fromNatBounds(br.width, bridge_lia_lo[bi], bridge_lia_hi[bi]);
+                if (!(self.bv_prop.assumeAbsVal(br.bv_node, nat_dom) catch |err| return mapBvPropErr(err))) {
+                    dom_ok = false;
+                    break;
+                }
+            }
+            if (dom_ok) {
+                dom_ok = self.bv_prop.propagateFixpoint(24) catch |err| return mapBvPropErr(err);
+            }
+            if (!dom_ok) {
+                pushed_bvp = false;
+                self.bv_prop.pop();
+                return .{ .conflict = try self.buildBridgeConflictClause(sat_solver, bv_active_lits.items, bridge_lia_lits.items) };
+            }
+
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                bridge_abs[bi] = self.bv_prop.getAbsVal(br.bv_node);
+                if (bridge_abs[bi].toNatBridgeBounds()) |nb| {
+                    try solver.addGe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, nb.lo);
+                    try solver.addLe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, nb.hi);
+                    if (nb.low_mod >= 2) {
+                        try solver.addDivisible(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, -nb.low_rem, nb.low_mod);
+                    }
+                }
+            }
+            pushed_bvp = false;
+            self.bv_prop.pop();
+        }
+
+        const total_with_bridge: u32 = @intCast(solver.ineqs.items.len + solver.divs.items.len * 2);
         var res = try solver.solve();
         switch (res) {
             .unsat => |*cert| {
                 defer cert.deinit(self.allocator);
+                const used_bridge = if (n_bridges > 0)
+                    try certUsesIndexAtOrAbove(self.allocator, cert, pure_lia_base, total_with_bridge)
+                else
+                    false;
                 try self.extractMinimalLiaConflict(cert, n_lia_trail, shared_eqs.items);
-                if (self.enable_proof_log) {
+                if (used_bridge) {
+                    try self.appendUniqueNegatedLits(bv_active_lits.items);
+                    try self.appendUniqueNegatedLits(bridge_lia_lits.items);
+                    if (self.enable_proof_log and sat_solver.scope_lits.items.len == 0) {
+                        const ccopy = try self.allocator.dupe(sat.Lit, self.theory_conflict_buf.items);
+                        errdefer self.allocator.free(ccopy);
+                        try sat_solver.orig_clauses_log.append(self.allocator, ccopy);
+                    }
+                } else if (self.enable_proof_log) {
                     try self.recordLiaConflictWithProof(sat_solver, cert, n_lia_trail, shared_eqs.items);
                 }
                 return .{ .conflict = self.theory_conflict_buf.items };
             },
             .sat => |model| {
-                if (self.last_lia_model) |*old| old.deinit();
-                self.last_lia_model = model;
+                var lia_model = model;
+                var owns_lia_model = true;
+                errdefer if (owns_lia_model) lia_model.deinit();
+
+                if (n_bridges > 0) {
+                    const bridge_act = try self.reconcileBvLiaWitness(
+                        sat_solver,
+                        &solver,
+                        &lia_model,
+                        &owns_lia_model,
+                        bv_active_nodes.items,
+                        bv_active_lits.items,
+                        bridge_lia_lo,
+                        bridge_lia_hi,
+                        bridge_lia_lits.items,
+                        bridge_abs,
+                    );
+                    if (bridge_act) |act| {
+                        if (owns_lia_model) {
+                            lia_model.deinit();
+                            owns_lia_model = false;
+                        }
+                        return act;
+                    }
+                }
+
+                if (owns_lia_model) {
+                    if (self.last_lia_model) |*old| old.deinit();
+                    self.last_lia_model = lia_model;
+                    owns_lia_model = false;
+                }
             },
         }
 
@@ -2346,6 +2785,9 @@ pub const SmtSolver = struct {
             } });
         }
 
+        const saved_lock = sat_solver.lock_orig_clauses;
+        sat_solver.lock_orig_clauses = true;
+        defer sat_solver.lock_orig_clauses = saved_lock;
         try sat_solver.addBinary(sat.neg(e_lit), le_lit);
         try sat_solver.addBinary(sat.neg(e_lit), ge_lit);
         try sat_solver.addTernary(e_lit, sat.neg(le_lit), sat.neg(ge_lit));
@@ -2881,7 +3323,349 @@ pub const SmtSolver = struct {
             }
         }
     }
+
+    fn appendUniqueNegatedLits(self: *SmtSolver, lits: []const sat.Lit) Allocator.Error!void {
+        for (lits) |l| {
+            const nl = sat.neg(l);
+            var exists = false;
+            for (self.theory_conflict_buf.items) |cur| {
+                if (cur == nl) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) try self.theory_conflict_buf.append(self.allocator, nl);
+        }
+    }
+
+    fn buildBridgeConflictClause(
+        self: *SmtSolver,
+        sat_solver: *SatSolver,
+        bv_lits: []const sat.Lit,
+        lia_lits: []const sat.Lit,
+    ) Allocator.Error![]const sat.Lit {
+        self.theory_conflict_buf.clearRetainingCapacity();
+        try self.appendUniqueNegatedLits(bv_lits);
+        try self.appendUniqueNegatedLits(lia_lits);
+        if (self.enable_proof_log and sat_solver.scope_lits.items.len == 0) {
+            const ccopy = try self.allocator.dupe(sat.Lit, self.theory_conflict_buf.items);
+            errdefer self.allocator.free(ccopy);
+            try sat_solver.orig_clauses_log.append(self.allocator, ccopy);
+        }
+        return self.theory_conflict_buf.items;
+    }
+
+    fn checkSharedBvPropCollisions(self: *SmtSolver, sat_solver: *SatSolver) Error!bool {
+        if (self.shared_bv_prop_terms.items.len < 2) return false;
+        var emitted_split = false;
+        for (0..self.shared_bv_prop_terms.items.len) |i| {
+            const ti = self.shared_bv_prop_terms.items[i];
+            for (i + 1..self.shared_bv_prop_terms.items.len) |j| {
+                const tj = self.shared_bv_prop_terms.items[j];
+                if (ti.width != tj.width) continue;
+                if (self.euf.areEqual(ti.euf_term, tj.euf_term)) continue;
+                const vi = try self.evalBvPropModel(ti.node);
+                const vj = try self.evalBvPropModel(tj.node);
+                if (vi == vj) {
+                    const key = pairKey(ti.euf_term, tj.euf_term);
+                    if (!self.bv_prop_eq_linked.contains(key)) {
+                        if (!emitted_split) {
+                            sat_solver.backtrack(0);
+                            self.backtrack(0);
+                            emitted_split = true;
+                        }
+                        const saved_scopes = sat_solver.scope_lits.items.len;
+                        sat_solver.scope_lits.items.len = 0;
+                        defer sat_solver.scope_lits.items.len = saved_scopes;
+                        const eq_euf = try self.mkEufEq(ti.euf_term, tj.euf_term);
+                        const eq_node = self.bv_prop.bvEq(ti.node, tj.node) catch |err| return mapBvPropErr(err);
+                        const eq_bv_lit = try self.mkBvPropPred(eq_node);
+                        try sat_solver.addBinary(sat.neg(eq_euf), eq_bv_lit);
+                        try sat_solver.addBinary(eq_euf, sat.neg(eq_bv_lit));
+                        try self.bv_prop_eq_linked.put(self.allocator, key, {});
+                    }
+                }
+            }
+        }
+        if (emitted_split) try self.syncVarTables();
+        return emitted_split;
+    }
+
+    /// Reconciles `LiaSolver` integer candidates with `BvPropSolver` across `bv_lia_bridges`
+    /// without bit-blasting via bidirectional witness handshaking + Known-Bits Gap / Nogood splitting.
+    fn reconcileBvLiaWitness(
+        self: *SmtSolver,
+        sat_solver: *SatSolver,
+        solver: *lia_mod.LiaSolver,
+        lia_model: *lia_mod.Model,
+        owns_lia_model: *bool,
+        bv_active_nodes: []const BvPropNodeId,
+        bv_active_lits: []const sat.Lit,
+        bridge_lia_lo: []const i128,
+        bridge_lia_hi: []const i128,
+        bridge_lia_lits: []const sat.Lit,
+        bridge_abs: []const BvAbsVal,
+    ) Error!?sat.TheoryAction {
+        const n_bridges = self.bv_lia_bridges.items.len;
+        const cand_u = try self.allocator.alloc(u128, n_bridges);
+        defer self.allocator.free(cand_u);
+
+        for (self.bv_lia_bridges.items, 0..) |br, bi| {
+            const iv = lia_model.get(br.lia_var);
+            cand_u[bi] = @as(u128, @bitCast(iv)) & bv_prop_mod.widthMask128(br.width);
+        }
+
+        // 1. Forward Witness Handshake (`LIA` -> `BvProp`): check if `BvProp` accepts `cand_u`!
+        {
+            try self.bv_prop.push();
+            defer self.bv_prop.pop();
+            for (bv_active_nodes) |an| self.bv_prop.assertTrue(an) catch |err| return mapBvPropErr(err);
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                const cn = self.bv_prop.bvConst(cand_u[bi], br.width) catch |err| return mapBvPropErr(err);
+                const eq_n = self.bv_prop.bvEq(br.bv_node, cn) catch |err| return mapBvPropErr(err);
+                self.bv_prop.assertTrue(eq_n) catch |err| return mapBvPropErr(err);
+            }
+            const pres = self.bv_prop.solve() catch |err| return mapBvPropErr(err);
+            switch (pres) {
+                .sat => |wm| {
+                    if (self.last_bv_prop_model) |old_wm| {
+                        if (old_wm.len > 0) self.allocator.free(old_wm);
+                    }
+                    self.last_bv_prop_model = wm;
+                    if (try self.checkSharedBvPropCollisions(sat_solver)) return .recheck;
+                    return null;
+                },
+                .unknown => {
+                    self.bv_prop_incomplete = true;
+                    return null;
+                },
+                .unsat => {},
+            }
+        }
+
+        // 2. Reverse Witness Handshake (`BvProp` -> `LIA`): ask `BvProp` for a witness inside `[lia_lo, lia_hi]`!
+        {
+            try self.bv_prop.push();
+            var pushed = true;
+            defer if (pushed) self.bv_prop.pop();
+            for (bv_active_nodes) |an| self.bv_prop.assertTrue(an) catch |err| return mapBvPropErr(err);
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                const m = bv_prop_mod.widthMask128(br.width);
+                const lo_u: u128 = if (bridge_lia_lo[bi] <= 0) 0 else @min(m, @as(u128, @intCast(bridge_lia_lo[bi])));
+                const hi_u: u128 = if (bridge_lia_hi[bi] < 0) 0 else @min(m, @as(u128, @intCast(bridge_lia_hi[bi])));
+                const lo_n = self.bv_prop.bvConst(lo_u, br.width) catch |err| return mapBvPropErr(err);
+                const hi_n = self.bv_prop.bvConst(hi_u, br.width) catch |err| return mapBvPropErr(err);
+                const ge_n = self.bv_prop.bvUle(lo_n, br.bv_node) catch |err| return mapBvPropErr(err);
+                const le_n = self.bv_prop.bvUle(br.bv_node, hi_n) catch |err| return mapBvPropErr(err);
+                self.bv_prop.assertTrue(ge_n) catch |err| return mapBvPropErr(err);
+                self.bv_prop.assertTrue(le_n) catch |err| return mapBvPropErr(err);
+            }
+            const rev_res = self.bv_prop.solve() catch |err| return mapBvPropErr(err);
+            pushed = false;
+            self.bv_prop.pop();
+
+            switch (rev_res) {
+                .unsat => {
+                    return .{ .conflict = try self.buildBridgeConflictClause(sat_solver, bv_active_lits, bridge_lia_lits) };
+                },
+                .unknown => {
+                    self.bv_prop_incomplete = true;
+                    return null;
+                },
+                .sat => |wm_cand| {
+                    var owns_wm = true;
+                    defer if (owns_wm and wm_cand.len > 0) self.allocator.free(wm_cand);
+
+                    const mark_ineqs = solver.ineqs.items.len;
+                    defer {
+                        for (solver.ineqs.items[mark_ineqs..]) |row| solver.allocator.free(row.terms);
+                        solver.ineqs.shrinkRetainingCapacity(mark_ineqs);
+                    }
+                    var can_pin_all = true;
+                    for (self.bv_lia_bridges.items) |br| {
+                        const wv = self.bv_prop.evalNodeZeroAlloc(wm_cand, br.bv_node);
+                        if (wv > @as(u128, @intCast(std.math.maxInt(i128)))) {
+                            can_pin_all = false;
+                            break;
+                        }
+                        try solver.addEq(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, @intCast(wv));
+                    }
+                    if (can_pin_all) {
+                        var rev_lia = try solver.solve();
+                        switch (rev_lia) {
+                            .sat => |lia_m2| {
+                                var m2 = lia_m2;
+                                var owns_m2 = true;
+                                errdefer if (owns_m2) m2.deinit();
+
+                                if (self.last_bv_prop_model) |old_wm| {
+                                    if (old_wm.len > 0) self.allocator.free(old_wm);
+                                }
+                                self.last_bv_prop_model = wm_cand;
+                                owns_wm = false;
+
+                                if (owns_lia_model.*) {
+                                    lia_model.deinit();
+                                    owns_lia_model.* = false;
+                                }
+                                if (self.last_lia_model) |*old_lm| old_lm.deinit();
+                                self.last_lia_model = m2;
+                                owns_m2 = false;
+
+                                if (try self.checkSharedBvPropCollisions(sat_solver)) return .recheck;
+                                return null;
+                            },
+                            .unsat => |*c2| c2.deinit(self.allocator),
+                        }
+                    }
+                },
+            }
+        }
+
+        // 3. Disjoint Witness Refinement: emit Known-Bits Interval Gap Lemma (`maxCompatibleBelow` /
+        //    `minCompatibleAbove`, jumping up to `2^k` incompatible integers in 1 step!) or exact
+        //    word-level cross-theory nogood clause!
+        var lemma_lits: std.ArrayList(sat.Lit) = .empty;
+        defer lemma_lits.deinit(self.allocator);
+        for (bv_active_lits) |al| try lemma_lits.append(self.allocator, sat.neg(al));
+
+        sat_solver.backtrack(0);
+        self.backtrack(0);
+        const saved_scopes = sat_solver.scope_lits.items.len;
+        sat_solver.scope_lits.items.len = 0;
+        defer sat_solver.scope_lits.items.len = saved_scopes;
+
+        for (self.bv_lia_bridges.items, 0..) |br, bi| {
+            const abs = bridge_abs[bi];
+            const u_val = cand_u[bi];
+            if (!abs.empty and ((u_val & abs.known_zero) != 0 or (u_val & abs.known_one) != abs.known_one)) {
+                if (bv_prop_mod.maxCompatibleBelow(u_val, abs.known_zero, abs.known_one, br.width)) |prev_v| {
+                    if (prev_v <= @as(u128, @intCast(std.math.maxInt(i128)))) {
+                        const le_lit = try self.mkLiaLe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, @intCast(prev_v));
+                        try lemma_lits.append(self.allocator, le_lit);
+                    }
+                }
+                if (bv_prop_mod.minCompatibleAbove(u_val, abs.known_zero, abs.known_one, br.width)) |next_v| {
+                    if (next_v <= @as(u128, @intCast(std.math.maxInt(i128)))) {
+                        const ge_lit = try self.mkLiaGe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, @intCast(next_v));
+                        try lemma_lits.append(self.allocator, ge_lit);
+                    }
+                }
+                if (self.enable_proof_log and saved_scopes == 0) {
+                    const ccopy = try self.allocator.dupe(sat.Lit, lemma_lits.items);
+                    errdefer self.allocator.free(ccopy);
+                    try sat_solver.orig_clauses_log.append(self.allocator, ccopy);
+                }
+                try sat_solver.addClause(lemma_lits.items);
+                try self.syncVarTables();
+                return .recheck;
+            }
+        }
+
+        // Check if any single bridge item `bi` alone conflicts with `bv_active_nodes` (unary exclusion!):
+        var emitted_unary = false;
+        if (n_bridges > 1) {
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                const u_val = cand_u[bi];
+                if (u_val > @as(u128, @intCast(std.math.maxInt(i128)))) continue;
+                try self.bv_prop.push();
+                for (bv_active_nodes) |an| self.bv_prop.assertTrue(an) catch |err| {
+                    self.bv_prop.pop();
+                    return mapBvPropErr(err);
+                };
+                const cn = self.bv_prop.bvConst(u_val, br.width) catch |err| {
+                    self.bv_prop.pop();
+                    return mapBvPropErr(err);
+                };
+                const eqn = self.bv_prop.bvEq(br.bv_node, cn) catch |err| {
+                    self.bv_prop.pop();
+                    return mapBvPropErr(err);
+                };
+                self.bv_prop.assertTrue(eqn) catch |err| {
+                    self.bv_prop.pop();
+                    return mapBvPropErr(err);
+                };
+                const sub_r = self.bv_prop.solve() catch |err| {
+                    self.bv_prop.pop();
+                    return mapBvPropErr(err);
+                };
+                self.bv_prop.pop();
+                switch (sub_r) {
+                    .sat => |swm| if (swm.len > 0) self.allocator.free(swm),
+                    .unknown => {},
+                    .unsat => {
+                        const iv: i128 = @intCast(u_val);
+                        if (iv > 0) {
+                            const lt_lit = try self.mkLiaLe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, iv - 1);
+                            try lemma_lits.append(self.allocator, lt_lit);
+                        }
+                        const max_u: i128 = if (br.width <= 126) (@as(i128, 1) << @intCast(br.width)) - 1 else std.math.maxInt(i128);
+                        if (iv < max_u) {
+                            const gt_lit = try self.mkLiaGe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, iv + 1);
+                            try lemma_lits.append(self.allocator, gt_lit);
+                        }
+                        emitted_unary = true;
+                        break;
+                    },
+                }
+            }
+        }
+
+        if (!emitted_unary) {
+            for (self.bv_lia_bridges.items, 0..) |br, bi| {
+                const u_val = cand_u[bi];
+                if (u_val > @as(u128, @intCast(std.math.maxInt(i128)))) continue;
+                const iv: i128 = @intCast(u_val);
+                if (iv > 0) {
+                    const lt_lit = try self.mkLiaLe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, iv - 1);
+                    try lemma_lits.append(self.allocator, lt_lit);
+                }
+                const max_u: i128 = if (br.width <= 126) (@as(i128, 1) << @intCast(br.width)) - 1 else std.math.maxInt(i128);
+                if (iv < max_u) {
+                    const gt_lit = try self.mkLiaGe(&.{.{ .var_id = br.lia_var, .coeff = 1 }}, iv + 1);
+                    try lemma_lits.append(self.allocator, gt_lit);
+                }
+            }
+        }
+
+        if (self.enable_proof_log and saved_scopes == 0) {
+            const ccopy = try self.allocator.dupe(sat.Lit, lemma_lits.items);
+            errdefer self.allocator.free(ccopy);
+            try sat_solver.orig_clauses_log.append(self.allocator, ccopy);
+        }
+        try sat_solver.addClause(lemma_lits.items);
+        try self.syncVarTables();
+        return .recheck;
+    }
 };
+
+fn certUsesIndexAtOrAbove(
+    allocator: Allocator,
+    cert: *const proof.ProofCertificate,
+    threshold: u32,
+    total_with_bridge: u32,
+) Allocator.Error!bool {
+    switch (cert.*) {
+        .farkas => |f| {
+            for (f.multipliers) |fw| {
+                if (fw.constraint_idx >= threshold) return true;
+            }
+            return false;
+        },
+        .presburger => |*p| {
+            if (p.* == .div_direct) return true;
+            var used: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer used.deinit(allocator);
+            try collectPresburgerIndices(allocator, p, total_with_bridge, &used);
+            var it = used.keyIterator();
+            while (it.next()) |k| {
+                if (k.* >= threshold) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
 
 /// Exact backward cone-of-influence extraction over a `PresburgerNode` proof DAG:
 /// traces only the base constraints (`< total_base`) transitively used by the final

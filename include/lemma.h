@@ -1,5 +1,5 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI (`v1.2.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.3.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
  * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
  * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
@@ -40,7 +40,7 @@ typedef struct LemmaContext LemmaContext;
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string ("1.2.0"). */
+/* Returns static NUL-terminated library version string ("1.3.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */
@@ -160,11 +160,26 @@ int lemma_emit_proof(
 );
 
 /*
+ * Returns the QuickXplain-minimized `:named` / `check-sat-assuming` UNSAT core from the latest
+ * `LEMMA_UNSAT` check as a borrowed NUL-terminated S-expression string `"(a1 a2 ...)"` owned by `ctx`,
+ * or `NULL` on error (`LEMMA_ERR_PROOF_INVALID` if last status != `LEMMA_UNSAT`).
+ */
+const char *lemma_get_unsat_core(LemmaContext *ctx);
+
+/*
+ * Emits the backward-cone-trimmed Carcara-compatible `Alethe` S-expression proof string for the
+ * latest `LEMMA_UNSAT` check. Writes byte length (excluding trailing NUL) to `*out_len` when
+ * `out_len != NULL`. Returns a borrowed NUL-terminated string owned by `ctx`, or `NULL` on error.
+ */
+const char *lemma_get_proof_alethe(LemmaContext *ctx, size_t *out_len);
+
+/*
  * Stateless `< 700`-line `ProofChecker` verification over raw `LMPRF005` binary,
  * `LEMMA-PROOF-V5` text, or `Alethe` proof bytes.
  * Returns `1` if valid, `0` if invalid/tampered, or negative `LEMMA_ERR_*`.
  */
 int lemma_check_proof(const uint8_t *proof_bytes, size_t proof_len);
+int lemma_verify_proof_buffer(const uint8_t *proof_bytes, size_t proof_len);
 
 #ifdef __cplusplus
 }

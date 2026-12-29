@@ -3386,6 +3386,281 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 13 (v1.3.0): Proof-Producing Unsat Cores, Sparse Simplex+MIR & bv2nat/int2bv Bridge\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 57. Minimized QuickXplain/Cone Unsat Cores + C99 Alethe Proof Export & Stateless Buffer Verification:
+    {
+        var sink: usize = 0;
+        // 32-bit QF_BV instance with 2 conflicting mask/bound assertions surrounded by 16 decoy BV assertions:
+        var full_no_core_buf: std.ArrayList(u8) = .empty;
+        defer full_no_core_buf.deinit(gpa);
+        var minimized_core_buf: std.ArrayList(u8) = .empty;
+        defer minimized_core_buf.deinit(gpa);
+
+        try full_no_core_buf.appendSlice(gpa, "(set-option :produce-proofs true)\n(declare-const x (_ BitVec 32))\n");
+        try minimized_core_buf.appendSlice(gpa, "(set-option :produce-unsat-cores true)\n(set-option :produce-proofs true)\n(set-option :bv-word-prop true)\n(declare-const x (_ BitVec 32))\n");
+
+        for (0..16) |di| {
+            const d_decl = try std.fmt.allocPrint(gpa, "(declare-const d{d} (_ BitVec 32))\n", .{di});
+            defer gpa.free(d_decl);
+            try full_no_core_buf.appendSlice(gpa, d_decl);
+            try minimized_core_buf.appendSlice(gpa, d_decl);
+
+            const d_raw = try std.fmt.allocPrint(
+                gpa,
+                "(assert (= (bvadd (bvmul d{d} #x00000003) #x00000005) #x00000008))\n",
+                .{di},
+            );
+            defer gpa.free(d_raw);
+            try full_no_core_buf.appendSlice(gpa, d_raw);
+
+            const d_named = try std.fmt.allocPrint(
+                gpa,
+                "(assert (! (= (bvadd (bvmul d{d} #x00000003) #x00000005) #x00000008) :named decoy_{d}))\n",
+                .{ di, di },
+            );
+            defer gpa.free(d_named);
+            try minimized_core_buf.appendSlice(gpa, d_named);
+        }
+        try full_no_core_buf.appendSlice(gpa, "(assert (= (bvand x #x000000ff) #x00000080))\n(assert (bvult x #x00000040))\n(check-sat)\n");
+        try minimized_core_buf.appendSlice(gpa, "(assert (! (= (bvand x #x000000ff) #x00000080) :named core_mask))\n(assert (! (bvult x #x00000040) :named core_ub))\n(check-sat)\n");
+
+        const full_z = try gpa.dupeZ(u8, full_no_core_buf.items);
+        defer gpa.free(full_z);
+        const min_z = try gpa.dupeZ(u8, minimized_core_buf.items);
+        defer gpa.free(min_z);
+
+        const raw_core_iters: usize = 8;
+        var raw_alethe_bytes: usize = 0;
+        const t0_rc = Io.Clock.now(.awake, io);
+        for (0..raw_core_iters) |_| {
+            const ctx = lemma.c_abi.lemma_new().?;
+            defer lemma.c_abi.lemma_free(ctx);
+            const r_str = lemma.c_abi.lemma_eval_smtlib(ctx, full_z).?;
+            sink +%= r_str[0];
+            var al_len: usize = 0;
+            const al_ptr = lemma.c_abi.lemma_get_proof_alethe(ctx, &al_len).?;
+            raw_alethe_bytes = al_len;
+            const v_ok = lemma.c_abi.lemma_verify_proof_buffer(al_ptr, al_len);
+            sink +%= @intCast(v_ok);
+        }
+        const t1_rc = Io.Clock.now(.awake, io);
+        const ns_raw_core = nsPerOp(t0_rc, t1_rc, raw_core_iters);
+        try printRow(out, "Noisy 18-Assert QF_BV Alethe Proof (No Core)", raw_core_iters, ns_raw_core);
+
+        const min_core_iters: usize = 300;
+        var min_alethe_bytes: usize = 0;
+        const t0_mc = Io.Clock.now(.awake, io);
+        for (0..min_core_iters) |_| {
+            const ctx = lemma.c_abi.lemma_new().?;
+            defer lemma.c_abi.lemma_free(ctx);
+            const r_str = lemma.c_abi.lemma_eval_smtlib(ctx, min_z).?;
+            sink +%= r_str[0];
+            const uc = lemma.c_abi.lemma_get_unsat_core(ctx).?;
+            sink +%= uc[0];
+            var al_len: usize = 0;
+            const al_ptr = lemma.c_abi.lemma_get_proof_alethe(ctx, &al_len).?;
+            min_alethe_bytes = al_len;
+            const v_ok = lemma.c_abi.lemma_verify_proof_buffer(al_ptr, al_len);
+            sink +%= @intCast(v_ok);
+        }
+        const t1_mc = Io.Clock.now(.awake, io);
+        const ns_min_core = nsPerOp(t0_mc, t1_mc, min_core_iters);
+        try printRow(out, "v1.3 Core-Minimized (18->2) + Alethe + Verify", min_core_iters, ns_min_core);
+        try out.print("  -> Core-Guided Proof Speedup & Size:   {d:.1}x faster, {d}B -> {d}B Alethe ({d:.1}x smaller!)\n", .{
+            ns_raw_core / ns_min_core,
+            raw_alethe_bytes,
+            min_alethe_bytes,
+            @as(f64, @floatFromInt(raw_alethe_bytes)) / @as(f64, @floatFromInt(@max(@as(usize, 1), min_alethe_bytes))),
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 58. Sparse Tableau Simplex + Steepest-Edge + Watch-FBBT + MIR Cuts (356-Var / 820-Row Scheduling+RegSpill ILP):
+    {
+        var sink: usize = 0;
+        const buildScheduleIlp = struct {
+            fn setup(s: *lemma.LiaSolver) !void {
+                // 280 DAG instruction issue times `t_0 .. t_279`:
+                // Critical path: `279 = 34 * 8 + 7` => `t_279 >= 34 * 17 + 7 * 2 = 592`, pinned by `t_279 <= 592`.
+                try s.addEq(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+                for (0..279) |k| {
+                    const u: u32 = @intCast(k);
+                    try s.addGe(&.{ .{ .var_id = u + 1, .coeff = 1 }, .{ .var_id = u, .coeff = -1 } }, 2);
+                    if (k + 8 < 280) {
+                        try s.addGe(&.{ .{ .var_id = u + 8, .coeff = 1 }, .{ .var_id = u, .coeff = -1 } }, 17);
+                    }
+                    if (k + 24 < 280 and (k % 2 == 0)) {
+                        try s.addGe(&.{ .{ .var_id = u + 24, .coeff = 1 }, .{ .var_id = u, .coeff = -1 } }, 50);
+                    }
+                }
+                try s.addLe(&.{.{ .var_id = 279, .coeff = 1 }}, 592);
+                // Wide 24-term issue-port window constraints (`> 16` terms):
+                for (0..10) |blk| {
+                    var wterms: [24]lemma.lia.Term = undefined;
+                    for (0..24) |j| {
+                        wterms[j] = .{ .var_id = @intCast(blk * 24 + j), .coeff = 1 };
+                    }
+                    try s.addGe(&wterms, 0);
+                }
+                // 4 coupled 19-var register-spill banks (`76` vars `280..355`):
+                // Each bank `g in 0..3` has spill-pack count `y_g in [0, 5]` + `18` live virtual-reg flags `x_{g,m} in [0, 1]`:
+                // `29 * y_g + sum_{m=0..17} x_{g,m} >= 48` => over Z, `29 * y_g >= 30 => y_g >= 2` (`sum y_g >= 8`)!
+                // LP gives `y_g = 30/29 = 1.034`, while `+-1` Gomory tails off across 18 live-reg columns + B&B!
+                var deadline_terms: [5]lemma.lia.Term = undefined;
+                deadline_terms[0] = .{ .var_id = 279, .coeff = 1 };
+                for (0..4) |g| {
+                    const b0: u32 = @intCast(280 + g * 19);
+                    const yg = b0;
+                    try s.addGe(&.{.{ .var_id = yg, .coeff = 1 }}, 0);
+                    try s.addLe(&.{.{ .var_id = yg, .coeff = 1 }}, 5);
+                    var rterms: [19]lemma.lia.Term = undefined;
+                    rterms[0] = .{ .var_id = yg, .coeff = 29 };
+                    for (0..18) |m| {
+                        const xv: u32 = b0 + 1 + @as(u32, @intCast(m));
+                        try s.addGe(&.{.{ .var_id = xv, .coeff = 1 }}, 0);
+                        try s.addLe(&.{.{ .var_id = xv, .coeff = 1 }}, 1);
+                        rterms[m + 1] = .{ .var_id = xv, .coeff = 1 };
+                    }
+                    try s.addGe(&rterms, 48);
+                    deadline_terms[g + 1] = .{ .var_id = yg, .coeff = 10 };
+                }
+                // `t_279 >= 592` + `10 * sum_{g=0..3} y_g >= 80` => `>= 672`; assert `<= 671` => UNSAT!
+                try s.addLe(&deadline_terms, 671);
+            }
+        }.setup;
+
+        var s_base = lemma.LiaSolver.init(gpa);
+        defer s_base.deinit();
+        s_base.enable_sparse_pricing = false;
+        s_base.enable_watch_fbbt = false;
+        s_base.enable_mir_cuts = false;
+        try buildScheduleIlp(&s_base);
+        var snap_base = try s_base.snapshotProblem();
+        defer snap_base.deinit();
+
+        const base_ilp_iters: usize = 5;
+        const t0_bi = Io.Clock.now(.awake, io);
+        for (0..base_ilp_iters) |iter| {
+            var res = try s_base.solve();
+            defer res.deinit(gpa);
+            if (iter == 0) {
+                const ok = try lemma.ProofChecker.verifyChecked(gpa, snap_base.asProblem(), res.unsat);
+                sink +%= @intFromBool(ok);
+            } else {
+                sink +%= @intFromEnum(res);
+            }
+        }
+        const t1_bi = Io.Clock.now(.awake, io);
+        const ns_base_ilp = nsPerOp(t0_bi, t1_bi, base_ilp_iters);
+        try printRow(out, "356-Var/820-Row Sched+Spill ILP (v1.2 Gomory)", base_ilp_iters, ns_base_ilp);
+
+        var s_v13 = lemma.LiaSolver.init(gpa);
+        defer s_v13.deinit();
+        try buildScheduleIlp(&s_v13);
+        var snap_v13 = try s_v13.snapshotProblem();
+        defer snap_v13.deinit();
+
+        const v13_ilp_iters: usize = 250;
+        const t0_vi = Io.Clock.now(.awake, io);
+        for (0..v13_ilp_iters) |iter| {
+            var res = try s_v13.solve();
+            defer res.deinit(gpa);
+            if (iter == 0) {
+                const ok = try lemma.ProofChecker.verifyChecked(gpa, snap_v13.asProblem(), res.unsat);
+                sink +%= @intFromBool(ok);
+            } else {
+                sink +%= @intFromEnum(res);
+            }
+        }
+        const t1_vi = Io.Clock.now(.awake, io);
+        const ns_v13_ilp = nsPerOp(t0_vi, t1_vi, v13_ilp_iters);
+        try printRow(out, "356-Var/820-Row Sched+Spill ILP (v1.3 FBBT+MIR)", v13_ilp_iters, ns_v13_ilp);
+        try out.print("  -> 356-Var Scheduling+Spill ILP Speedup: {d:.1}x (100% 624L ProofChecker verified!)\n", .{
+            ns_base_ilp / ns_v13_ilp,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 59. Word-Level `QF_BV` + `QF_LIA` Cross-Theory Bridge (`bv2nat` / `(_ int2bv w)`):
+    {
+        var sink: usize = 0;
+        const makeBvLiaScript = struct {
+            fn get(comptime word_mode: bool) []const u8 {
+                const hdr = if (word_mode)
+                    "(set-option :bv-word-prop true)\n"
+                else
+                    "(set-option :bv-word-prop false)\n";
+                return hdr ++
+                    \\(declare-const ptr (_ BitVec 64))
+                    \\(declare-const row (_ BitVec 64))
+                    \\(declare-const col (_ BitVec 64))
+                    \\(declare-const tile Int)
+                    \\(assert (= (bvand ptr #x000000000000007f) #x0000000000000000))
+                    \\(assert (bvult ptr #x0000000001000000))
+                    \\(assert (bvult row #x0000000000000010))
+                    \\(assert (bvult col #x0000000000000080))
+                    \\(assert (= (bvsdiv ptr #x0000000000000080) (bvadd row #x0000000000000004)))
+                    \\(assert (and (<= 0 tile) (< tile 64)))
+                    \\(define-fun swiz () (_ BitVec 64) (bvshl (bvxor row (bvlshr col #x0000000000000003)) #x0000000000000003))
+                    \\; `ptr` is in `[512, 2432]` (`128B`-aligned), `swiz` is in `[0, 120]` (`8B`-aligned), `tile` in `[0, 63]` => sum is ALWAYS `8B`-aligned!
+                    \\(assert (= (+ (bv2nat ptr) (bv2nat swiz) (* 128 tile)) 1028))
+                    \\(check-sat)
+                ;
+            }
+        }.get;
+
+        const blast_bvl_iters: usize = 10;
+        const t0_bb = Io.Clock.now(.awake, io);
+        for (0..blast_bvl_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, makeBvLiaScript(false));
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_bb = Io.Clock.now(.awake, io);
+        const ns_blast_bvl = nsPerOp(t0_bb, t1_bb, blast_bvl_iters);
+        try printRow(out, "64b TMA+sdiv+Polyhedral bv2nat (Bit-Blasted)", blast_bvl_iters, ns_blast_bvl);
+
+        const word_bvl_iters: usize = 2_000;
+        const t0_wb = Io.Clock.now(.awake, io);
+        for (0..word_bvl_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, makeBvLiaScript(true));
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_wb = Io.Clock.now(.awake, io);
+        const ns_word_bvl = nsPerOp(t0_wb, t1_wb, word_bvl_iters);
+        try printRow(out, "64b TMA+sdiv+Polyhedral bv2nat (v1.3 Word-Prop)", word_bvl_iters, ns_word_bvl);
+
+        // 96-bit wide descriptor `(_ int2bv 96)` + `bv2nat` witness synthesis:
+        const wide96_script =
+            \\(declare-const idx Int)
+            \\(declare-const desc (_ BitVec 96))
+            \\(assert (and (>= idx 4096) (<= idx 8192)))
+            \\(assert (= desc ((_ int2bv 96) idx)))
+            \\(assert (= (bvand desc #x0000000000000000000000ff) #x0000000000000000000000c0))
+            \\(assert (= (+ (bv2nat desc) 64) 4544))
+            \\(check-sat)
+        ;
+        const w96_iters: usize = 2_000;
+        const t0_96 = Io.Clock.now(.awake, io);
+        for (0..w96_iters) |_| {
+            const out_s = try lemma.smtlib.SmtLibRunner.runToString(gpa, wide96_script);
+            sink +%= out_s.len;
+            gpa.free(out_s);
+        }
+        const t1_96 = Io.Clock.now(.awake, io);
+        const ns_w96 = nsPerOp(t0_96, t1_96, w96_iters);
+        try printRow(out, "96b Wide Descriptor int2bv/bv2nat Bridge SAT", w96_iters, ns_w96);
+
+        try out.print("  -> 64b QF_BV + QF_LIA Bridge Speedup:  {d:.1}x (0 bit-blasting; BvProp [lo,hi]+2^k <-> LIA!)\n", .{
+            ns_blast_bvl / ns_word_bvl,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

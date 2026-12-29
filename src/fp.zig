@@ -3290,7 +3290,7 @@ pub const FpTheoryEngine = struct {
             return SoftFloat.fromF64Rne(fmt, d.lo);
         } else if (trial == 2 and d.hasFinite()) {
             return SoftFloat.fromF64Rne(fmt, d.hi);
-        } else if (trial < 3 + bsamples.len) {
+        } else if (trial >= 3 and trial < 3 + bsamples.len) {
             return bsamples[(trial - 3 + vi * 3) % bsamples.len];
         }
         if (d.hasFinite()) {

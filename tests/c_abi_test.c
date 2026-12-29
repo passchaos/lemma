@@ -13,9 +13,9 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check (v1.2.0 milestone) */
+    /* 1. Version check (v1.3.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.2.0") == 0, "lemma_version == 1.2.0");
+    require_true(ver != NULL && strcmp(ver, "1.3.0") == 0, "lemma_version == 1.3.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
@@ -226,6 +226,89 @@ int main(void) {
             "(check-sat)\n";
         const char *out4 = lemma_eval_smtlib(ctx, qmap_script);
         require_true(out4 != NULL && strcmp(out4, "sat\n") == 0, "quantified map + const-array range SAT");
+    }
+
+    /* 8. v1.3.0 Minimized Unsat Cores (`lemma_get_unsat_core`), Standalone Alethe Proof Export (`lemma_get_proof_alethe`),
+     *    Stateless Buffer Proof Verification (`lemma_verify_proof_buffer`), & Word-Level `bv2nat`/`int2bv` Bridge! */
+    require_true(lemma_get_unsat_core(NULL) == NULL, "null get_unsat_core");
+    require_true(lemma_get_proof_alethe(NULL, NULL) == NULL, "null get_proof_alethe");
+    require_true(lemma_verify_proof_buffer(NULL, 8) == LEMMA_ERR_NULL_ARG, "null verify_proof_buffer");
+    require_true(lemma_verify_proof_buffer((const uint8_t *)"bad", 3) == 0, "invalid verify_proof_buffer");
+
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.3 core+alethe");
+    {
+        const char *core_script =
+            "(set-option :produce-unsat-cores true)\n"
+            "(set-option :produce-proofs true)\n"
+            "(declare-const x (_ BitVec 64))\n"
+            "(declare-const y (_ BitVec 64))\n"
+            "(assert (! (bvugt x #x0000000000001000) :named req_lo))\n"
+            "(assert (! (bvule y #x0000000000000080) :named decoy_1))\n"
+            "(assert (! (= (bvand y #x000000000000000f) #x0000000000000000) :named decoy_2))\n"
+            "(assert (! (bvult x #x0000000000000800) :named req_hi))\n"
+            "(assert (! (bvuge y #x0000000000000010) :named decoy_3))\n"
+            "(check-sat)\n";
+        const char *cout = lemma_eval_smtlib(ctx, core_script);
+        require_true(cout != NULL && strcmp(cout, "unsat\n") == 0, "QF_BV core script unsat");
+
+        const char *ucore = lemma_get_unsat_core(ctx);
+        require_true(ucore != NULL, "lemma_get_unsat_core non-null");
+        require_true(strstr(ucore, "req_lo") != NULL && strstr(ucore, "req_hi") != NULL, "core contains req_lo & req_hi");
+        require_true(
+            strstr(ucore, "decoy_1") == NULL && strstr(ucore, "decoy_2") == NULL && strstr(ucore, "decoy_3") == NULL,
+            "QuickXplain/cone minimized core drops all decoy assertions"
+        );
+
+        size_t alethe_len = 0;
+        const char *alethe = lemma_get_proof_alethe(ctx, &alethe_len);
+        require_true(alethe != NULL && alethe_len > 16, "lemma_get_proof_alethe non-empty");
+        require_true(strstr(alethe, "(assume ") != NULL && strstr(alethe, "(step ") != NULL, "Alethe structure valid");
+        require_true(
+            lemma_verify_proof_buffer((const uint8_t *)alethe, alethe_len) == 1,
+            "lemma_verify_proof_buffer verifies Alethe proof"
+        );
+
+        /* Also verify binary LMPRF005 buffer via stateless `lemma_verify_proof_buffer`: */
+        {
+            const uint8_t *lmprf_buf = NULL;
+            size_t lmprf_len = 0;
+            require_true(lemma_emit_proof(ctx, LEMMA_PROOF_LMPRF, &lmprf_buf, &lmprf_len) == LEMMA_OK, "emit LMPRF005");
+            require_true(lemma_verify_proof_buffer(lmprf_buf, lmprf_len) == 1, "verify_proof_buffer LMPRF005");
+            /* Tamper check on copy: */
+            {
+                uint8_t *tampered = (uint8_t *)malloc(lmprf_len);
+                require_true(tampered != NULL, "malloc tampered");
+                memcpy(tampered, lmprf_buf, lmprf_len);
+                tampered[0] ^= 0xFFu;
+                require_true(lemma_verify_proof_buffer(tampered, lmprf_len) == 0, "tampered LMPRF005 rejected");
+                free(tampered);
+            }
+        }
+    }
+
+    require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.3 bv2nat/int2bv");
+    require_true(lemma_set_bv_word_prop(ctx, 1) == LEMMA_OK, "enable word prop for bv2nat/int2bv");
+    {
+        uint64_t umin = 0, umax = 0, kz = 0, ko = 0;
+        /* Mixed 64-bit TMA pointer alignment (`ptr & 127 == 64`) + polyhedral loop offset (`addr = bv2nat(ptr) + 128 * tile`): */
+        const char *bridge_unsat =
+            "(declare-const ptr (_ BitVec 64))\n"
+            "(declare-const tile Int)\n"
+            "(assert (= (bvand ptr #x000000000000007f) #x0000000000000040))\n"
+            "(assert (and (<= 0 tile) (< tile 16)))\n"
+            "(assert (= (+ (bv2nat ptr) (* 128 tile)) 1024))\n"
+            "(check-sat)\n";
+        const char *bout = lemma_eval_smtlib(ctx, bridge_unsat);
+        require_true(bout != NULL && strcmp(bout, "unsat\n") == 0, "bv2nat 128B alignment parity UNSAT without bit-blasting");
+
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.3 int2bv bounds");
+        require_true(lemma_set_bv_word_prop(ctx, 1) == LEMMA_OK, "re-enable word prop");
+        require_true(lemma_assert_smtlib(ctx, "(declare-const idx Int) (and (>= idx 256) (<= idx 511))") == LEMMA_OK, "assert idx in [256, 511]");
+        require_true(
+            lemma_bv_query_bounds64(ctx, "((_ int2bv 64) idx)", &umin, &umax, &kz, &ko) == LEMMA_SAT,
+            "query int2bv bounds from LIA"
+        );
+        require_true(umin == 256ULL && umax == 511ULL, "int2bv propagated [256, 511] from LIA to BvProp");
     }
 
     lemma_free(ctx);

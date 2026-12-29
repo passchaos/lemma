@@ -297,6 +297,18 @@ const NamedAssertion = struct {
     tracked_in_core: bool,
 };
 
+const ReplayEntry = struct {
+    scope_depth: usize,
+    is_assert: bool,
+    named_label: ?[]u8 = null,
+    text: []u8,
+
+    fn deinit(self: *ReplayEntry, allocator: Allocator) void {
+        if (self.named_label) |nl| allocator.free(nl);
+        allocator.free(self.text);
+    }
+};
+
 const NraAtom = struct {
     pos_lit: sat.Lit,
     terms: []nia_mod.NraSolver.Term,
@@ -467,6 +479,8 @@ pub const SmtLibRunner = struct {
     opt_produce_unsat_cores: bool = false,
     opt_print_success: bool = false,
     opt_bv_word_prop: bool = false,
+    opt_bv_word_prop_explicit: bool = false,
+    aig_bit_to_lia_var: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     proof_format: proof_io.ProofFormat = .text,
     portfolio_threads: u32 = 1,
     last_portfolio_proof: ?proof_io.OwnedProofBundle = null,
@@ -475,6 +489,9 @@ pub const SmtLibRunner = struct {
     defined_fun_list: std.ArrayList(DefinedFun) = .empty,
     named_assertions: std.ArrayList(NamedAssertion) = .empty,
     last_unsat_core_names: std.ArrayList([]u8) = .empty,
+    replay_log: std.ArrayList(ReplayEntry) = .empty,
+    last_assuming_core_texts: std.ArrayList([]u8) = .empty,
+    in_core_replay: bool = false,
 
     nra_solver: nia_mod.NraSolver,
     nra_atoms: std.ArrayList(NraAtom) = .empty,
@@ -522,6 +539,10 @@ pub const SmtLibRunner = struct {
         self.nra_atoms.deinit(self.allocator);
         self.nra_prod_cache.deinit(self.allocator);
         self.nra_solver.deinit();
+        for (self.last_assuming_core_texts.items) |at| self.allocator.free(at);
+        self.last_assuming_core_texts.deinit(self.allocator);
+        for (self.replay_log.items) |*re| re.deinit(self.allocator);
+        self.replay_log.deinit(self.allocator);
         for (self.last_unsat_core_names.items) |nm| self.allocator.free(nm);
         self.last_unsat_core_names.deinit(self.allocator);
         for (self.named_assertions.items) |na| self.allocator.free(na.name);
@@ -548,6 +569,7 @@ pub const SmtLibRunner = struct {
         self.objectives.deinit(self.allocator);
         if (self.last_portfolio_proof) |*pb| pb.deinit();
         self.last_obj_outcomes.deinit(self.allocator);
+        self.aig_bit_to_lia_var.deinit(self.allocator);
         self.int_const_euf.deinit(self.allocator);
         self.smt.deinit();
     }
@@ -559,6 +581,7 @@ pub const SmtLibRunner = struct {
         const keep_cores = self.opt_produce_unsat_cores;
         const keep_succ = self.opt_print_success;
         const keep_bv_wp = self.opt_bv_word_prop;
+        const keep_bv_wp_exp = self.opt_bv_word_prop_explicit;
         const keep_pfmt = self.proof_format;
         const keep_pf = self.portfolio_threads;
         const keep_cf = self.smt.sat.cancel_flag;
@@ -567,7 +590,8 @@ pub const SmtLibRunner = struct {
         fresh.opt_produce_models = keep_models;
         fresh.opt_produce_unsat_cores = keep_cores;
         fresh.opt_print_success = keep_succ;
-        fresh.opt_bv_word_prop = keep_bv_wp;
+        fresh.opt_bv_word_prop = if (keep_bv_wp_exp) keep_bv_wp else false;
+        fresh.opt_bv_word_prop_explicit = keep_bv_wp_exp;
         fresh.proof_format = keep_pfmt;
         fresh.portfolio_threads = keep_pf;
         fresh.smt.sat.cancel_flag = keep_cf;
@@ -630,6 +654,16 @@ pub const SmtLibRunner = struct {
             const popped = self.named_assertions.pop().?;
             self.allocator.free(popped.name);
         }
+        var write_i: usize = 0;
+        for (self.replay_log.items) |*re| {
+            if (re.is_assert and re.scope_depth > cur_depth) {
+                re.deinit(self.allocator);
+            } else {
+                self.replay_log.items[write_i] = re.*;
+                write_i += 1;
+            }
+        }
+        self.replay_log.shrinkRetainingCapacity(write_i);
     }
 
     /// Incrementally parses & asserts either bare SMT-LIB2 Boolean formulas (e.g. `"(>= x 5)"`)
@@ -736,6 +770,22 @@ pub const SmtLibRunner = struct {
     };
 
     pub fn run(self: *SmtLibRunner, script: []const u8, writer: anytype) SmtLibError!void {
+        if (!self.opt_bv_word_prop_explicit and !self.opt_produce_proofs and
+            !self.smt.enable_proof_log and !self.in_core_replay and self.fun_list.items.len == 0)
+        {
+            const has_bridge = std.mem.indexOf(u8, script, "bv2nat") != null or
+                std.mem.indexOf(u8, script, "bv2int") != null or
+                std.mem.indexOf(u8, script, "int2bv") != null;
+            if (has_bridge and
+                std.mem.indexOf(u8, script, ":bv-word-prop") == null and
+                std.mem.indexOf(u8, script, ":produce-proofs") == null and
+                std.mem.indexOf(u8, script, "to_fp") == null and
+                std.mem.indexOf(u8, script, "forall") == null and
+                std.mem.indexOf(u8, script, "exists") == null)
+            {
+                self.opt_bv_word_prop = true;
+            }
+        }
         var parser: Parser = .{ .src = script };
         while (try parser.parseNext(self.allocator)) |cmd_val| {
             var cmd = cmd_val;
@@ -750,6 +800,15 @@ pub const SmtLibRunner = struct {
         const op = cmd.list[0].atom;
 
         if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
+            if (std.mem.eql(u8, op, "set-logic") and cmd.list.len >= 2 and cmd.list[1] == .atom) {
+                const lg = cmd.list[1].atom;
+                if ((std.mem.eql(u8, lg, "QF_BVLIA") or std.mem.eql(u8, lg, "QF_UFBVLIA") or std.mem.eql(u8, lg, "QF_AUFBVLIA")) and
+                    !self.opt_bv_word_prop_explicit and !self.opt_produce_proofs and
+                    !self.smt.enable_proof_log and !self.in_core_replay)
+                {
+                    self.opt_bv_word_prop = true;
+                }
+            }
             if (self.opt_print_success) try writer.writeAll("success\n");
             return false;
         } else if (std.mem.eql(u8, op, "set-option")) {
@@ -766,13 +825,19 @@ pub const SmtLibRunner = struct {
                         self.opt_produce_models = opt_val;
                     } else if (std.mem.eql(u8, opt_name, ":produce-proofs")) {
                         self.opt_produce_proofs = opt_val;
-                        if (opt_val) self.smt.enableProofLog();
+                        if (opt_val) {
+                            self.smt.enableProofLog();
+                            if (!self.opt_bv_word_prop_explicit and self.fun_list.items.len == 0) {
+                                self.opt_bv_word_prop = false;
+                            }
+                        }
                     } else if (std.mem.eql(u8, opt_name, ":produce-unsat-cores")) {
                         self.opt_produce_unsat_cores = opt_val;
                     } else if (std.mem.eql(u8, opt_name, ":print-success")) {
                         self.opt_print_success = opt_val;
                     } else if (std.mem.eql(u8, opt_name, ":bv-word-prop")) {
                         self.opt_bv_word_prop = opt_val;
+                        self.opt_bv_word_prop_explicit = true;
                     } else if (std.mem.eql(u8, opt_name, ":proof-format")) {
                         if (proof_io.ProofFormat.parse(rv)) |pf| self.proof_format = pf;
                     }
@@ -786,7 +851,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.2.0\")\n");
+                    try writer.writeAll("(:version \"1.3.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -815,17 +880,21 @@ pub const SmtLibRunner = struct {
         } else if (std.mem.eql(u8, op, "declare-sort")) {
             if (cmd.list.len < 2 or cmd.list[1] != .atom) return error.ParseError;
             _ = try self.declareSort(cmd.list[1].atom);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "declare-datatype")) {
             try self.handleDeclareDatatype(cmd.list[1..]);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "declare-datatypes")) {
             try self.handleDeclareDatatypes(cmd.list[1..]);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "declare-const")) {
             if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
             const s = try self.parseSort(cmd.list[2]);
             try self.declareFun(cmd.list[1].atom, &.{}, s);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "declare-fun")) {
             if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
@@ -835,15 +904,19 @@ pub const SmtLibRunner = struct {
             for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
             const ret_sort = try self.parseSort(cmd.list[3]);
             try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "define-fun")) {
             try self.handleDefineFun(cmd.list[1..]);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "define-fun-rec")) {
             try self.handleDefineFunRec(cmd.list[1..]);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "define-funs-rec")) {
             try self.handleDefineFunsRec(cmd.list[1..]);
+            try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "assert")) {
             if (cmd.list.len != 2) return error.ParseError;
@@ -1120,7 +1193,8 @@ pub const SmtLibRunner = struct {
             .array => |a| a.term,
             .datatype => |d| d.term,
             .string => |st| st,
-            .reglan, .real, .bv_wide, .rounding_mode => return error.UnsupportedTerm,
+            .bv_wide => |bw| try self.smt.internSharedBvPropTerm(bw.width, bw.node),
+            .reglan, .real, .rounding_mode => return error.UnsupportedTerm,
             .int => |*li| try self.intToEufTerm(li),
             .bv => |bv_val| blk: {
                 const et = try self.smt.mkEufConst(self.smt.newFuncSymbol());
@@ -1179,6 +1253,14 @@ pub const SmtLibRunner = struct {
                 break :blk .{ .int = li };
             },
             .bv => |w| blk: {
+                if (w > 64 or self.opt_bv_word_prop) {
+                    if (self.smt.getSharedBvPropNode(term)) |sbp| {
+                        break :blk .{ .bv_wide = .{ .width = sbp.width, .node = sbp.node } };
+                    }
+                    const nid = self.smt.bv_prop.bvVar(w) catch return error.OutOfMemory;
+                    try self.smt.registerSharedBvPropTerm(term, w, nid);
+                    break :blk .{ .bv_wide = .{ .width = w, .node = nid } };
+                }
                 if (self.smt.getSharedBvVal(term)) |existing| break :blk .{ .bv = existing };
                 const fresh = try self.smt.bv.bvFresh(w);
                 try self.smt.registerSharedBvTerm(term, fresh);
@@ -1521,6 +1603,7 @@ pub const SmtLibRunner = struct {
                     while (k + 1 < args.len) : (k += 2) {
                         if (args[k] == .atom and std.mem.eql(u8, args[k].atom, ":named") and args[k + 1] == .atom and inner == .bool_) {
                             const sel = try self.smt.newBoolVar();
+                            self.smt.sat.freezeVar(sat.varOf(sel));
                             try self.smt.assertClause(&.{ sat.neg(sel), inner.bool_ });
                             try self.smt.assertClause(&.{ sel, sat.neg(inner.bool_) });
                             const ncopy = try self.allocator.dupe(u8, args[k + 1].atom);
@@ -2444,6 +2527,12 @@ pub const SmtLibRunner = struct {
         if (std.mem.eql(u8, op, "map")) {
             return self.evalMapArray(idx_list, args);
         }
+        if (std.mem.eql(u8, op, "int2bv")) {
+            if (idx_list.len != 3 or args.len != 1 or idx_list[2] != .atom) return error.ParseError;
+            const w_u16 = std.fmt.parseInt(u16, idx_list[2].atom, 10) catch return error.ParseError;
+            if (w_u16 == 0 or w_u16 > 128) return error.InvalidWidth;
+            return self.evalInt2Bv(@intCast(w_u16), args[0]);
+        }
         if (std.mem.eql(u8, op, "extract")) {
             if (idx_list.len != 4 or args.len != 1 or idx_list[2] != .atom or idx_list[3] != .atom) return error.ParseError;
             const hi = std.fmt.parseInt(u8, idx_list[2].atom, 10) catch return error.ParseError;
@@ -2844,7 +2933,142 @@ pub const SmtLibRunner = struct {
         return .{ .bool_ = try self.smt.mkBvPropPred(pred) };
     }
 
+    fn ensureAigBitLiaVar(self: *SmtLibRunner, al: bv_mod.AigLit) SmtLibError!u32 {
+        if (self.aig_bit_to_lia_var.get(al)) |existing| return existing;
+
+        self.smt.backtrackToRoot();
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+        self.smt.sat.scope_lits.items.len = 0;
+        defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+        try self.aig_bit_to_lia_var.ensureUnusedCapacity(self.allocator, 1);
+        const sat_lit = try self.smt.blastBvPred(al);
+        const b_var = try self.smt.newIntVar();
+        const ge0 = try self.smt.mkLiaGe(&.{.{ .var_id = b_var, .coeff = 1 }}, 0);
+        try self.smt.assertLit(ge0);
+        const le1 = try self.smt.mkLiaLe(&.{.{ .var_id = b_var, .coeff = 1 }}, 1);
+        try self.smt.assertLit(le1);
+        const ge1 = try self.smt.mkLiaGe(&.{.{ .var_id = b_var, .coeff = 1 }}, 1);
+        const le0 = try self.smt.mkLiaLe(&.{.{ .var_id = b_var, .coeff = 1 }}, 0);
+        try self.smt.assertClause(&.{ sat.neg(sat_lit), ge1 });
+        try self.smt.assertClause(&.{ sat_lit, le0 });
+
+        self.aig_bit_to_lia_var.putAssumeCapacity(al, b_var);
+        return b_var;
+    }
+
+    fn linearIntToLiaVar(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!u32 {
+        if (li.terms.items.len == 1 and li.terms.items[0].coeff == 1 and li.constant == 0) {
+            return li.terms.items[0].var_id;
+        }
+        self.smt.backtrackToRoot();
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+        self.smt.sat.scope_lits.items.len = 0;
+        defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+        const pv = try self.smt.newIntVar();
+        var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+        defer eq_terms.deinit(self.allocator);
+        try eq_terms.append(self.allocator, .{ .var_id = pv, .coeff = 1 });
+        for (li.terms.items) |t| {
+            const nc = expr.checkedSub(0, t.coeff) orelse return error.Overflow;
+            try eq_terms.append(self.allocator, .{ .var_id = t.var_id, .coeff = nc });
+        }
+        const eq_lit = try self.smt.mkLiaEq(eq_terms.items, li.constant);
+        try self.smt.assertLit(eq_lit);
+        return pv;
+    }
+
+    fn evalBv2Nat(self: *SmtLibRunner, arg: SExpr) SmtLibError!EvalVal {
+        var av = try self.evalTerm(arg);
+        defer av.deinit(self.allocator);
+        switch (av) {
+            .bv_wide => |bw| {
+                if (bw.width > 127) return error.InvalidWidth;
+                if (self.smt.bv_prop.nodes.items[bw.node].op == .const_) {
+                    const raw = self.smt.bv_prop.nodes.items[bw.node].imm & bv_prop_mod.widthMask128(bw.width);
+                    if (raw > @as(u128, @intCast(std.math.maxInt(i128)))) return error.Overflow;
+                    return .{ .int = .{ .constant = @intCast(raw) } };
+                }
+                const lv = try self.smt.mkBvProp2Nat(bw.node);
+                return try self.liaVarToEvalInt(lv);
+            },
+            .bv => |bval| {
+                if (bval.isConst()) |cval| {
+                    return .{ .int = .{ .constant = @intCast(cval) } };
+                }
+                var out: LinearInt = .{};
+                errdefer out.deinit(self.allocator);
+                for (0..bval.width) |bit_k| {
+                    const al = bval.bits[bit_k];
+                    const weight: i128 = @as(i128, 1) << @intCast(bit_k);
+                    if (al == bv_mod.aig_false) continue;
+                    if (al == bv_mod.aig_true) {
+                        out.constant = expr.checkedAdd(out.constant, weight) orelse return error.Overflow;
+                        continue;
+                    }
+                    const b_var = try self.ensureAigBitLiaVar(al);
+                    var single: LinearInt = .{};
+                    defer single.deinit(self.allocator);
+                    try single.terms.append(self.allocator, .{ .var_id = b_var, .coeff = 1 });
+                    try out.addScaled(self.allocator, &single, weight);
+                }
+                return .{ .int = out };
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    fn evalInt2Bv(self: *SmtLibRunner, w: u8, arg: SExpr) SmtLibError!EvalVal {
+        var li = try self.evalInt(arg);
+        defer li.deinit(self.allocator);
+
+        if (li.isConst()) |ic| {
+            const raw: u128 = @as(u128, @bitCast(ic)) & bv_prop_mod.widthMask128(w);
+            if (w <= 64 and !self.opt_bv_word_prop) {
+                return .{ .bv = try bv_mod.BvBuilder.bvConst(w, @truncate(raw)) };
+            }
+            const nid = self.smt.bv_prop.bvConst(raw, w) catch return error.OutOfMemory;
+            return .{ .bv_wide = .{ .width = w, .node = nid } };
+        }
+
+        if (w > 64 or self.opt_bv_word_prop) {
+            if (w > 126) return error.InvalidWidth;
+            const lv = try self.linearIntToLiaVar(&li);
+            const nid = try self.smt.mkInt2BvProp(w, lv);
+            return .{ .bv_wide = .{ .width = w, .node = nid } };
+        }
+
+        // Exact `<= 64`-bit AIG + modular LIA bit coupling (`li == 2^w * q + sum 2^k * b_k`):
+        self.smt.backtrackToRoot();
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+        self.smt.sat.scope_lits.items.len = 0;
+        defer self.smt.sat.scope_lits.items.len = saved_scopes;
+
+        const res_bv = try self.smt.bv.bvFresh(w);
+        const q_var = try self.smt.newIntVar();
+        const modulus: i128 = @as(i128, 1) << @intCast(w);
+
+        var eq_terms: std.ArrayList(lia_mod.Term) = .empty;
+        defer eq_terms.deinit(self.allocator);
+        try eq_terms.appendSlice(self.allocator, li.terms.items);
+        try eq_terms.append(self.allocator, .{ .var_id = q_var, .coeff = -modulus });
+        for (0..w) |bit_k| {
+            const b_var = try self.ensureAigBitLiaVar(res_bv.bits[bit_k]);
+            const weight: i128 = @as(i128, 1) << @intCast(bit_k);
+            try eq_terms.append(self.allocator, .{ .var_id = b_var, .coeff = -weight });
+        }
+        const rhs = expr.checkedSub(0, li.constant) orelse return error.Overflow;
+        const eq_lit = try self.smt.mkLiaEq(eq_terms.items, rhs);
+        try self.smt.assertLit(eq_lit);
+        return .{ .bv = res_bv };
+    }
+
     fn tryEvalBvOp(self: *SmtLibRunner, op: []const u8, args: []const SExpr) SmtLibError!?EvalVal {
+        if (std.mem.eql(u8, op, "bv2nat") or std.mem.eql(u8, op, "bv2int")) {
+            if (args.len != 1) return error.ArityMismatch;
+            return try self.evalBv2Nat(args[0]);
+        }
         const is_unary = std.mem.eql(u8, op, "bvnot") or std.mem.eql(u8, op, "bvneg");
         const is_bin = std.mem.eql(u8, op, "concat") or
             std.mem.eql(u8, op, "bvadd") or std.mem.eql(u8, op, "bvsub") or std.mem.eql(u8, op, "bvmul") or
@@ -3035,6 +3259,42 @@ pub const SmtLibRunner = struct {
         return null;
     }
 
+    fn recordReplayCmd(self: *SmtLibRunner, cmd: SExpr) Allocator.Error!void {
+        if (self.in_core_replay) return;
+        if (!self.opt_produce_proofs and !self.smt.enable_proof_log) return;
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        var lw = ListWriter{ .allocator = self.allocator, .list = &buf };
+        try writeSExpr(&lw, cmd);
+        const text = try buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(text);
+        try self.replay_log.append(self.allocator, .{
+            .scope_depth = self.smt.sat.scope_lits.items.len,
+            .is_assert = false,
+            .named_label = null,
+            .text = text,
+        });
+    }
+
+    fn recordReplayAssertion(self: *SmtLibRunner, inner_body: SExpr, named_opt: ?[]const u8) Allocator.Error!void {
+        if (self.in_core_replay) return;
+        if (!self.opt_produce_proofs and !self.smt.enable_proof_log) return;
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        var lw = ListWriter{ .allocator = self.allocator, .list = &buf };
+        try writeSExpr(&lw, inner_body);
+        const text = try buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(text);
+        const lbl_copy: ?[]u8 = if (named_opt) |nm| try self.allocator.dupe(u8, nm) else null;
+        errdefer if (lbl_copy) |lc| self.allocator.free(lc);
+        try self.replay_log.append(self.allocator, .{
+            .scope_depth = self.smt.sat.scope_lits.items.len,
+            .is_assert = true,
+            .named_label = lbl_copy,
+            .text = text,
+        });
+    }
+
     fn handleAssert(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
         self.smt.backtrackToRoot();
         const before_named = self.named_assertions.items.len;
@@ -3042,17 +3302,19 @@ pub const SmtLibRunner = struct {
         defer v.deinit(self.allocator);
         if (v != .bool_) return error.TypeMismatch;
 
-        // If `:produce-unsat-cores true` AND top-level `(! phi :named sym)` created a named selector,
-        // track it as a core assumption instead of permanently fixing the unit literal!
-        if (self.opt_produce_unsat_cores and self.named_assertions.items.len > before_named and
+        // Track top-level `(! phi :named sym)` assertions automatically as assumable core literals
+        // (unless inside `in_core_replay`, where we assert directly at root for proof logging!).
+        if (!self.in_core_replay and self.named_assertions.items.len > before_named and
             body == .list and body.list.len >= 4 and body.list[0] == .atom and std.mem.eql(u8, body.list[0].atom, "!"))
         {
             const last_idx = self.named_assertions.items.len - 1;
             if (self.named_assertions.items[last_idx].lit == v.bool_) {
                 self.named_assertions.items[last_idx].tracked_in_core = true;
+                try self.recordReplayAssertion(body.list[1], self.named_assertions.items[last_idx].name);
                 return;
             }
         }
+        try self.recordReplayAssertion(body, null);
         try self.smt.assertLit(v.bool_);
     }
 
@@ -3699,14 +3961,26 @@ pub const SmtLibRunner = struct {
     // --- `check-sat`, `check-sat-assuming`, Portfolio, QF_NRA, & UNSAT Core ---
 
     fn handleCheckSatAssuming(self: *SmtLibRunner, items: []const SExpr) SmtLibError!smt_mod.SolveResult {
+        const need_core = self.opt_produce_unsat_cores or self.opt_produce_proofs or self.smt.enable_proof_log;
+        var assumps: std.ArrayList(sat.Lit) = .empty;
+        defer assumps.deinit(self.allocator);
+        try assumps.ensureTotalCapacity(self.allocator, items.len);
+
+        if (!need_core) {
+            for (items) |it| {
+                const lit = try self.evalBool(it);
+                self.smt.sat.freezeVar(sat.varOf(lit));
+                assumps.appendAssumeCapacity(lit);
+            }
+            return self.runCheckSatOrOptimize(assumps.items);
+        }
+
         const LabelPair = struct { name: []u8, lit: sat.Lit };
         var pairs: std.ArrayList(LabelPair) = .empty;
         defer {
             for (pairs.items) |p| self.allocator.free(p.name);
             pairs.deinit(self.allocator);
         }
-        var assumps: std.ArrayList(sat.Lit) = .empty;
-        defer assumps.deinit(self.allocator);
 
         for (items) |it| {
             var label_buf: std.ArrayList(u8) = .empty;
@@ -3717,22 +3991,54 @@ pub const SmtLibRunner = struct {
             errdefer self.allocator.free(label);
 
             const lit = try self.evalBool(it);
-            // Fresh assumption selector if `lit` could alias an existing literal, or direct if pure variable!
-            try assumps.append(self.allocator, lit);
+            self.smt.sat.freezeVar(sat.varOf(lit));
+            assumps.appendAssumeCapacity(lit);
             try pairs.append(self.allocator, .{ .name = label, .lit = lit });
         }
 
         const res = try self.runCheckSatOrOptimize(assumps.items);
-        if (res == .unsat) {
-            // Augment `last_unsat_core_names` with any `check-sat-assuming` assumptions in `sat.unsatCore()`!
-            const raw_core = self.smt.sat.unsatCore();
+        if (res == .unsat and pairs.items.len > 0) {
+            // Minimize `assumps` via QuickXplain (under the already-minimized `:named` core!)
+            var bg_named: std.ArrayList(sat.Lit) = .empty;
+            defer bg_named.deinit(self.allocator);
+            for (self.named_assertions.items) |na| {
+                if (!na.tracked_in_core) continue;
+                for (self.last_unsat_core_names.items) |cnm| {
+                    if (std.mem.eql(u8, na.name, cnm)) {
+                        try bg_named.append(self.allocator, na.lit);
+                        break;
+                    }
+                }
+            }
+
+            var cand_assumps: std.ArrayList(sat.Lit) = .empty;
+            defer cand_assumps.deinit(self.allocator);
+            for (assumps.items) |al| {
+                var dup = false;
+                for (cand_assumps.items) |prev| if (prev == al) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) try cand_assumps.append(self.allocator, al);
+            }
+
+            var min_extra: std.ArrayList(sat.Lit) = .empty;
+            defer min_extra.deinit(self.allocator);
+            if ((try self.runCheckSatRaw(bg_named.items)) != .unsat) {
+                try self.quickXplainRunnerRec(&bg_named, cand_assumps.items, &min_extra);
+            }
+
             for (pairs.items) |p| {
                 var in_core = false;
-                for (raw_core) |cl| if (cl == p.lit) {
+                for (min_extra.items) |cl| if (cl == p.lit) {
                     in_core = true;
                     break;
                 };
-                if (in_core or raw_core.len == 0) {
+                if (in_core) {
+                    const text_copy = try self.allocator.dupe(u8, p.name);
+                    errdefer self.allocator.free(text_copy);
+                    try self.last_assuming_core_texts.append(self.allocator, text_copy);
+
                     var already = false;
                     for (self.last_unsat_core_names.items) |ex| if (std.mem.eql(u8, ex, p.name)) {
                         already = true;
@@ -3740,6 +4046,7 @@ pub const SmtLibRunner = struct {
                     };
                     if (!already) {
                         const c = try self.allocator.dupe(u8, p.name);
+                        errdefer self.allocator.free(c);
                         try self.last_unsat_core_names.append(self.allocator, c);
                     }
                 }
@@ -3809,8 +4116,22 @@ pub const SmtLibRunner = struct {
         return pres.result;
     }
 
-    /// Exports the latest UNSAT proof bundle (either from parallel `PortfolioSolver.solveWithProof`
-    /// or from `SmtSolver.buildProof`).
+    /// Formats the latest QuickXplain-minimized UNSAT core as `"(a1 a2 ...)"` (without trailing newline).
+    pub fn getUnsatCoreToString(self: *const SmtLibRunner, allocator: Allocator) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.append(allocator, '(');
+        for (self.last_unsat_core_names.items, 0..) |nm, i| {
+            if (i > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, nm);
+        }
+        try out.append(allocator, ')');
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Exports the latest UNSAT proof bundle (either from parallel `PortfolioSolver.solveWithProof`,
+    /// direct root `SmtSolver.buildProof`, or core-guided root proof replay over the QuickXplain MUS
+    /// across `QF_LIA`, `QF_BV`, `QF_ABV`, `QF_SLIA`, and `QF_FP`).
     pub fn buildProof(self: *const SmtLibRunner, allocator: Allocator) Allocator.Error!proof_io.OwnedProofBundle {
         if (self.last_portfolio_proof) |*pb| {
             const bin = try proof_io.serializeBinary(allocator, pb.asProblem(), pb.cert);
@@ -3820,7 +4141,82 @@ pub const SmtLibRunner = struct {
                 error.InvalidFormat, error.UnexpectedEof => unreachable,
             };
         }
-        return self.smt.buildProof(allocator);
+        var direct = try self.smt.buildProof(allocator);
+        var owns_direct = true;
+        errdefer if (owns_direct) direct.deinit();
+        if (try direct.verifyChecked()) {
+            owns_direct = false;
+            return direct;
+        }
+        if (self.in_core_replay or self.replay_log.items.len == 0) {
+            owns_direct = false;
+            return direct;
+        }
+        owns_direct = false;
+        direct.deinit();
+        return self.replayCoreProof(allocator);
+    }
+
+    fn replayCoreProof(self: *const SmtLibRunner, allocator: Allocator) Allocator.Error!proof_io.OwnedProofBundle {
+        var script: std.ArrayList(u8) = .empty;
+        defer script.deinit(allocator);
+        var lw = ListWriter{ .allocator = allocator, .list = &script };
+
+        for (self.replay_log.items) |entry| {
+            if (!entry.is_assert) {
+                try lw.writeAll(entry.text);
+                try lw.writeAll("\n");
+            } else if (entry.named_label) |lbl| {
+                var in_core = false;
+                for (self.last_unsat_core_names.items) |cnm| {
+                    if (std.mem.eql(u8, cnm, lbl)) {
+                        in_core = true;
+                        break;
+                    }
+                }
+                if (in_core) {
+                    try lw.print("(assert {s})\n", .{entry.text});
+                }
+            } else {
+                try lw.print("(assert {s})\n", .{entry.text});
+            }
+        }
+        for (self.last_assuming_core_texts.items) |atext| {
+            try lw.print("(assert {s})\n", .{atext});
+        }
+
+        var sub = try SmtLibRunner.initWithProofLog(allocator);
+        defer sub.deinit();
+        sub.in_core_replay = true;
+        // Lower `<= 64`-bit `QF_BV` / `QF_ABV` / `QF_BVLIA` to exact AIG Tseitin clauses for 624L `ProofChecker` verification!
+        sub.opt_bv_word_prop = false;
+        sub.opt_bv_word_prop_explicit = true;
+        sub.opt_produce_proofs = true;
+
+        var discard: std.ArrayList(u8) = .empty;
+        defer discard.deinit(allocator);
+        var dw = ListWriter{ .allocator = allocator, .list = &discard };
+
+        sub.run(script.items, &dw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.smt.buildProof(allocator),
+        };
+        const r = sub.checkSatDirect() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.smt.buildProof(allocator),
+        };
+        if (r != .unsat) return self.smt.buildProof(allocator);
+        return sub.smt.buildProof(allocator);
+    }
+
+    fn runCheckSatRaw(self: *SmtLibRunner, assumps: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
+        if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) {
+            return self.solveFpLoop(assumps);
+        }
+        if (self.nra_solver.vars.items.len > 0) {
+            return self.solveNraLoop(assumps);
+        }
+        return self.smt.checkSatWithAssumptions(assumps);
     }
 
     fn runCheckSatOrOptimize(self: *SmtLibRunner, extra_assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
@@ -3832,6 +4228,8 @@ pub const SmtLibRunner = struct {
         self.last_maxsmt_cost = null;
         for (self.last_unsat_core_names.items) |nm| self.allocator.free(nm);
         self.last_unsat_core_names.clearRetainingCapacity();
+        for (self.last_assuming_core_texts.items) |at| self.allocator.free(at);
+        self.last_assuming_core_texts.clearRetainingCapacity();
         if (self.last_fp_node_vals) |fv| {
             self.allocator.free(fv);
             self.last_fp_node_vals = null;
@@ -3854,20 +4252,17 @@ pub const SmtLibRunner = struct {
         }
         try all_assumps.appendSlice(self.allocator, extra_assumptions);
 
-        if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) {
-            return self.solveFpLoop(all_assumps.items);
-        }
-
-        if (self.nra_solver.vars.items.len > 0) {
-            return self.solveNraLoop(all_assumps.items);
-        }
-
         if (self.soft_clauses.items.len == 0 and self.objectives.items.len == 0) {
-            if (self.canUsePurePortfolio(all_assumps.items)) {
+            if (self.canUsePurePortfolio(all_assumps.items) and
+                self.fp_engine.atoms.items.len == 0 and self.fp_engine.var_nodes.items.len == 0 and
+                self.nra_solver.vars.items.len == 0)
+            {
                 return self.runPortfolioCheckSat();
             }
-            const res = try self.smt.checkSatWithAssumptions(all_assumps.items);
-            if (res == .unsat) try self.populateNamedUnsatCore();
+            const res = try self.runCheckSatRaw(all_assumps.items);
+            if (res == .unsat) {
+                try self.populateMinimizedNamedUnsatCore(extra_assumptions);
+            }
             return res;
         }
 
@@ -3901,23 +4296,114 @@ pub const SmtLibRunner = struct {
         };
     }
 
-    fn populateNamedUnsatCore(self: *SmtLibRunner) Allocator.Error!void {
-        const raw_core = self.smt.sat.unsatCore();
-        for (self.named_assertions.items) |na| {
-            if (!na.tracked_in_core) continue;
-            var hit = raw_core.len == 0 and self.smt.sat.unsat_at_root;
-            for (raw_core) |cl| {
-                if (cl == na.lit) {
+    fn populateMinimizedNamedUnsatCore(self: *SmtLibRunner, extra_assumptions: []const sat.Lit) SmtLibError!void {
+        // 1. Collect candidate `:named` literals filtered by backward-cone `sat.unsatCore()`:
+        var cands: std.ArrayList(sat.Lit) = .empty;
+        defer cands.deinit(self.allocator);
+        {
+            const raw_core = self.smt.sat.unsatCore();
+            for (self.named_assertions.items) |na| {
+                if (!na.tracked_in_core) continue;
+                var hit = (raw_core.len == 0);
+                for (raw_core) |cl| if (cl == na.lit) {
                     hit = true;
                     break;
-                }
-            }
-            if (hit) {
-                const c = try self.allocator.dupe(u8, na.name);
-                errdefer self.allocator.free(c);
-                try self.last_unsat_core_names.append(self.allocator, c);
+                };
+                if (!hit) continue;
+                var dup = false;
+                for (cands.items) |prev| if (prev == na.lit) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) try cands.append(self.allocator, na.lit);
             }
         }
+        if (cands.items.len == 0) return;
+
+        // 2. Check if unnamed assertions + `extra_assumptions` are already UNSAT without any `:named` assertion:
+        if ((try self.runCheckSatRaw(extra_assumptions)) == .unsat) {
+            return;
+        }
+
+        // 3. Run Junker's QuickXplain (`O(k log(n/k))`) to extract a strictly 1-minimal MUS!
+        var min_lits: std.ArrayList(sat.Lit) = .empty;
+        defer min_lits.deinit(self.allocator);
+        if (cands.items.len == 1) {
+            try min_lits.append(self.allocator, cands.items[0]);
+        } else {
+            var bg: std.ArrayList(sat.Lit) = .empty;
+            defer bg.deinit(self.allocator);
+            try bg.appendSlice(self.allocator, extra_assumptions);
+            try self.quickXplainRunnerRec(&bg, cands.items, &min_lits);
+        }
+
+        for (self.named_assertions.items) |na| {
+            if (!na.tracked_in_core) continue;
+            var hit = false;
+            for (min_lits.items) |ml| if (ml == na.lit) {
+                hit = true;
+                break;
+            };
+            if (hit) {
+                var dup_name = false;
+                for (self.last_unsat_core_names.items) |ex| if (std.mem.eql(u8, ex, na.name)) {
+                    dup_name = true;
+                    break;
+                };
+                if (!dup_name) {
+                    const c = try self.allocator.dupe(u8, na.name);
+                    errdefer self.allocator.free(c);
+                    try self.last_unsat_core_names.append(self.allocator, c);
+                }
+            }
+        }
+    }
+
+    fn quickXplainRunnerRec(
+        self: *SmtLibRunner,
+        bg: *std.ArrayList(sat.Lit),
+        cands: []const sat.Lit,
+        out_core: *std.ArrayList(sat.Lit),
+    ) SmtLibError!void {
+        if (cands.len == 0) return;
+        if (cands.len == 1) {
+            try out_core.append(self.allocator, cands[0]);
+            return;
+        }
+        const mid = cands.len / 2;
+        const c1 = cands[0..mid];
+        const c2 = cands[mid..];
+
+        const bg_mark = bg.items.len;
+        defer bg.shrinkRetainingCapacity(bg_mark);
+        try bg.appendSlice(self.allocator, c1);
+
+        if ((try self.runCheckSatRaw(bg.items)) == .unsat) {
+            var narrowed: std.ArrayList(sat.Lit) = .empty;
+            defer narrowed.deinit(self.allocator);
+            const rc = self.smt.sat.unsatCore();
+            for (c1) |l| {
+                var hit = (rc.len == 0);
+                for (rc) |cl| if (cl == l) {
+                    hit = true;
+                    break;
+                };
+                if (hit) try narrowed.append(self.allocator, l);
+            }
+            bg.shrinkRetainingCapacity(bg_mark);
+            return self.quickXplainRunnerRec(bg, narrowed.items, out_core);
+        }
+
+        var delta2: std.ArrayList(sat.Lit) = .empty;
+        defer delta2.deinit(self.allocator);
+        try self.quickXplainRunnerRec(bg, c2, &delta2);
+
+        bg.shrinkRetainingCapacity(bg_mark);
+        try bg.appendSlice(self.allocator, delta2.items);
+        if ((try self.runCheckSatRaw(bg.items)) != .unsat) {
+            try self.quickXplainRunnerRec(bg, c1, out_core);
+        }
+        try out_core.appendSlice(self.allocator, delta2.items);
     }
 
     fn solveNraLoop(self: *SmtLibRunner, assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
@@ -3925,10 +4411,7 @@ pub const SmtLibRunner = struct {
         var iter: u32 = 0;
         while (iter < 256) : (iter += 1) {
             const bres = try self.smt.checkSatWithAssumptions(assumptions);
-            if (bres == .unsat) {
-                try self.populateNamedUnsatCore();
-                return .unsat;
-            }
+            if (bres == .unsat) return .unsat;
             if (bres == .unknown) return .unknown;
 
             var active_indices: std.ArrayList(usize) = .empty;
@@ -3958,6 +4441,7 @@ pub const SmtLibRunner = struct {
 
             switch (nres) {
                 .sat => |pt| {
+                    if (self.last_nra_model) |old_pt| self.allocator.free(old_pt);
                     self.last_nra_model = pt;
                     return .sat;
                 },
@@ -5007,10 +5491,7 @@ pub const SmtLibRunner = struct {
         var iter: u32 = 0;
         while (iter < 512) : (iter += 1) {
             const bres = try self.smt.checkSatWithAssumptions(assumptions);
-            if (bres == .unsat) {
-                try self.populateNamedUnsatCore();
-                return .unsat;
-            }
+            if (bres == .unsat) return .unsat;
             if (bres == .unknown) return .unknown;
 
             var active_idxs: std.ArrayList(usize) = .empty;
@@ -5037,7 +5518,8 @@ pub const SmtLibRunner = struct {
             const abs_doms = try self.allocator.alloc(fp_mod.FpAbsVal, n_nodes);
             defer self.allocator.free(abs_doms);
 
-            if (self.fp_engine.enable_abs_pruning and !want_proof) {
+            const want_root_proof = want_proof and assumptions.len == 0 and self.smt.sat.scope_lits.items.len == 0;
+            if (self.fp_engine.enable_abs_pruning and !want_root_proof) {
                 if (self.fp_engine.propagateAbstractDomains(active_idxs.items, active_signs.items, abs_doms)) {
                     self.fp_engine.stats.abs_pruned_unsat += 1;
                     if (active_idxs.items.len == 0) return .unsat;

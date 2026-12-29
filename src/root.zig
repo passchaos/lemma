@@ -50,6 +50,9 @@ pub const nlsat = @import("nlsat.zig");
 // Phase 9 Zero-Overhead C99 ABI (`liblemma.a` / `liblemma.so`)
 pub const c_abi = @import("c_abi.zig");
 
+// Phase 13 Sparse Column-Indexed Rational Simplex (`SparseTableau`)
+pub const simplex = @import("simplex.zig");
+
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
 pub const VarId = expr.VarId;

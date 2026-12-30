@@ -22,6 +22,8 @@ const proof_mod = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 const portfolio_mod = @import("portfolio.zig");
 const qe_mod = @import("qe.zig");
+const chc_mod = @import("chc.zig");
+const trans_mod = @import("transcendental.zig");
 
 pub const SmtLibError = smt_mod.Error || fp_mod.FpError || error{
     ParseError,
@@ -508,6 +510,13 @@ pub const SmtLibRunner = struct {
     last_fp_from_softfloat: bool = false,
     has_shared_euf_fp: bool = false,
 
+    // Phase 16 (`v1.6.0`): `HORN` / `SPACER` CHC state & `QF_NRA_TRANS` transcendental defs
+    is_horn_mode: bool = false,
+    chc_script_buf: std.ArrayList(u8) = .empty,
+    last_chc_model_str: ?[]u8 = null,
+    trans_defs: std.ArrayList(TransVarDef) = .empty,
+    div_defs: std.ArrayList(DivVarDef) = .empty,
+
     pub fn init(allocator: Allocator) Allocator.Error!SmtLibRunner {
         return initInternal(allocator, false);
     }
@@ -532,7 +541,39 @@ pub const SmtLibRunner = struct {
         return r;
     }
 
+    const TransVarDef = struct {
+        out_var: u32,
+        op: trans_mod.UnaryOp,
+        arg_terms: []nia_mod.NraSolver.Term,
+        arg_const: f64,
+
+        fn deinit(self: *TransVarDef, allocator: Allocator) void {
+            if (self.arg_terms.len > 0) allocator.free(self.arg_terms);
+        }
+    };
+
+    const DivVarDef = struct {
+        out_var: u32,
+        eq_iq_idx: usize,
+        prod_var: u32,
+        num_terms: []nia_mod.NraSolver.Term,
+        num_const: f64,
+        den_terms: []nia_mod.NraSolver.Term,
+        den_const: f64,
+
+        fn deinit(self: *DivVarDef, allocator: Allocator) void {
+            if (self.num_terms.len > 0) allocator.free(self.num_terms);
+            if (self.den_terms.len > 0) allocator.free(self.den_terms);
+        }
+    };
+
     pub fn deinit(self: *SmtLibRunner) void {
+        for (self.div_defs.items) |*dd| dd.deinit(self.allocator);
+        self.div_defs.deinit(self.allocator);
+        for (self.trans_defs.items) |*td| td.deinit(self.allocator);
+        self.trans_defs.deinit(self.allocator);
+        if (self.last_chc_model_str) |cm| if (cm.len > 0) self.allocator.free(cm);
+        self.chc_script_buf.deinit(self.allocator);
         if (self.last_fp_node_vals) |fv| self.allocator.free(fv);
         if (self.last_fp_rm_vals) |rv| self.allocator.free(rv);
         self.fp_engine.deinit();
@@ -639,6 +680,10 @@ pub const SmtLibRunner = struct {
             std.mem.eql(u8, op, "maximize") or
             std.mem.eql(u8, op, "push") or
             std.mem.eql(u8, op, "pop") or
+            std.mem.eql(u8, op, "declare-rel") or
+            std.mem.eql(u8, op, "declare-var") or
+            std.mem.eql(u8, op, "rule") or
+            std.mem.eql(u8, op, "query") or
             std.mem.eql(u8, op, "reset") or
             std.mem.eql(u8, op, "reset-assertions");
     }
@@ -1840,7 +1885,10 @@ pub const SmtLibRunner = struct {
         if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
             if (std.mem.eql(u8, op, "set-logic") and cmd.list.len >= 2 and cmd.list[1] == .atom) {
                 const lg = cmd.list[1].atom;
-                if ((std.mem.eql(u8, lg, "QF_BVLIA") or std.mem.eql(u8, lg, "QF_UFBVLIA") or std.mem.eql(u8, lg, "QF_AUFBVLIA")) and
+                if (std.mem.eql(u8, lg, "HORN")) {
+                    self.is_horn_mode = true;
+                    try self.appendChcCommand(cmd);
+                } else if ((std.mem.eql(u8, lg, "QF_BVLIA") or std.mem.eql(u8, lg, "QF_UFBVLIA") or std.mem.eql(u8, lg, "QF_AUFBVLIA")) and
                     !self.opt_bv_word_prop_explicit and !self.opt_produce_proofs and
                     !self.smt.enable_proof_log and !self.in_core_replay)
                 {
@@ -1889,7 +1937,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.5.0\")\n");
+                    try writer.writeAll("(:version \"1.6.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -1928,21 +1976,42 @@ pub const SmtLibRunner = struct {
             try self.handleDeclareDatatypes(cmd.list[1..]);
             try self.recordReplayCmd(cmd);
             if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "declare-rel") or std.mem.eql(u8, op, "declare-var") or std.mem.eql(u8, op, "rule")) {
+            self.is_horn_mode = true;
+            try self.appendChcCommand(cmd);
+            if (self.opt_print_success) try writer.writeAll("success\n");
+        } else if (std.mem.eql(u8, op, "query")) {
+            self.is_horn_mode = true;
+            const res = try self.runHornSolve(cmd);
+            self.last_result = res;
+            switch (res) {
+                .sat => try writer.writeAll("sat\n"),
+                .unsat => try writer.writeAll("unsat\n"),
+                .unknown => try writer.writeAll("unknown\n"),
+            }
         } else if (std.mem.eql(u8, op, "declare-const")) {
-            if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
-            const s = try self.parseSort(cmd.list[2]);
-            try self.declareFun(cmd.list[1].atom, &.{}, s);
-            try self.recordReplayCmd(cmd);
+            if (self.is_horn_mode) {
+                try self.appendChcCommand(cmd);
+            } else {
+                if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
+                const s = try self.parseSort(cmd.list[2]);
+                try self.declareFun(cmd.list[1].atom, &.{}, s);
+                try self.recordReplayCmd(cmd);
+            }
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "declare-fun")) {
-            if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
-            const args_sexpr = cmd.list[2].list;
-            const arg_sorts = try self.allocator.alloc(Sort, args_sexpr.len);
-            defer self.allocator.free(arg_sorts);
-            for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
-            const ret_sort = try self.parseSort(cmd.list[3]);
-            try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
-            try self.recordReplayCmd(cmd);
+            if (self.is_horn_mode) {
+                try self.appendChcCommand(cmd);
+            } else {
+                if (cmd.list.len != 4 or cmd.list[1] != .atom or cmd.list[2] != .list) return error.ParseError;
+                const args_sexpr = cmd.list[2].list;
+                const arg_sorts = try self.allocator.alloc(Sort, args_sexpr.len);
+                defer self.allocator.free(arg_sorts);
+                for (args_sexpr, 0..) |as, idx| arg_sorts[idx] = try self.parseSort(as);
+                const ret_sort = try self.parseSort(cmd.list[3]);
+                try self.declareFun(cmd.list[1].atom, arg_sorts, ret_sort);
+                try self.recordReplayCmd(cmd);
+            }
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "define-fun")) {
             try self.handleDefineFun(cmd.list[1..]);
@@ -1958,7 +2027,11 @@ pub const SmtLibRunner = struct {
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "assert")) {
             if (cmd.list.len != 2) return error.ParseError;
-            try self.handleAssert(cmd.list[1]);
+            if (self.is_horn_mode) {
+                try self.appendChcCommand(cmd);
+            } else {
+                try self.handleAssert(cmd.list[1]);
+            }
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "push")) {
             var n: u32 = 1;
@@ -1996,7 +2069,10 @@ pub const SmtLibRunner = struct {
             try self.objectives.append(self.allocator, .{ .direction = dir, .terms = copy, .constant = li.constant });
             if (self.opt_print_success) try writer.writeAll("success\n");
         } else if (std.mem.eql(u8, op, "check-sat")) {
-            const res = try self.runCheckSatOrOptimize(&.{});
+            const res = if (self.is_horn_mode)
+                try self.runHornSolve(null)
+            else
+                try self.runCheckSatOrOptimize(&.{});
             self.last_result = res;
             switch (res) {
                 .sat => try writer.writeAll("sat\n"),
@@ -2022,7 +2098,11 @@ pub const SmtLibRunner = struct {
         } else if (std.mem.eql(u8, op, "get-objectives")) {
             try self.writeObjectives(writer);
         } else if (std.mem.eql(u8, op, "get-model")) {
-            try self.writeModel(writer);
+            if (self.is_horn_mode and self.last_chc_model_str != null) {
+                try writer.writeAll(self.last_chc_model_str.?);
+            } else {
+                try self.writeModel(writer);
+            }
         } else {
             return error.UnsupportedCommand;
         }
@@ -2970,18 +3050,99 @@ pub const SmtLibRunner = struct {
                         return .{ .real = out };
                     }
                     // General symbolic division `q = num / den` <=> `q * den == num`!
-                    const qv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
                     const dv = try self.realToVar(&den);
+                    const qv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
                     const pv = try self.internNraProd(qv, dv);
+                    const iq_mark = self.nra_solver.ineqs.items.len;
                     var diff = try num.clone(self.allocator);
                     defer diff.deinit(self.allocator);
                     try diff.terms.append(self.allocator, .{ .var_id = pv, .coeff = -1.0 });
                     try self.nra_solver.addEq(diff.terms.items, -diff.constant);
+                    const nt_copy: []nia_mod.NraSolver.Term = if (num.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, num.terms.items) else &.{};
+                    errdefer if (nt_copy.len > 0) self.allocator.free(nt_copy);
+                    const dt_copy: []nia_mod.NraSolver.Term = if (den.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, den.terms.items) else &.{};
+                    errdefer if (dt_copy.len > 0) self.allocator.free(dt_copy);
+                    try self.div_defs.append(self.allocator, .{
+                        .out_var = qv,
+                        .eq_iq_idx = iq_mark,
+                        .prod_var = pv,
+                        .num_terms = nt_copy,
+                        .num_const = num.constant,
+                        .den_terms = dt_copy,
+                        .den_const = den.constant,
+                    });
                     num.deinit(self.allocator);
                     var out_q: LinearReal = .{};
                     errdefer out_q.deinit(self.allocator);
                     try out_q.terms.append(self.allocator, .{ .var_id = qv, .coeff = 1.0 });
                     return .{ .real = out_q };
+                }
+
+                // `abs` on Int (`ite(x >= 0, x, -x)`) or Real (`TransUnaryOp.abs` / piecewise linear):
+                if (std.mem.eql(u8, op, "abs") and !self.funs.contains("abs")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    var av = try self.evalTerm(args[0]);
+                    defer av.deinit(self.allocator);
+                    if (av == .int) {
+                        if (av.int.isConst()) |cv| {
+                            var out_c: LinearInt = .{ .constant = if (cv >= 0) cv else (expr.checkedSub(0, cv) orelse return error.Overflow) };
+                            errdefer out_c.deinit(self.allocator);
+                            return .{ .int = out_c };
+                        }
+                        const lv = try self.smt.newIntVar();
+                        const ge0 = try self.smt.mkLiaGe(av.int.terms.items, expr.checkedSub(0, av.int.constant) orelse return error.Overflow);
+                        var pos_d = try av.int.clone(self.allocator);
+                        defer pos_d.deinit(self.allocator);
+                        try pos_d.terms.append(self.allocator, .{ .var_id = lv, .coeff = -1 });
+                        const eq_pos = try self.smt.mkLiaEq(pos_d.terms.items, expr.checkedSub(0, pos_d.constant) orelse return error.Overflow);
+                        var neg_d: LinearInt = .{};
+                        defer neg_d.deinit(self.allocator);
+                        try neg_d.addScaled(self.allocator, &av.int, -1);
+                        try neg_d.terms.append(self.allocator, .{ .var_id = lv, .coeff = -1 });
+                        const eq_neg = try self.smt.mkLiaEq(neg_d.terms.items, expr.checkedSub(0, neg_d.constant) orelse return error.Overflow);
+                        try self.smt.assertClause(&.{ sat.neg(ge0), eq_pos });
+                        try self.smt.assertClause(&.{ ge0, eq_neg });
+                        try self.smt.assertLit(try self.smt.mkLiaGe(&.{.{ .var_id = lv, .coeff = 1 }}, 0));
+                        var out_i: LinearInt = .{};
+                        errdefer out_i.deinit(self.allocator);
+                        try out_i.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                        return .{ .int = out_i };
+                    }
+                    if (av == .real) {
+                        return .{ .real = try self.mkTransUnaryReal(.abs, &av.real) };
+                    }
+                    return error.TypeMismatch;
+                }
+
+                // `QF_NRA_TRANS` elementary & ML activation functions (`exp`, `log`, `ln`, `tanh`, `sigmoid`, `silu`, `rsqrt`, `sqrt`, `sin`, `cos`)!
+                if (!self.funs.contains(op)) {
+                    const trans_op_opt: ?trans_mod.UnaryOp = if (std.mem.eql(u8, op, "exp"))
+                        .exp
+                    else if (std.mem.eql(u8, op, "log") or std.mem.eql(u8, op, "ln"))
+                        .log
+                    else if (std.mem.eql(u8, op, "tanh"))
+                        .tanh
+                    else if (std.mem.eql(u8, op, "sigmoid"))
+                        .sigmoid
+                    else if (std.mem.eql(u8, op, "silu"))
+                        .silu
+                    else if (std.mem.eql(u8, op, "rsqrt"))
+                        .rsqrt
+                    else if (std.mem.eql(u8, op, "sqrt"))
+                        .sqrt
+                    else if (std.mem.eql(u8, op, "sin"))
+                        .sin
+                    else if (std.mem.eql(u8, op, "cos"))
+                        .cos
+                    else
+                        null;
+
+                    if (trans_op_opt) |top| {
+                        if (args.len != 1) return error.ArityMismatch;
+                        var arg_r = try self.evalAsReal(args[0]);
+                        defer arg_r.deinit(self.allocator);
+                        return .{ .real = try self.mkTransUnaryReal(top, &arg_r) };
+                    }
                 }
 
                 // LIA & QF_NRA arithmetic & comparisons
@@ -4387,7 +4548,7 @@ pub const SmtLibRunner = struct {
 
     fn recordReplayAssertion(self: *SmtLibRunner, inner_body: SExpr, named_opt: ?[]const u8) Allocator.Error!void {
         if (self.in_core_replay) return;
-        if (!self.opt_produce_proofs and !self.smt.enable_proof_log) return;
+        if (!self.opt_produce_proofs and !self.smt.enable_proof_log and self.nra_solver.vars.items.len == 0) return;
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
         var lw = ListWriter{ .allocator = self.allocator, .list = &buf };
@@ -4404,27 +4565,60 @@ pub const SmtLibRunner = struct {
         });
     }
 
-    fn handleAssert(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
-        self.smt.backtrackToRoot();
-        const before_named = self.named_assertions.items.len;
-        var v = try self.evalTerm(body);
-        defer v.deinit(self.allocator);
-        if (v != .bool_) return error.TypeMismatch;
-
-        // Track top-level `(! phi :named sym)` assertions automatically as assumable core literals
-        // (unless inside `in_core_replay`, where we assert directly at root for proof logging!).
-        if (!self.in_core_replay and self.named_assertions.items.len > before_named and
-            body == .list and body.list.len >= 4 and body.list[0] == .atom and std.mem.eql(u8, body.list[0].atom, "!"))
-        {
-            const last_idx = self.named_assertions.items.len - 1;
-            if (self.named_assertions.items[last_idx].lit == v.bool_) {
-                self.named_assertions.items[last_idx].tracked_in_core = true;
-                try self.recordReplayAssertion(body.list[1], self.named_assertions.items[last_idx].name);
+    fn assertBodyFlat(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
+        if (body == .list and body.list.len > 0 and body.list[0] == .atom) {
+            const op = body.list[0].atom;
+            const args = body.list[1..];
+            if (std.mem.eql(u8, op, "and")) {
+                for (args) |a| try self.assertBodyFlat(a);
+                return;
+            }
+            if (std.mem.eql(u8, op, "=") and args.len == 2 and self.smt.euf.arg_pool.items.len == 0) {
+                var va = try self.evalTerm(args[0]);
+                defer va.deinit(self.allocator);
+                var vb = try self.evalTerm(args[1]);
+                defer vb.deinit(self.allocator);
+                if (va == .int and vb == .int) {
+                    var diff = try va.int.clone(self.allocator);
+                    defer diff.deinit(self.allocator);
+                    try diff.addScaled(self.allocator, &vb.int, -1);
+                    const rhs = expr.checkedSub(0, diff.constant) orelse return error.Overflow;
+                    try self.smt.assertLit(try self.smt.mkLiaLe(diff.terms.items, rhs));
+                    try self.smt.assertLit(try self.smt.mkLiaGe(diff.terms.items, rhs));
+                    return;
+                }
+                const eq_lit = try self.evalEqPair(&va, &vb);
+                try self.smt.assertLit(eq_lit);
                 return;
             }
         }
-        try self.recordReplayAssertion(body, null);
+        var v = try self.evalTerm(body);
+        defer v.deinit(self.allocator);
+        if (v != .bool_) return error.TypeMismatch;
         try self.smt.assertLit(v.bool_);
+    }
+
+    fn handleAssert(self: *SmtLibRunner, body: SExpr) SmtLibError!void {
+        self.smt.backtrackToRoot();
+        if (body == .list and body.list.len >= 4 and body.list[0] == .atom and std.mem.eql(u8, body.list[0].atom, "!")) {
+            const before_named = self.named_assertions.items.len;
+            var v = try self.evalTerm(body);
+            defer v.deinit(self.allocator);
+            if (v != .bool_) return error.TypeMismatch;
+            if (!self.in_core_replay and self.named_assertions.items.len > before_named) {
+                const last_idx = self.named_assertions.items.len - 1;
+                if (self.named_assertions.items[last_idx].lit == v.bool_) {
+                    self.named_assertions.items[last_idx].tracked_in_core = true;
+                    try self.recordReplayAssertion(body.list[1], self.named_assertions.items[last_idx].name);
+                    return;
+                }
+            }
+            try self.recordReplayAssertion(body, null);
+            try self.smt.assertLit(v.bool_);
+            return;
+        }
+        try self.recordReplayAssertion(body, null);
+        try self.assertBodyFlat(body);
     }
 
     fn handleDefineFun(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
@@ -5558,6 +5752,9 @@ pub const SmtLibRunner = struct {
             }
 
             const nres: nia_mod.NraSolver.Result = blk: {
+                if (self.trans_defs.items.len > 0) {
+                    break :blk try self.solveNraViaTrans(active_indices.items, active_signs.items);
+                }
                 if (try self.trySolveNraViaNlsat(active_indices.items, active_signs.items)) |cad_res| {
                     break :blk cad_res;
                 }
@@ -5964,7 +6161,7 @@ pub const SmtLibRunner = struct {
             .real => |*lr| {
                 var sum: f64 = lr.constant;
                 if (self.last_nra_model) |nm| {
-                    for (lr.terms.items) |t| sum += t.coeff * nm[t.var_id];
+                    for (lr.terms.items) |t| sum += t.coeff * self.evalNraModelVar(nm, t.var_id);
                 }
                 try writeFormattedReal(writer, sum);
             },
@@ -6195,7 +6392,7 @@ pub const SmtLibRunner = struct {
                 },
                 .real => {
                     const rv = decl.const_real_var.?;
-                    const val: f64 = if (self.last_nra_model) |nm| nm[rv] else 0.0;
+                    const val: f64 = if (self.last_nra_model) |nm| (if (rv < nm.len) nm[rv] else 0.0) else 0.0;
                     try writer.print("  (define-fun {s} () Real ", .{decl.name});
                     try writeFormattedReal(writer, val);
                     try writer.writeAll(")\n");
@@ -7004,5 +7201,810 @@ pub const SmtLibRunner = struct {
             try writer.print("{d}", .{b});
         }
         try writer.writeAll(")");
+    }
+
+    // =========================================================================
+    // Phase 16 (`v1.6.0`): `HORN` (`ChcSolver`), `QF_NRA_TRANS` (`TransSolver`),
+    // and Zero-Copy Batch Guard Checking (`checkBatchGuards`)
+    // =========================================================================
+
+    fn appendChcCommand(self: *SmtLibRunner, cmd: SExpr) Allocator.Error!void {
+        var lw = ListWriter{ .allocator = self.allocator, .list = &self.chc_script_buf };
+        try writeSExpr(&lw, cmd);
+        try lw.writeAll("\n");
+    }
+
+    fn runHornSolve(self: *SmtLibRunner, query_cmd: ?SExpr) SmtLibError!smt_mod.SolveResult {
+        if (self.last_chc_model_str) |old_m| {
+            if (old_m.len > 0) self.allocator.free(old_m);
+            self.last_chc_model_str = null;
+        }
+
+        var full_buf: std.ArrayList(u8) = .empty;
+        defer full_buf.deinit(self.allocator);
+        try full_buf.appendSlice(self.allocator, self.chc_script_buf.items);
+        if (query_cmd) |qcmd| {
+            var lw = ListWriter{ .allocator = self.allocator, .list = &full_buf };
+            try writeSExpr(&lw, qcmd);
+            try lw.writeAll("\n");
+        } else {
+            try full_buf.appendSlice(self.allocator, "(check-sat)\n");
+        }
+
+        var chc_res = chc_mod.ChcSolver.solveSmtLib(self.allocator, full_buf.items, 32) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ParseError,
+        };
+        defer chc_res.deinit();
+
+        const is_query_cmd = (query_cmd != null);
+        switch (chc_res) {
+            .safe => |*inv| {
+                self.last_chc_model_str = try inv.formatSmtLibModel(self.allocator);
+                // In SMT-LIB2 `(check-sat)` on `HORN`: `sat` = safe (inductive invariant exists);
+                // in Z3 `(query Bad)`: `unsat` = query is unreachable (safe)!
+                return if (is_query_cmd) .unsat else .sat;
+            },
+            .unsafe => return if (is_query_cmd) .sat else .unsat,
+            .unknown => return .unknown,
+        }
+    }
+
+    fn evalNraModelVar(self: *const SmtLibRunner, nm: []const f64, vid: u32) f64 {
+        if (vid < nm.len) return nm[vid];
+        for (self.trans_defs.items) |td| {
+            if (td.out_var == vid) {
+                var arg_v = td.arg_const;
+                for (td.arg_terms) |t| arg_v += t.coeff * self.evalNraModelVar(nm, t.var_id);
+                const a_iv = trans_mod.RealInterval.exact(arg_v);
+                const r_iv = switch (td.op) {
+                    .neg => trans_mod.RealInterval.neg(a_iv),
+                    .abs => trans_mod.RealInterval.abs(a_iv),
+                    .sqrt => trans_mod.RealInterval.sqrt(a_iv),
+                    .exp => trans_mod.RealInterval.exp(a_iv),
+                    .log => trans_mod.RealInterval.log(a_iv),
+                    .tanh => trans_mod.RealInterval.tanh(a_iv),
+                    .sigmoid => trans_mod.RealInterval.sigmoid(a_iv),
+                    .silu => trans_mod.RealInterval.silu(a_iv),
+                    .rsqrt => trans_mod.RealInterval.rsqrt(a_iv),
+                    .sin => trans_mod.RealInterval.sin(a_iv),
+                    .cos => trans_mod.RealInterval.cos(a_iv),
+                };
+                return if (r_iv.empty) 0.0 else r_iv.midpoint();
+            }
+        }
+        for (self.div_defs.items) |dd| {
+            if (dd.out_var == vid) {
+                var num_v = dd.num_const;
+                for (dd.num_terms) |t| num_v += t.coeff * self.evalNraModelVar(nm, t.var_id);
+                var den_v = dd.den_const;
+                for (dd.den_terms) |t| den_v += t.coeff * self.evalNraModelVar(nm, t.var_id);
+                return if (@abs(den_v) > 0.0) num_v / den_v else 0.0;
+            }
+        }
+        for (self.nra_solver.prods.items) |pr| {
+            if (pr.prod == vid) {
+                return self.evalNraModelVar(nm, pr.lhs) * self.evalNraModelVar(nm, pr.rhs);
+            }
+        }
+        return 0.0;
+    }
+
+    fn mkTransUnaryReal(self: *SmtLibRunner, op: trans_mod.UnaryOp, arg: *const LinearReal) SmtLibError!LinearReal {
+        // Ensure every referenced variable in `arg` has `< rv` topological index (already true since `rv` is appended last).
+        const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+        const terms_copy: []nia_mod.NraSolver.Term = if (arg.terms.items.len > 0)
+            try self.allocator.dupe(nia_mod.NraSolver.Term, arg.terms.items)
+        else
+            &.{};
+        errdefer if (terms_copy.len > 0) self.allocator.free(terms_copy);
+        try self.trans_defs.append(self.allocator, .{
+            .out_var = rv,
+            .op = op,
+            .arg_terms = terms_copy,
+            .arg_const = arg.constant,
+        });
+        var out: LinearReal = .{};
+        errdefer out.deinit(self.allocator);
+        try out.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+        return out;
+    }
+
+    fn addTransRelCmp(
+        ts: *trans_mod.TransSolver,
+        lhs: trans_mod.TransNodeId,
+        op_kind: enum { le, lt, ge, gt, eq, ne },
+        rhs: trans_mod.TransNodeId,
+    ) Allocator.Error!void {
+        switch (op_kind) {
+            .le => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .le),
+            .lt => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .lt),
+            .ge => try ts.addUnitAtom(try ts.mkBinary(.sub, rhs, lhs), .le),
+            .gt => try ts.addUnitAtom(try ts.mkBinary(.sub, rhs, lhs), .lt),
+            .eq => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .eq),
+            .ne => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .ne),
+        }
+    }
+
+    fn buildTransLinearNode(
+        ts: *trans_mod.TransSolver,
+        var_nodes: []const trans_mod.TransNodeId,
+        terms: []const nia_mod.NraSolver.Term,
+        constant: f64,
+    ) Allocator.Error!trans_mod.TransNodeId {
+        // Place positive terms first so `u - v` lowers directly to `.sub(u, v)` for MVT tightening!
+        var acc: ?trans_mod.TransNodeId = null;
+        for (terms) |t| {
+            if (t.coeff <= 0.0) continue;
+            const vn = var_nodes[t.var_id];
+            const term_node = if (t.coeff == 1.0) vn else try ts.mkBinary(.mul, try ts.mkConst(t.coeff), vn);
+            acc = if (acc) |prev| try ts.mkBinary(.add, prev, term_node) else term_node;
+        }
+        for (terms) |t| {
+            if (t.coeff >= 0.0) continue;
+            const vn = var_nodes[t.var_id];
+            const pos_mag = if (t.coeff == -1.0) vn else try ts.mkBinary(.mul, try ts.mkConst(-t.coeff), vn);
+            acc = if (acc) |prev| try ts.mkBinary(.sub, prev, pos_mag) else try ts.mkUnary(.neg, pos_mag);
+        }
+        if (acc) |prev| {
+            if (constant != 0.0) {
+                const cn = try ts.mkConst(constant);
+                return ts.mkBinary(.add, prev, cn);
+            }
+            return prev;
+        }
+        return ts.mkConst(constant);
+    }
+
+    fn solveNraViaTrans(
+        self: *SmtLibRunner,
+        active_indices: []const usize,
+        active_signs: []const bool,
+    ) Allocator.Error!nia_mod.NraSolver.Result {
+        const n = self.nra_solver.vars.items.len;
+        if (n == 0) return .unknown;
+
+        var ts = trans_mod.TransSolver.init(self.allocator);
+        defer ts.deinit();
+
+        // Classify each `nra_solver` variable `0 .. n - 1`:
+        const trans_idx = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(trans_idx);
+        @memset(trans_idx, null);
+        for (self.trans_defs.items, 0..) |td, i| {
+            if (td.out_var < n) trans_idx[td.out_var] = i;
+        }
+
+        const div_idx = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(div_idx);
+        @memset(div_idx, null);
+        const skip_prod = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(skip_prod);
+        @memset(skip_prod, false);
+        const consumed_iq = try self.allocator.alloc(bool, self.nra_solver.ineqs.items.len);
+        defer self.allocator.free(consumed_iq);
+        @memset(consumed_iq, false);
+
+        for (self.div_defs.items, 0..) |dd, i| {
+            if (dd.out_var < n) div_idx[dd.out_var] = i;
+            if (dd.prod_var < n) skip_prod[dd.prod_var] = true;
+            if (dd.eq_iq_idx + 1 < consumed_iq.len) {
+                consumed_iq[dd.eq_iq_idx] = true;
+                consumed_iq[dd.eq_iq_idx + 1] = true;
+            }
+        }
+
+        const prod_map = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(prod_map);
+        @memset(prod_map, null);
+        for (self.nra_solver.prods.items, 0..) |pr, i| {
+            if (pr.prod < n and !skip_prod[pr.prod]) prod_map[pr.prod] = i;
+        }
+
+        const aff_iq_idx = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(aff_iq_idx);
+        @memset(aff_iq_idx, null);
+        var iq_i: usize = 0;
+        while (iq_i + 1 < self.nra_solver.ineqs.items.len) : (iq_i += 1) {
+            if (consumed_iq[iq_i] or consumed_iq[iq_i + 1]) continue;
+            const iq1 = self.nra_solver.ineqs.items[iq_i];
+            const iq2 = self.nra_solver.ineqs.items[iq_i + 1];
+            if (iq1.terms.len >= 1 and iq1.terms.len == iq2.terms.len and
+                @abs(iq1.rhs + iq2.rhs) <= 1e-12 and @abs(iq1.terms[0].coeff - 1.0) <= 1e-12)
+            {
+                const def_v = iq1.terms[0].var_id;
+                if (def_v < n and trans_idx[def_v] == null and div_idx[def_v] == null and
+                    prod_map[def_v] == null and aff_iq_idx[def_v] == null)
+                {
+                    var valid_dag = true;
+                    for (iq1.terms, iq2.terms) |t1, t2| {
+                        if (t1.var_id != t2.var_id or @abs(t1.coeff + t2.coeff) > 1e-12) {
+                            valid_dag = false;
+                            break;
+                        }
+                    }
+                    for (iq1.terms[1..]) |t| if (t.var_id >= def_v) {
+                        valid_dag = false;
+                        break;
+                    };
+                    if (valid_dag) {
+                        aff_iq_idx[def_v] = iq_i;
+                        consumed_iq[iq_i] = true;
+                        consumed_iq[iq_i + 1] = true;
+                        iq_i += 1;
+                    }
+                }
+            }
+        }
+
+        const var_nodes = try self.allocator.alloc(trans_mod.TransNodeId, n);
+        defer self.allocator.free(var_nodes);
+        const primary_var_map = try self.allocator.alloc(?u32, n);
+        defer self.allocator.free(primary_var_map);
+        @memset(primary_var_map, null);
+
+        var name_buf: [32]u8 = undefined;
+        for (0..n) |v| {
+            if (trans_idx[v]) |ti| {
+                const td = self.trans_defs.items[ti];
+                const arg_n = try buildTransLinearNode(&ts, var_nodes[0..v], td.arg_terms, td.arg_const);
+                var_nodes[v] = try ts.mkUnary(td.op, arg_n);
+            } else if (div_idx[v]) |di| {
+                const dd = self.div_defs.items[di];
+                const num_n = try buildTransLinearNode(&ts, var_nodes[0..v], dd.num_terms, dd.num_const);
+                const den_n = try buildTransLinearNode(&ts, var_nodes[0..v], dd.den_terms, dd.den_const);
+                var_nodes[v] = try ts.mkBinary(.div, num_n, den_n);
+            } else if (skip_prod[v]) {
+                var_nodes[v] = try ts.mkConst(0.0);
+            } else if (prod_map[v]) |pi| {
+                const pr = self.nra_solver.prods.items[pi];
+                if (pr.lhs < v and pr.rhs < v) {
+                    var_nodes[v] = try ts.mkBinary(.mul, var_nodes[pr.lhs], var_nodes[pr.rhs]);
+                } else {
+                    const vname = std.fmt.bufPrint(&name_buf, "_v{d}", .{v}) catch "_v";
+                    const tv = try ts.addVar(vname, trans_mod.RealInterval.entire);
+                    primary_var_map[v] = tv;
+                    var_nodes[v] = try ts.mkVar(tv);
+                }
+            } else if (aff_iq_idx[v]) |ai| {
+                const iq = self.nra_solver.ineqs.items[ai];
+                var neg_terms = try self.allocator.alloc(nia_mod.NraSolver.Term, iq.terms.len - 1);
+                defer self.allocator.free(neg_terms);
+                for (iq.terms[1..], 0..) |t, k| neg_terms[k] = .{ .var_id = t.var_id, .coeff = -t.coeff };
+                var_nodes[v] = try buildTransLinearNode(&ts, var_nodes[0..v], neg_terms, iq.rhs);
+            } else {
+                const vname = std.fmt.bufPrint(&name_buf, "_v{d}", .{v}) catch "_v";
+                const tv = try ts.addVar(vname, trans_mod.RealInterval.entire);
+                primary_var_map[v] = tv;
+                var_nodes[v] = try ts.mkVar(tv);
+            }
+        }
+
+        // Remaining unconsumed permanent `nra_solver.ineqs` (`sum <= rhs`):
+        for (self.nra_solver.ineqs.items, 0..) |iq, idx| {
+            if (consumed_iq[idx]) continue;
+            const lhs_n = try buildTransLinearNode(&ts, var_nodes, iq.terms, 0.0);
+            const rhs_n = try ts.mkConst(iq.rhs);
+            try addTransRelCmp(&ts, lhs_n, .le, rhs_n);
+        }
+
+        // Active Boolean-controlled `nra_atoms`:
+        for (active_indices, active_signs) |aidx, is_pos| {
+            const na = self.nra_atoms.items[aidx];
+            const lhs_n = try buildTransLinearNode(&ts, var_nodes, na.terms, 0.0);
+            const rhs_n = try ts.mkConst(na.rhs);
+            if (is_pos) {
+                try addTransRelCmp(&ts, lhs_n, if (na.strict_pos) .lt else .le, rhs_n);
+            } else {
+                try addTransRelCmp(&ts, lhs_n, if (na.strict_neg) .gt else .ge, rhs_n);
+            }
+        }
+
+        var tres = ts.solve() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .unknown,
+        };
+        defer tres.deinit(self.allocator);
+        switch (tres) {
+            .unsat => return .unsat,
+            .unknown => return .unknown,
+            .sat => |tm_vals| {
+                const pt_box = try self.allocator.alloc(trans_mod.RealInterval, tm_vals.len);
+                defer if (pt_box.len > 0) self.allocator.free(pt_box);
+                for (tm_vals, 0..) |pv, idx| pt_box[idx] = trans_mod.RealInterval.exact(pv);
+
+                const node_ivs = try self.allocator.alloc(trans_mod.RealInterval, ts.nodes.items.len);
+                defer if (node_ivs.len > 0) self.allocator.free(node_ivs);
+                ts.evalAllOnBox(pt_box, node_ivs);
+
+                const full_vals = try self.allocator.alloc(f64, n);
+                errdefer self.allocator.free(full_vals);
+                for (0..n) |v| {
+                    if (primary_var_map[v]) |tv| {
+                        full_vals[v] = if (tv < tm_vals.len) tm_vals[tv] else 0.0;
+                    } else if (skip_prod[v]) {
+                        full_vals[v] = 0.0;
+                    } else {
+                        const iv = node_ivs[var_nodes[v]];
+                        full_vals[v] = if (iv.empty) 0.0 else iv.midpoint();
+                    }
+                }
+                return .{ .sat = full_vals };
+            },
+        }
+    }
+
+    /// Parses an exact decimal/rational atom into a certified outward-rounded `RealInterval` (`1` ULP!).
+    fn parseDecimalInterval(atom: []const u8) ?trans_mod.RealInterval {
+        if (atom.len == 0) return null;
+        var s = atom;
+        var neg = false;
+        if (s[0] == '-') {
+            neg = true;
+            s = s[1..];
+            if (s.len == 0) return null;
+        } else if (s[0] == '+') {
+            s = s[1..];
+            if (s.len == 0) return null;
+        }
+        // Check pure decimal `digits[.digits]` without exponent for exact `num / 10^k` outward division:
+        if (std.mem.indexOfAny(u8, s, "eE") == null) {
+            var int_acc: u128 = 0;
+            var frac_digits: u32 = 0;
+            var seen_dot = false;
+            var digits_ok = true;
+            var any_digit = false;
+            for (s) |ch| {
+                if (ch == '.') {
+                    if (seen_dot) {
+                        digits_ok = false;
+                        break;
+                    }
+                    seen_dot = true;
+                } else if (ch >= '0' and ch <= '9') {
+                    any_digit = true;
+                    if (int_acc > (std.math.maxInt(u128) - 9) / 10 or frac_digits >= 22) {
+                        digits_ok = false;
+                        break;
+                    }
+                    int_acc = int_acc * 10 + (ch - '0');
+                    if (seen_dot) frac_digits += 1;
+                } else {
+                    digits_ok = false;
+                    break;
+                }
+            }
+            if (digits_ok and any_digit and int_acc <= (@as(u128, 1) << 53)) {
+                const num_f: f64 = @floatFromInt(int_acc);
+                const signed_num = if (neg) -num_f else num_f;
+                if (frac_digits == 0) return trans_mod.RealInterval.exact(signed_num);
+                var pow10: u128 = 1;
+                var k: u32 = 0;
+                while (k < frac_digits) : (k += 1) pow10 *= 10;
+                if (pow10 <= (@as(u128, 1) << 53)) {
+                    return trans_mod.RealInterval.div(
+                        trans_mod.RealInterval.exact(signed_num),
+                        trans_mod.RealInterval.exact(@floatFromInt(pow10)),
+                    );
+                }
+            }
+        }
+        const fv = std.fmt.parseFloat(f64, atom) catch return null;
+        if (std.math.isNan(fv) or std.math.isInf(fv)) return null;
+        // Widen general float parse by 1 ULP on each side for rigorous outward inclusion:
+        return trans_mod.RealInterval.init(std.math.nextAfter(f64, fv, -std.math.inf(f64)), std.math.nextAfter(f64, fv, std.math.inf(f64)));
+    }
+
+    const TransAstEnv = struct {
+        names: std.StringHashMapUnmanaged(trans_mod.TransNodeId) = .empty,
+        let_stack: std.ArrayList(struct { name: []const u8, node: trans_mod.TransNodeId }) = .empty,
+
+        fn deinit(self: *TransAstEnv, allocator: Allocator) void {
+            self.names.deinit(allocator);
+            self.let_stack.deinit(allocator);
+        }
+    };
+
+    fn lowerSExprToTransNode(
+        ts: *trans_mod.TransSolver,
+        env: *TransAstEnv,
+        allocator: Allocator,
+        sx: SExpr,
+    ) SmtLibError!trans_mod.TransNodeId {
+        switch (sx) {
+            .str_lit => return error.TypeMismatch,
+            .atom => |at| {
+                var li = env.let_stack.items.len;
+                while (li > 0) {
+                    li -= 1;
+                    if (std.mem.eql(u8, env.let_stack.items[li].name, at)) {
+                        return env.let_stack.items[li].node;
+                    }
+                }
+                if (parseDecimalInterval(at)) |iv| {
+                    return ts.mkConstInterval(iv);
+                }
+                if (env.names.get(at)) |vn| return vn;
+                return error.UnknownSymbol;
+            },
+            .list => |items| {
+                if (items.len == 0 or items[0] != .atom) return error.ParseError;
+                const op = items[0].atom;
+                const args = items[1..];
+                if (std.mem.eql(u8, op, "let")) {
+                    if (args.len != 2 or args[0] != .list) return error.ParseError;
+                    const mark = env.let_stack.items.len;
+                    defer env.let_stack.shrinkRetainingCapacity(mark);
+                    for (args[0].list) |b| {
+                        if (b != .list or b.list.len != 2 or b.list[0] != .atom) return error.ParseError;
+                        const bn = try lowerSExprToTransNode(ts, env, allocator, b.list[1]);
+                        try env.let_stack.append(allocator, .{ .name = b.list[0].atom, .node = bn });
+                    }
+                    return lowerSExprToTransNode(ts, env, allocator, args[1]);
+                }
+                if (std.mem.eql(u8, op, "to_real")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    return lowerSExprToTransNode(ts, env, allocator, args[0]);
+                }
+                if (std.mem.eql(u8, op, "-")) {
+                    if (args.len == 1) {
+                        const a0 = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                        return ts.mkUnary(.neg, a0);
+                    }
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    for (args[1..]) |a| {
+                        const rhs = try lowerSExprToTransNode(ts, env, allocator, a);
+                        acc = try ts.mkBinary(.sub, acc, rhs);
+                    }
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "+")) {
+                    if (args.len == 0) return error.ArityMismatch;
+                    var acc = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    for (args[1..]) |a| {
+                        const rhs = try lowerSExprToTransNode(ts, env, allocator, a);
+                        acc = try ts.mkBinary(.add, acc, rhs);
+                    }
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "*")) {
+                    if (args.len < 2) return error.ArityMismatch;
+                    var acc = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    for (args[1..]) |a| {
+                        const rhs = try lowerSExprToTransNode(ts, env, allocator, a);
+                        acc = try ts.mkBinary(.mul, acc, rhs);
+                    }
+                    return acc;
+                }
+                if (std.mem.eql(u8, op, "/")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    const num = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    const den = try lowerSExprToTransNode(ts, env, allocator, args[1]);
+                    return ts.mkBinary(.div, num, den);
+                }
+                if (std.mem.eql(u8, op, "min") or std.mem.eql(u8, op, "max")) {
+                    if (args.len != 2) return error.ArityMismatch;
+                    const lhs = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    const rhs = try lowerSExprToTransNode(ts, env, allocator, args[1]);
+                    return ts.mkBinary(if (std.mem.eql(u8, op, "min")) .min else .max, lhs, rhs);
+                }
+                const uop: ?trans_mod.UnaryOp = if (std.mem.eql(u8, op, "abs"))
+                    .abs
+                else if (std.mem.eql(u8, op, "exp"))
+                    .exp
+                else if (std.mem.eql(u8, op, "log") or std.mem.eql(u8, op, "ln"))
+                    .log
+                else if (std.mem.eql(u8, op, "tanh"))
+                    .tanh
+                else if (std.mem.eql(u8, op, "sigmoid"))
+                    .sigmoid
+                else if (std.mem.eql(u8, op, "silu"))
+                    .silu
+                else if (std.mem.eql(u8, op, "rsqrt"))
+                    .rsqrt
+                else if (std.mem.eql(u8, op, "sqrt"))
+                    .sqrt
+                else if (std.mem.eql(u8, op, "sin"))
+                    .sin
+                else if (std.mem.eql(u8, op, "cos"))
+                    .cos
+                else
+                    null;
+                if (uop) |u| {
+                    if (args.len != 1) return error.ArityMismatch;
+                    const a0 = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+                    return ts.mkUnary(u, a0);
+                }
+                return error.UnsupportedTerm;
+            },
+        }
+    }
+
+    const TransRelKind = enum { le, lt, ge, gt, eq, ne };
+
+    fn addTransRelKind(
+        ts: *trans_mod.TransSolver,
+        lhs: trans_mod.TransNodeId,
+        rk: TransRelKind,
+        rhs: trans_mod.TransNodeId,
+    ) Allocator.Error!void {
+        switch (rk) {
+            .le => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .le),
+            .lt => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .lt),
+            .ge => try ts.addUnitAtom(try ts.mkBinary(.sub, rhs, lhs), .le),
+            .gt => try ts.addUnitAtom(try ts.mkBinary(.sub, rhs, lhs), .lt),
+            .eq => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .eq),
+            .ne => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .ne),
+        }
+    }
+
+    fn lowerAssertSExprToTrans(
+        ts: *trans_mod.TransSolver,
+        env: *TransAstEnv,
+        allocator: Allocator,
+        sx: SExpr,
+    ) SmtLibError!bool {
+        if (sx != .list or sx.list.len == 0 or sx.list[0] != .atom) return false;
+        const op = sx.list[0].atom;
+        const args = sx.list[1..];
+        if (std.mem.eql(u8, op, "and")) {
+            for (args) |a| {
+                if (!(try lowerAssertSExprToTrans(ts, env, allocator, a))) return false;
+            }
+            return true;
+        }
+        if (std.mem.eql(u8, op, "not") and args.len == 1 and args[0] == .list and args[0].list.len == 3 and args[0].list[0] == .atom) {
+            const inner_op = args[0].list[0].atom;
+            const flip: ?TransRelKind = if (std.mem.eql(u8, inner_op, "<="))
+                .gt
+            else if (std.mem.eql(u8, inner_op, "<"))
+                .ge
+            else if (std.mem.eql(u8, inner_op, ">="))
+                .lt
+            else if (std.mem.eql(u8, inner_op, ">"))
+                .le
+            else if (std.mem.eql(u8, inner_op, "="))
+                .ne
+            else
+                null;
+            if (flip) |fk| {
+                const lhs = try lowerSExprToTransNode(ts, env, allocator, args[0].list[1]);
+                const rhs = try lowerSExprToTransNode(ts, env, allocator, args[0].list[2]);
+                try addTransRelKind(ts, lhs, fk, rhs);
+                return true;
+            }
+            return false;
+        }
+        const ck: ?TransRelKind = if (std.mem.eql(u8, op, "<="))
+            .le
+        else if (std.mem.eql(u8, op, "<"))
+            .lt
+        else if (std.mem.eql(u8, op, ">="))
+            .ge
+        else if (std.mem.eql(u8, op, ">"))
+            .gt
+        else if (std.mem.eql(u8, op, "="))
+            .eq
+        else if (std.mem.eql(u8, op, "distinct"))
+            .ne
+        else
+            null;
+        if (ck) |kind| {
+            if (args.len != 2) return error.ArityMismatch;
+            const lhs = try lowerSExprToTransNode(ts, env, allocator, args[0]);
+            const rhs = try lowerSExprToTransNode(ts, env, allocator, args[1]);
+            try addTransRelKind(ts, lhs, kind, rhs);
+            return true;
+        }
+        return false;
+    }
+
+    /// Rigorously encloses `expr_src` over all active assertions in `self` using directed-rounding
+    /// Taylor-Model / Chebyshev enclosures (`TransSolver.encloseBound`) and checks `[enc.lo, enc.hi] subseteq [lo_bound, hi_bound]`.
+    pub fn checkTranscendentalBound(
+        self: *SmtLibRunner,
+        expr_src: []const u8,
+        lo_bound: f64,
+        hi_bound: f64,
+        out_lo: ?*f64,
+        out_hi: ?*f64,
+    ) SmtLibError!trans_mod.BoundCheckResult {
+        if (std.math.isNan(lo_bound) or std.math.isNan(hi_bound) or lo_bound > hi_bound) {
+            return error.InvalidConstraint;
+        }
+        var ts = trans_mod.TransSolver.init(self.allocator);
+        defer ts.deinit();
+
+        var env: TransAstEnv = .{};
+        defer env.deinit(self.allocator);
+
+        for (self.fun_list.items) |decl| {
+            if (decl.arg_sorts.len == 0 and (decl.ret_sort == .real or decl.ret_sort == .int)) {
+                const tv = try ts.addVar(decl.name, trans_mod.RealInterval.entire);
+                const vn = try ts.mkVar(tv);
+                try env.names.put(self.allocator, decl.name, vn);
+            }
+        }
+
+        // Lower all active assertions in `self.replay_log`:
+        for (self.replay_log.items) |entry| {
+            if (!entry.is_assert) continue;
+            var ap = Parser{ .src = entry.text };
+            const asx_opt = try ap.parseNext(self.allocator);
+            if (asx_opt) |asx_val| {
+                var asx = asx_val;
+                defer asx.deinit(self.allocator);
+                _ = lowerAssertSExprToTrans(&ts, &env, self.allocator, asx) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.UnsupportedTerm,
+                };
+            }
+        }
+
+        var ep = Parser{ .src = expr_src };
+        const esx_val = (try ep.parseNext(self.allocator)) orelse return error.ParseError;
+        var esx = esx_val;
+        defer esx.deinit(self.allocator);
+        if ((try ep.parseNext(self.allocator))) |extra_val| {
+            var extra = extra_val;
+            extra.deinit(self.allocator);
+            return error.ParseError;
+        }
+
+        const target_node = try lowerSExprToTransNode(&ts, &env, self.allocator, esx);
+        const bres = ts.encloseBound(target_node, lo_bound, hi_bound, 256) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidConstraint,
+        };
+        if (out_lo) |pl| pl.* = bres.enclosure.lo;
+        if (out_hi) |ph| ph.* = bres.enclosure.hi;
+        return bres;
+    }
+
+    fn tryCollectGuardConjunctLits(self: *SmtLibRunner, sx: SExpr, out: *std.ArrayList(sat.Lit)) SmtLibError!bool {
+        if (sx == .list and sx.list.len > 0 and sx.list[0] == .atom) {
+            const op = sx.list[0].atom;
+            const args = sx.list[1..];
+            if (std.mem.eql(u8, op, "and")) {
+                for (args) |a| {
+                    if (!(try self.tryCollectGuardConjunctLits(a, out))) return false;
+                }
+                return true;
+            }
+            if (std.mem.eql(u8, op, "not") and args.len == 1) {
+                const sub_start = out.items.len;
+                if ((try self.tryCollectGuardConjunctLits(args[0], out)) and out.items.len == sub_start + 1) {
+                    out.items[sub_start] = sat.neg(out.items[sub_start]);
+                    return true;
+                }
+                out.shrinkRetainingCapacity(sub_start);
+            }
+            if (std.mem.eql(u8, op, "=") and args.len == 2) {
+                var va = try self.evalTerm(args[0]);
+                defer va.deinit(self.allocator);
+                var vb = try self.evalTerm(args[1]);
+                defer vb.deinit(self.allocator);
+                if (va == .int and vb == .int) {
+                    var diff = try va.int.clone(self.allocator);
+                    defer diff.deinit(self.allocator);
+                    try diff.addScaled(self.allocator, &vb.int, -1);
+                    const rhs = expr.checkedSub(0, diff.constant) orelse return error.Overflow;
+                    try out.append(self.allocator, try self.smt.mkLiaLe(diff.terms.items, rhs));
+                    try out.append(self.allocator, try self.smt.mkLiaGe(diff.terms.items, rhs));
+                    return true;
+                }
+                const eq_lit = try self.evalEqPair(&va, &vb);
+                try out.append(self.allocator, eq_lit);
+                return true;
+            }
+        }
+        const before_cl = self.smt.sat.clauses.items.len;
+        const lit = try self.evalBool(sx);
+        try out.append(self.allocator, lit);
+        return self.smt.sat.clauses.items.len == before_cl;
+    }
+
+    /// Zero-copy batch incremental guard checker (`lemma_solver_check_batch`):
+    /// Evaluates `guard_exprs[0..N]` against the current `push`/`pop` assertion state, pinning
+    /// warm `inc_lia_tab` + 4-model integer cache + `BvPropSolver` ONCE across the entire batch!
+    pub fn checkBatchGuards(
+        self: *SmtLibRunner,
+        guard_exprs: []const []const u8,
+        out_results: []smt_mod.SolveResult,
+    ) SmtLibError!void {
+        if (guard_exprs.len != out_results.len) return error.ArityMismatch;
+        const n = guard_exprs.len;
+        if (n == 0) return;
+
+        self.smt.backtrackToRoot();
+        const base_clauses_len = self.smt.sat.clauses.items.len;
+        const saved_scopes = self.smt.sat.scope_lits.items.len;
+
+        var flat_lits: std.ArrayList(sat.Lit) = .empty;
+        defer flat_lits.deinit(self.allocator);
+        const offsets = try self.allocator.alloc(usize, n + 1);
+        defer self.allocator.free(offsets);
+        const fast_eligible = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(fast_eligible);
+        const fallback_single = try self.allocator.alloc(sat.Lit, n);
+        defer self.allocator.free(fallback_single);
+
+        // Temporarily unscope while creating pure guard atoms/Tseitin definitions so guard literals
+        // never permanently pollute the active scope!
+        self.smt.sat.scope_lits.items.len = 0;
+        {
+            defer self.smt.sat.scope_lits.items.len = saved_scopes;
+            for (guard_exprs, 0..) |gsrc, i| {
+                var p = Parser{ .src = gsrc };
+                const sx_val = (try p.parseNext(self.allocator)) orelse return error.ParseError;
+                var sx = sx_val;
+                defer sx.deinit(self.allocator);
+                if ((try p.parseNext(self.allocator))) |extra_val| {
+                    var extra = extra_val;
+                    extra.deinit(self.allocator);
+                    return error.ParseError;
+                }
+                if (isTopCommandKeyword(if (sx == .list and sx.list.len > 0 and sx.list[0] == .atom) sx.list[0].atom else "")) {
+                    return error.UnsupportedCommand;
+                }
+                offsets[i] = flat_lits.items.len;
+                const ok_conj = try self.tryCollectGuardConjunctLits(sx, &flat_lits);
+                fast_eligible[i] = ok_conj;
+                if (!ok_conj) {
+                    if (flat_lits.items.len == offsets[i] + 1) {
+                        fallback_single[i] = flat_lits.items[offsets[i]];
+                    } else {
+                        fallback_single[i] = try self.evalBool(sx);
+                    }
+                } else {
+                    fallback_single[i] = 0;
+                }
+            }
+            offsets[n] = flat_lits.items.len;
+        }
+
+        const conj_slices = try self.allocator.alloc([]const sat.Lit, n);
+        defer self.allocator.free(conj_slices);
+        const resolved = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(resolved);
+        @memset(resolved, false);
+
+        for (0..n) |i| {
+            conj_slices[i] = if (fast_eligible[i]) flat_lits.items[offsets[i]..offsets[i + 1]] else &.{};
+        }
+
+        // Run pinned `inc_lia_tab` + 4-model ring + `BvPropSolver` batch pass if no global FP/NRA state is active:
+        if (self.fp_engine.atoms.items.len == 0 and self.fp_engine.var_nodes.items.len == 0 and
+            self.nra_solver.vars.items.len == 0 and self.objectives.items.len == 0 and
+            self.soft_clauses.items.len == 0)
+        {
+            var named_active = false;
+            for (self.named_assertions.items) |na| if (na.tracked_in_core) {
+                named_active = true;
+                break;
+            };
+            if (!named_active) {
+                try self.smt.tryBatchCheckPinnedGuards(base_clauses_len, fast_eligible, conj_slices, out_results, resolved);
+            }
+        }
+
+        // Exact fallback for any unresolved guard (`disjunctions, fractional integer cuts, BV SAT, FP, NRA, UF, Arrays`):
+        var assumps_buf: std.ArrayList(sat.Lit) = .empty;
+        defer assumps_buf.deinit(self.allocator);
+        for (0..n) |i| {
+            if (resolved[i]) continue;
+            assumps_buf.clearRetainingCapacity();
+            for (self.named_assertions.items) |na| {
+                if (na.tracked_in_core) try assumps_buf.append(self.allocator, na.lit);
+            }
+            if (fast_eligible[i]) {
+                try assumps_buf.appendSlice(self.allocator, conj_slices[i]);
+            } else {
+                try assumps_buf.append(self.allocator, fallback_single[i]);
+            }
+            out_results[i] = try self.runCheckSatRaw(assumps_buf.items);
+        }
+        self.last_result = out_results[n - 1];
     }
 };

@@ -56,6 +56,7 @@ pub const c_abi = @import("c_abi.zig");
 // Phase 13 Sparse Column-Indexed Rational Simplex (`SparseTableau`)
 pub const simplex = @import("simplex.zig");
 pub const qe = @import("qe.zig");
+pub const transcendental = @import("transcendental.zig");
 
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
@@ -115,6 +116,10 @@ pub const StringSolver = strings.StringSolver;
 pub const RegexArena = strings.RegexArena;
 pub const LiaPdr = chc.LiaPdr;
 pub const PropPdr = chc.PropPdr;
+pub const ChcSolver = chc.ChcSolver;
+pub const TransSolver = transcendental.TransSolver;
+pub const RealInterval = transcendental.RealInterval;
+pub const TaylorModel1D = transcendental.TaylorModel1D;
 pub const BvSlsSolver = bv_sls.BvSlsSolver;
 pub const BvPropSolver = bv_prop.BvPropSolver;
 pub const BvAbsVal = bv_prop.BvAbsVal;

@@ -4241,7 +4241,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.5.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.6.0", std.mem.span(c_abi.lemma_version()));
 
     const ctx = c_abi.lemma_new().?;
     defer c_abi.lemma_free(ctx);
@@ -4710,7 +4710,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.5.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.6.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5643,7 +5643,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
 
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
     const smt_content =
@@ -6041,7 +6041,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
 
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
     const proof_path = ".zig-cache/v1_3_cli_core.alethe";
@@ -6441,7 +6441,7 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
 
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
     const lmprf_path = ".zig-cache/v1_4_cli_inc.lmprf";
@@ -6755,7 +6755,7 @@ test "v1.5 cli & c_abi: lemma 1.5.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alet
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.5.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
 
     const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
     const alethe_path = ".zig-cache/v1_5_cli_qe.alethe";
@@ -6889,6 +6889,418 @@ test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memor
                 if (dj == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
                 try testing.expectEqual(@as(c_int, 1), dj);
             }
+        }
+    }.run, .{});
+}
+
+// ============================================================================
+// Phase 16 (`v1.6.0`): `SPACER`-Style `CHC` (`ChcSolver` + `tcgen05` `s=2..7`),
+// Directed-Rounding Taylor/Chebyshev `QF_NRA_TRANS`, & Batch Guard C99 API
+// ============================================================================
+
+test "v1.6 chc: SPACER multi-predicate & non-linear HORN + tcgen05 s=2..7 n_tmem_bufs=2 + 624L ProofChecker" {
+    const alloc = testing.allocator;
+
+    // 1. Axiom Blackwell `tcgen05` persistent pipeline across ALL `s = 2..7` SMEM stages + `n_tmem_bufs = 2`!
+    var stage_s: i128 = 2;
+    while (stage_s <= 7) : (stage_s += 1) {
+        var ok_res = try root.chc.verifyTcgen05PipelineProtocol(alloc, .{
+            .num_smem_stages = stage_s,
+            .num_tmem_bufs = 2,
+            .tile_bytes = 16384,
+            .smem_wait_cap = stage_s,
+            .tmem_wait_cap = 2,
+        });
+        defer ok_res.deinit();
+        try testing.expect(ok_res == .safe);
+    }
+
+    // Buggy `tcgen05` TMEM double-buffer hazard (`num_tmem_bufs = 2`, allowing `tmem_wait_cap = 3` unconsumed TMEM tiles) -> UNSAFE!
+    {
+        var bad_tmem = try root.chc.verifyTcgen05PipelineProtocol(alloc, .{
+            .num_smem_stages = 4,
+            .num_tmem_bufs = 2,
+            .tile_bytes = 16384,
+            .smem_wait_cap = 4,
+            .tmem_wait_cap = 3,
+        });
+        defer bad_tmem.deinit();
+        try testing.expect(bad_tmem == .unsafe);
+    }
+
+    // 2. Multi-predicate + non-linear Horn clauses (`declare-rel` / `declare-var` / `rule` / `query`)!
+    const nonlinear_horn =
+        \\(set-logic HORN)
+        \\(declare-rel Prod (Int Int))
+        \\(declare-rel Cons (Int Int))
+        \\(declare-rel Join (Int))
+        \\(declare-rel Err ())
+        \\(declare-var p Int)
+        \\(declare-var c Int)
+        \\(declare-var p2 Int)
+        \\(declare-var c2 Int)
+        \\(declare-var q Int)
+        \\(declare-var r Int)
+        \\(rule (=> (and (= p 0) (= c 0)) (Prod p c)))
+        \\(rule (=> (and (Prod p c) (< (- p c) 4) (= p2 (+ p 1)) (= c2 c)) (Prod p2 c2)))
+        \\(rule (=> (and (Prod p c) (> p c) (= c2 (+ c 1))) (Cons p c2)))
+        \\(rule (=> (and (Cons p c) (= q (- p c))) (Join q)))
+        \\(rule (=> (and (Join q) (Join r) (> (+ q r) 8)) Err))
+        \\(query Err)
+    ;
+    const nl_out = try root.SmtLibRunner.runToString(alloc, nonlinear_horn);
+    defer alloc.free(nl_out);
+    try testing.expectEqualStrings("unsat\n", nl_out);
+
+    // 3. Standard SMT-LIB2 `HORN` `(declare-fun)` + `(assert (forall ...))` + `(check-sat)` + `(get-model)`!
+    const smt2_horn =
+        \\(set-logic HORN)
+        \\(declare-fun Inv1 (Int Int) Bool)
+        \\(declare-fun Inv2 (Int Int) Bool)
+        \\(assert (forall ((i Int) (s Int)) (=> (and (= i 0) (= s 4)) (Inv1 i s))))
+        \\(assert (forall ((i Int) (s Int) (i2 Int) (s2 Int))
+        \\  (=> (and (Inv1 i s) (< i 4) (= i2 (+ i 1)) (= s2 (- s 1))) (Inv1 i2 s2))))
+        \\(assert (forall ((i Int) (s Int)) (=> (and (Inv1 i s) (>= i 4)) (Inv2 i s))))
+        \\(assert (forall ((i Int) (s Int)) (=> (and (Inv2 i s) (< (+ i s) 4)) false)))
+        \\(check-sat)
+        \\(get-model)
+    ;
+    const smt2_out = try root.SmtLibRunner.runToString(alloc, smt2_horn);
+    defer alloc.free(smt2_out);
+    try testing.expect(std.mem.startsWith(u8, smt2_out, "sat\n(model\n"));
+    try testing.expect(std.mem.indexOf(u8, smt2_out, "(define-fun Inv1") != null);
+}
+
+test "v1.6 transcendental: directed-rounding Taylor/Chebyshev QF_NRA_TRANS (softmax, SiLU, tanh/sigmoid, RSQRT, rotation)" {
+    const alloc = testing.allocator;
+
+    // 1. SiLU global lower bound `silu(x) >= -0.278465` across ALL reals & tight counterexample at `-0.278`!
+    {
+        var runner = try root.SmtLibRunner.init(alloc);
+        defer runner.deinit();
+        var discard: std.ArrayList(u8) = .empty;
+        defer discard.deinit(alloc);
+        const NW = struct {
+            a: std.mem.Allocator,
+            l: *std.ArrayList(u8),
+            pub fn writeAll(self: @This(), s: []const u8) !void {
+                try self.l.appendSlice(self.a, s);
+            }
+            pub fn print(self: @This(), comptime fmt: []const u8, args: anytype) !void {
+                const str = try std.fmt.allocPrint(self.a, fmt, args);
+                defer self.a.free(str);
+                try self.l.appendSlice(self.a, str);
+            }
+        };
+        try runner.run("(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (and (>= x (- 8.0)) (<= x 8.0)))\n", NW{ .a = alloc, .l = &discard });
+
+        var lo: f64 = 0.0;
+        var hi: f64 = 0.0;
+        const b_ok = try runner.checkTranscendentalBound("(silu x)", -0.278465, 8.001, &lo, &hi);
+        try testing.expect(b_ok.proved);
+        try testing.expect(lo >= -0.278465 and hi <= 8.001);
+
+        const b_tight = try runner.checkTranscendentalBound("(silu x)", -0.27, 8.001, null, null);
+        try testing.expect(!b_tight.proved);
+    }
+
+    // 2. Softmax 3-way partition-of-unity & `[0, 1]` probability invariant across `[-20, 20]^3`!
+    {
+        const softmax_unsat =
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const z0 Real)
+            \\(declare-const z1 Real)
+            \\(declare-const z2 Real)
+            \\(assert (and (>= z0 (- 20.0)) (<= z0 20.0)))
+            \\(assert (and (>= z1 (- 20.0)) (<= z1 20.0)))
+            \\(assert (and (>= z2 (- 20.0)) (<= z2 20.0)))
+            \\(assert (> (abs (- (+ (/ (exp z0) (+ (exp z0) (+ (exp z1) (exp z2))))
+            \\                      (+ (/ (exp z1) (+ (exp z0) (+ (exp z1) (exp z2))))
+            \\                         (/ (exp z2) (+ (exp z0) (+ (exp z1) (exp z2)))))) 1.0)) 0.000001))
+            \\(check-sat)
+        ;
+        const out = try root.SmtLibRunner.runToString(alloc, softmax_unsat);
+        defer alloc.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // 3. `tanh(x)` vs `2 * sigmoid(2 * x) - 1`, `RSQRT` identity, & 2D rotational energy conservation!
+    {
+        var runner = try root.SmtLibRunner.init(alloc);
+        defer runner.deinit();
+        var discard: std.ArrayList(u8) = .empty;
+        defer discard.deinit(alloc);
+        const NW = struct {
+            a: std.mem.Allocator,
+            l: *std.ArrayList(u8),
+            pub fn writeAll(self: @This(), s: []const u8) !void {
+                try self.l.appendSlice(self.a, s);
+            }
+            pub fn print(self: @This(), comptime fmt: []const u8, args: anytype) !void {
+                const str = try std.fmt.allocPrint(self.a, fmt, args);
+                defer self.a.free(str);
+                try self.l.appendSlice(self.a, str);
+            }
+        };
+        try runner.run(
+            \\(declare-const x Real)
+            \\(declare-const vx Real)
+            \\(declare-const vy Real)
+            \\(declare-const th Real)
+            \\(assert (and (>= x 0.25) (<= x 4.0)))
+            \\(assert (and (>= vx (- 3.0)) (<= vx 3.0)))
+            \\(assert (and (>= vy (- 4.0)) (<= vy 4.0)))
+            \\(assert (and (>= th (- 3.14159265)) (<= th 3.14159265)))
+        , NW{ .a = alloc, .l = &discard });
+
+        // `tanh(x) - (2*sigmoid(2*x) - 1)` bounded within `[-1e-9, 1e-9]`!
+        const tanh_id = try runner.checkTranscendentalBound("(- (tanh x) (- (* 2.0 (sigmoid (* 2.0 x))) 1.0))", -1.0e-9, 1.0e-9, null, null);
+        try testing.expect(tanh_id.proved);
+
+        // `x * rsqrt(x) * rsqrt(x)` bounded within `[1 - 1e-12, 1 + 1e-12]` on `[0.25, 4.0]`!
+        const rsqrt_id = try runner.checkTranscendentalBound("(* x (* (rsqrt x) (rsqrt x)))", 1.0 - 1.0e-12, 1.0 + 1.0e-12, null, null);
+        try testing.expect(rsqrt_id.proved);
+
+        // Rotational kinetic energy `(vx*cos(th) - vy*sin(th))^2 + (vx*sin(th) + vy*cos(th))^2 <= 25.0`!
+        const rot_e = try runner.checkTranscendentalBound(
+            "(+ (* (- (* vx (cos th)) (* vy (sin th))) (- (* vx (cos th)) (* vy (sin th)))) (* (+ (* vx (sin th)) (* vy (cos th))) (+ (* vx (sin th)) (* vy (cos th)))))",
+            0.0,
+            25.0,
+            null,
+            null,
+        );
+        try testing.expect(rot_e.proved);
+    }
+
+    // 4. SiLU Lipschitz bound `|silu(x) - silu(y)| <= 1.1 * |x - y|` via MVT tightening!
+    {
+        const silu_lip =
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (and (>= x (- 6.0)) (<= x 6.0)))
+            \\(assert (and (>= y (- 6.0)) (<= y 6.0)))
+            \\(assert (> (- (abs (- (silu x) (silu y))) (* 1.1 (abs (- x y)))) 0.0001))
+            \\(check-sat)
+        ;
+        const out = try root.SmtLibRunner.runToString(alloc, silu_lip);
+        defer alloc.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "v1.6 batch guards: zero-copy checkBatchGuards & C99 lemma_solver_check_batch equivalence" {
+    const alloc = testing.allocator;
+
+    var solver = try root.Solver.init(alloc);
+    defer solver.deinit();
+    var discard: std.ArrayList(u8) = .empty;
+    defer discard.deinit(alloc);
+    const NW = struct {
+        a: std.mem.Allocator,
+        l: *std.ArrayList(u8),
+        pub fn writeAll(self: @This(), s: []const u8) !void {
+            try self.l.appendSlice(self.a, s);
+        }
+        pub fn print(self: @This(), comptime fmt: []const u8, args: anytype) !void {
+            const str = try std.fmt.allocPrint(self.a, fmt, args);
+            defer self.a.free(str);
+            try self.l.appendSlice(self.a, str);
+        }
+    };
+
+    try solver.run(
+        \\(declare-const tid Int)
+        \\(declare-const cta Int)
+        \\(declare-const off Int)
+        \\(assert (and (>= tid 0) (< tid 128)))
+        \\(assert (and (>= cta 0) (< cta 32)))
+        \\(assert (= off (+ (* cta 4096) (* tid 32))))
+    , NW{ .a = alloc, .l = &discard });
+
+    try solver.push();
+    try solver.run("(assert (< cta 16))\n", NW{ .a = alloc, .l = &discard });
+
+    const guards = [_][]const u8{
+        "(< off 0)", // UNSAT
+        "(>= off 65536)", // UNSAT (max = 15*4096 + 127*32 = 65504)
+        "(= off 65504)", // SAT (cta=15, tid=127)
+        "(= off 4096)", // SAT (cta=1, tid=0)
+        "(and (>= off 8192) (< off 12288))", // SAT
+        "(and (< tid 4) (> off 65000))", // UNSAT (max with tid<=3 is 15*4096+96 = 61536)
+        "(or (< off 0) (>= off 65536))", // UNSAT (disjunctive fallback!)
+        "(= off 16)", // UNSAT (off % 32 == 0 -> fractional LP -> integer fallback!)
+    };
+    const expected = [_]root.smt.SolveResult{
+        .unsat, .unsat, .sat, .sat, .sat, .unsat, .unsat, .unsat,
+    };
+    var batch_out: [guards.len]root.smt.SolveResult = undefined;
+    try solver.checkBatchGuards(&guards, &batch_out);
+    for (expected, batch_out) |exp, got| {
+        try testing.expectEqual(exp, got);
+    }
+
+    try solver.pop();
+    // After popping `cta < 16`, `off >= 65536` becomes SAT (`cta = 16, tid = 0`)!
+    try solver.checkBatchGuards(&guards, &batch_out);
+    try testing.expectEqual(root.smt.SolveResult.sat, batch_out[1]);
+}
+
+test "v1.6 cli & c_abi: lemma 1.6.0 --version, CLI HORN & QF_NRA_TRANS, and C99 FFI roundtrips" {
+    const alloc = testing.allocator;
+
+    // 1. CLI `lemma 1.6.0` + `HORN` query & invariant synthesis
+    const r_ver = try std.process.run(alloc, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--version" },
+    });
+    defer alloc.free(r_ver.stdout);
+    defer alloc.free(r_ver.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+
+    const horn_path = ".zig-cache/v1_6_cli_horn.smt2";
+    const horn_content =
+        \\(set-logic HORN)
+        \\(declare-rel Inv (Int Int))
+        \\(declare-rel Bad ())
+        \\(declare-var p Int)
+        \\(declare-var c Int)
+        \\(declare-var p1 Int)
+        \\(declare-var c1 Int)
+        \\(rule (=> (and (= p 0) (= c 0)) (Inv p c)))
+        \\(rule (=> (and (Inv p c) (< (- p c) 3) (= p1 (+ p 1)) (= c1 c)) (Inv p1 c1)))
+        \\(rule (=> (and (Inv p c) (> p c) (= p1 p) (= c1 (+ c 1))) (Inv p1 c1)))
+        \\(rule (=> (and (Inv p c) (> (- p c) 3)) Bad))
+        \\(query Bad)
+    ;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = horn_path, .data = horn_content });
+    defer std.Io.Dir.cwd().deleteFile(testing.io, horn_path) catch {};
+
+    const horn_cli = try std.process.run(alloc, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", horn_path },
+    });
+    defer alloc.free(horn_cli.stdout);
+    defer alloc.free(horn_cli.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, horn_cli.term);
+    try testing.expectEqualStrings("unsat\n", horn_cli.stdout);
+
+    // 2. C99 `lemma_chc_solve`, `lemma_check_transcendental_bound`, and `lemma_solver_check_batch`
+    const ctx = c_abi.lemma_new_with_proofs(0).?;
+    defer c_abi.lemma_free(ctx);
+
+    const chc_rc = c_abi.lemma_chc_solve(ctx,
+        \\(set-logic HORN)
+        \\(declare-fun Inv (Int Int) Bool)
+        \\(assert (forall ((x Int) (y Int)) (=> (and (= x 0) (= y 0)) (Inv x y))))
+        \\(assert (forall ((x Int) (y Int) (x2 Int) (y2 Int))
+        \\  (=> (and (Inv x y) (< x 10) (= x2 (+ x 1)) (= y2 (+ y 2))) (Inv x2 y2))))
+        \\(assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> y 20)) false)))
+        \\(check-sat)
+    , 24);
+    try testing.expectEqual(c_abi.LEMMA_SAT, chc_rc);
+    const inv_txt = std.mem.span(c_abi.lemma_last_output(ctx));
+    try testing.expect(std.mem.indexOf(u8, inv_txt, "(define-fun Inv") != null);
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x Real) (and (>= x (- 5.0)) (<= x 5.0))"));
+    var enc_lo: f64 = 0.0;
+    var enc_hi: f64 = 0.0;
+    const tr_ok = c_abi.lemma_check_transcendental_bound(ctx, "(sigmoid x)", 0.0, 1.0, &enc_lo, &enc_hi);
+    try testing.expectEqual(@as(c_int, 1), tr_ok);
+    try testing.expect(enc_lo >= 0.0 and enc_hi <= 1.0);
+
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const idx Int) (and (>= idx 0) (< idx 64))"));
+    const c_guards = [_]?[*:0]const u8{
+        "(< idx 0)",
+        "(>= idx 64)",
+        "(= idx 31)",
+        "(and (>= idx 16) (< idx 32))",
+    };
+    var c_res: [4]c_int = undefined;
+    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_solver_check_batch(ctx, &c_guards, 4, &c_res));
+    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_res[0]);
+    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_res[1]);
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_res[2]);
+    try testing.expectEqual(c_abi.LEMMA_SAT, c_res[3]);
+}
+
+test "v1.6 oom: exhaustive checkAllAllocationFailures on ChcSolver, TransSolver, and Batch Guards C99 ABI" {
+    // 1. SPACER `ChcSolver` + `ProofChecker` invariant synthesis & verification under OOM
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var cres = try root.ChcSolver.solveSmtLib(alloc,
+                \\(set-logic HORN)
+                \\(declare-rel P (Int))
+                \\(declare-rel Bad ())
+                \\(declare-var x Int)
+                \\(rule (=> (= x 0) (P x)))
+                \\(rule (=> (and (P x) (> x 0)) Bad))
+                \\(query Bad)
+            , 8);
+            defer cres.deinit();
+            switch (cres) {
+                .safe => |inv| try testing.expect(inv.proof_checked),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }.run, .{});
+
+    // 2. `TransSolver` + `TaylorModel1D` enclosure under OOM
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var ts = root.TransSolver.init(alloc);
+            defer ts.deinit();
+            const vx = try ts.addVar("x", root.RealInterval.init(-3.0, 3.0));
+            const nx = try ts.mkVar(vx);
+            const s = try ts.mkUnary(.silu, nx);
+            const b = try ts.encloseBound(s, -0.278465, 3.0, 16);
+            try testing.expect(b.proved);
+        }
+    }.run, .{});
+
+    // 3. C99 `lemma_check_transcendental_bound` + `lemma_chc_solve` under OOM
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const ctx = c_abi.newWithAllocator(alloc, false) orelse return error.OutOfMemory;
+            defer c_abi.lemma_free(ctx);
+
+            const st_r = c_abi.lemma_assert_smtlib(ctx, "(declare-const x Real) (and (>= x (- 2.0)) (<= x 2.0))");
+            if (st_r == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_OK, st_r);
+
+            const tb = c_abi.lemma_check_transcendental_bound(ctx, "(tanh x)", -1.0, 1.0, null, null);
+            if (tb == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(@as(c_int, 1), tb);
+
+            const chc_rc = c_abi.lemma_chc_solve(
+                ctx,
+                "(set-logic HORN) (declare-rel R (Int)) (declare-var x Int) (rule (=> (= x 0) (R x))) (rule (=> (and (R x) (= x 0)) false))",
+                8,
+            );
+            if (chc_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_UNSAT, chc_rc);
+        }
+    }.run, .{});
+
+    // 4. C99 `lemma_solver_check_batch` zero-copy pinned batch guards under OOM
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const ctx = c_abi.newWithAllocator(alloc, false) orelse return error.OutOfMemory;
+            defer c_abi.lemma_free(ctx);
+
+            const st_i = c_abi.lemma_assert_smtlib(ctx, "(declare-const k Int) (and (>= k 0) (< k 16))");
+            if (st_i == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_OK, st_i);
+
+            const gs = [_]?[*:0]const u8{ "(< k 0)", "(= k 7)", "(>= k 16)" };
+            var outs: [3]c_int = undefined;
+            const brc = c_abi.lemma_solver_check_batch(ctx, &gs, 3, &outs);
+            if (brc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
+            try testing.expectEqual(c_abi.LEMMA_OK, brc);
+            try testing.expectEqual(c_abi.LEMMA_UNSAT, outs[0]);
+            try testing.expectEqual(c_abi.LEMMA_SAT, outs[1]);
+            try testing.expectEqual(c_abi.LEMMA_UNSAT, outs[2]);
         }
     }.run, .{});
 }

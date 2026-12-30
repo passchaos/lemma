@@ -1,5 +1,5 @@
 /*
- * lemma.h — Zero-Dependency C99 ABI (`v1.5.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
+ * lemma.h — Zero-Dependency C99 ABI (`v1.6.0`) for the `lemma` Proof-Producing CDCL(T) SMT Solver
  *
  * Supports stateful zero-reparse incremental solving (`lemma_push`, `lemma_pop`,
  * `lemma_assert_smtlib`, `lemma_check_sat`, `lemma_check_sat_assuming`, `lemma_get_model_value`)
@@ -41,7 +41,7 @@ typedef LemmaContext LemmaSolver;
 #define LEMMA_PROOF_TEXT        1u
 #define LEMMA_PROOF_ALETHE      2u
 
-/* Returns static NUL-terminated library version string ("1.5.0"). */
+/* Returns static NUL-terminated library version string ("1.6.0"). */
 const char *lemma_version(void);
 
 /* Allocates a new incremental SMT-LIB2 solver context (with proof logging enabled). */
@@ -240,6 +240,58 @@ int lemma_abv_check_disjoint(
     uint64_t len_a,
     const char *base_b_expr,
     uint64_t len_b
+);
+
+/*
+ * `v1.6.0` Phase 16 `SPACER`-Style `CHC` Invariant Synthesis, Directed-Rounding
+ * `QF_NRA_TRANS` Transcendental Enclosures, & Batch Incremental Compiler Guard C99 FFI:
+ *
+ * - `lemma_chc_solve`:
+ *     Solves an SMT-LIB2 `HORN` / Constrained Horn Clause system (`declare-rel` / `declare-var` /
+ *     `rule` / `query`, or standard `(set-logic HORN)` + `(assert (forall ...))` + `(check-sat)`)
+ *     using `ChcSolver` (`QeArena` MBP + `LiaPdr` IC3/PDR + Farkas Craig interpolation), verifying
+ *     every synthesized inductive invariant against the `624`-line `ProofChecker` (`max_frames == 0`
+ *     defaults to `32`).
+ *     Returns `LEMMA_SAT` (`10`, safe; inductive invariant model written to `lemma_last_output(ctx)`),
+ *     `LEMMA_UNSAT` (`20`, unsafe; counterexample trace written to `lemma_last_output(ctx)`),
+ *     `LEMMA_UNKNOWN` (`30`), or negative `LEMMA_ERR_*`.
+ *
+ * - `lemma_check_transcendental_bound`:
+ *     Rigorously encloses `expr_smtlib` (`exp`, `log`/`ln`, `tanh`, `sigmoid`, `silu`, `rsqrt`,
+ *     `sqrt`, `sin`, `cos`, `abs`, `+`, `-`, `*`, `/`, `min`, `max`) under all assertions active
+ *     in `ctx` using directed-rounding IEEE-754 `SoftFloat` intervals + Taylor/Chebyshev models,
+ *     writing outward-rounded `[lo, hi]` bounds to `*out_enclosure_lo` / `*out_enclosure_hi` when
+ *     non-`NULL`.
+ *     Returns `1` if `expr_smtlib in [lo_bound, hi_bound]` is formally proved for all valid inputs,
+ *     `0` if not proved / violated, or negative `LEMMA_ERR_*`.
+ *
+ * - `lemma_solver_check_batch`:
+ *     Zero-copy batch incremental guard checker: evaluates `guard_exprs[0 .. num_guards - 1]`
+ *     against the active `push`/`pop` state of `solver` in one C99 call, pinning warm
+ *     `SparseTableau` (`inc_lia_tab`) + 4-model integer cache + `BvPropSolver` ONCE across all
+ *     `num_guards` queries! Writes `LEMMA_SAT`, `LEMMA_UNSAT`, or `LEMMA_UNKNOWN` into
+ *     `out_results[0 .. num_guards - 1]` and returns `LEMMA_OK` (`0`) or negative `LEMMA_ERR_*`.
+ */
+int lemma_chc_solve(
+    LemmaContext *ctx,
+    const char *chc_smtlib,
+    uint32_t max_frames
+);
+
+int lemma_check_transcendental_bound(
+    LemmaContext *ctx,
+    const char *expr_smtlib,
+    double lo_bound,
+    double hi_bound,
+    double *out_enclosure_lo,
+    double *out_enclosure_hi
+);
+
+int lemma_solver_check_batch(
+    LemmaSolver *solver,
+    const char *const *guard_exprs,
+    size_t num_guards,
+    int *out_results
 );
 
 #ifdef __cplusplus

@@ -1,4 +1,4 @@
-//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.5.0`) for embedding `lemma`
+//! Zero-overhead Incremental C99 ABI (`liblemma.a` / `liblemma.so`, `v1.6.0`) for embedding `lemma`
 //! into C, C++, Python (`ctypes`/`cffi`), Rust, MLIR, and LLVM compiler passes with zero external dependencies.
 
 const std = @import("std");
@@ -7,6 +7,7 @@ const smtlib = @import("smtlib.zig");
 const smt_mod = @import("smt.zig");
 const proof_io = @import("proof_io.zig");
 const cli_runner = @import("cli_runner.zig");
+const chc_mod = @import("chc.zig");
 
 pub const LEMMA_OK: c_int = 0;
 pub const LEMMA_SAT: c_int = 10;
@@ -24,7 +25,7 @@ pub const LEMMA_PROOF_LMPRF: u32 = 0;
 pub const LEMMA_PROOF_TEXT: u32 = 1;
 pub const LEMMA_PROOF_ALETHE: u32 = 2;
 
-pub const version_cstr: [:0]const u8 = "1.5.0";
+pub const version_cstr: [:0]const u8 = "1.6.0";
 
 const empty_cstr: [:0]const u8 = "";
 
@@ -630,4 +631,181 @@ pub export fn lemma_abv_check_disjoint(
     ctx.clearError();
     ctx.status = if (ok) LEMMA_UNSAT else LEMMA_SAT;
     return if (ok) 1 else 0;
+}
+
+pub export fn lemma_chc_solve(
+    ctx_opt: ?*LemmaContext,
+    chc_ptr: ?[*:0]const u8,
+    max_frames: u32,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const sptr = chc_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullChcScriptPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const script = std.mem.span(sptr);
+    const frames: usize = if (max_frames == 0) 32 else @intCast(max_frames);
+
+    var res = chc_mod.ChcSolver.solveSmtLib(ctx.allocator, script, frames) catch |err| switch (err) {
+        error.OutOfMemory => {
+            ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+            return LEMMA_ERR_OOM;
+        },
+        else => {
+            ctx.setError(LEMMA_ERR_PARSE, @errorName(err));
+            return LEMMA_ERR_PARSE;
+        },
+    };
+    defer res.deinit();
+
+    switch (res) {
+        .safe => |*inv| {
+            if (!inv.proof_checked) {
+                ctx.setError(LEMMA_ERR_PROOF_INVALID, "InvariantProofCheckFailed");
+                return LEMMA_ERR_PROOF_INVALID;
+            }
+            const model_str = inv.formatSmtLibModel(ctx.allocator) catch {
+                ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+                return LEMMA_ERR_OOM;
+            };
+            defer if (model_str.len > 0) ctx.allocator.free(model_str);
+
+            ctx.output_buf.clearRetainingCapacity();
+            ctx.output_buf.ensureTotalCapacity(ctx.allocator, model_str.len + 1) catch {
+                ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+                return LEMMA_ERR_OOM;
+            };
+            ctx.output_buf.appendSliceAssumeCapacity(model_str);
+            ctx.output_buf.appendAssumeCapacity(0);
+            ctx.clearError();
+            ctx.status = LEMMA_SAT;
+            return LEMMA_SAT;
+        },
+        .unsafe => |*cex| {
+            const cex_str = cex.formatSummary(ctx.allocator) catch {
+                ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+                return LEMMA_ERR_OOM;
+            };
+            defer if (cex_str.len > 0) ctx.allocator.free(cex_str);
+
+            ctx.output_buf.clearRetainingCapacity();
+            ctx.output_buf.ensureTotalCapacity(ctx.allocator, cex_str.len + 1) catch {
+                ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+                return LEMMA_ERR_OOM;
+            };
+            ctx.output_buf.appendSliceAssumeCapacity(cex_str);
+            ctx.output_buf.appendAssumeCapacity(0);
+            ctx.clearError();
+            ctx.status = LEMMA_UNSAT;
+            return LEMMA_UNSAT;
+        },
+        .unknown => {
+            ctx.output_buf.clearRetainingCapacity();
+            ctx.output_buf.append(ctx.allocator, 0) catch {
+                ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+                return LEMMA_ERR_OOM;
+            };
+            ctx.clearError();
+            ctx.status = LEMMA_UNKNOWN;
+            return LEMMA_UNKNOWN;
+        },
+    }
+}
+
+pub export fn lemma_check_transcendental_bound(
+    ctx_opt: ?*LemmaContext,
+    expr_ptr: ?[*:0]const u8,
+    lo_bound: f64,
+    hi_bound: f64,
+    out_lo_opt: ?*f64,
+    out_hi_opt: ?*f64,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    const eptr = expr_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullExprPointer");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const bres = ctx.runner.checkTranscendentalBound(
+        std.mem.span(eptr),
+        lo_bound,
+        hi_bound,
+        out_lo_opt,
+        out_hi_opt,
+    ) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+    ctx.clearError();
+    ctx.status = if (bres.proved) LEMMA_UNSAT else LEMMA_SAT;
+    return if (bres.proved) 1 else 0;
+}
+
+pub export fn lemma_solver_check_batch(
+    ctx_opt: ?*LemmaContext,
+    guards_ptr: ?[*]const ?[*:0]const u8,
+    num_guards: usize,
+    out_results_ptr: ?[*]c_int,
+) c_int {
+    const ctx = ctx_opt orelse return LEMMA_ERR_NULL_ARG;
+    if (num_guards == 0) {
+        ctx.clearError();
+        ctx.status = LEMMA_OK;
+        return LEMMA_OK;
+    }
+    const gptr = guards_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullGuardsArray");
+        return LEMMA_ERR_NULL_ARG;
+    };
+    const rptr = out_results_ptr orelse {
+        ctx.setError(LEMMA_ERR_NULL_ARG, "NullResultsArray");
+        return LEMMA_ERR_NULL_ARG;
+    };
+
+    var stack_slices: [64][]const u8 = undefined;
+    var stack_res: [64]smt_mod.SolveResult = undefined;
+
+    const use_heap = num_guards > stack_slices.len;
+    const slices = if (use_heap)
+        ctx.allocator.alloc([]const u8, num_guards) catch {
+            ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+            return LEMMA_ERR_OOM;
+        }
+    else
+        stack_slices[0..num_guards];
+    defer if (use_heap) ctx.allocator.free(slices);
+
+    const s_res = if (use_heap)
+        ctx.allocator.alloc(smt_mod.SolveResult, num_guards) catch {
+            ctx.setError(LEMMA_ERR_OOM, "OutOfMemory");
+            return LEMMA_ERR_OOM;
+        }
+    else
+        stack_res[0..num_guards];
+    defer if (use_heap) ctx.allocator.free(s_res);
+
+    for (0..num_guards) |i| {
+        const gp = gptr[i] orelse {
+            ctx.setError(LEMMA_ERR_NULL_ARG, "NullGuardElement");
+            return LEMMA_ERR_NULL_ARG;
+        };
+        slices[i] = std.mem.span(gp);
+    }
+
+    ctx.runner.checkBatchGuards(slices, s_res) catch |err| {
+        const code = LemmaContext.mapRunnerError(err);
+        ctx.setError(code, @errorName(err));
+        return code;
+    };
+
+    for (s_res, 0..) |sr, i| {
+        rptr[i] = switch (sr) {
+            .sat => LEMMA_SAT,
+            .unsat => LEMMA_UNSAT,
+            .unknown => LEMMA_UNKNOWN,
+        };
+    }
+    ctx.clearError();
+    ctx.status = LEMMA_OK;
+    return LEMMA_OK;
 }

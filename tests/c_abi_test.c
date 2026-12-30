@@ -13,9 +13,9 @@ static void require_true(int cond, const char *msg) {
 }
 
 int main(void) {
-    /* 1. Version check (v1.5.0 milestone) */
+    /* 1. Version check (v1.6.0 milestone) */
     const char *ver = lemma_version();
-    require_true(ver != NULL && strcmp(ver, "1.5.0") == 0, "lemma_version == 1.5.0");
+    require_true(ver != NULL && strcmp(ver, "1.6.0") == 0, "lemma_version == 1.6.0");
 
     /* 2. Null-handle & error-code safety */
     lemma_free(NULL);
@@ -547,6 +547,128 @@ int main(void) {
             ) == 0,
             "257B slice overlap witness detected!"
         );
+    }
+
+    /* 11. v1.6.0 `lemma_chc_solve`, `lemma_check_transcendental_bound`, & `lemma_solver_check_batch` */
+    {
+        require_true(lemma_chc_solve(NULL, "(set-logic HORN)", 16) == LEMMA_ERR_NULL_ARG, "null ctx lemma_chc_solve");
+        require_true(lemma_chc_solve(ctx, NULL, 16) == LEMMA_ERR_NULL_ARG, "null script lemma_chc_solve");
+        require_true(
+            lemma_check_transcendental_bound(NULL, "0.0", -1.0, 1.0, NULL, NULL) == LEMMA_ERR_NULL_ARG,
+            "null ctx lemma_check_transcendental_bound"
+        );
+        require_true(
+            lemma_solver_check_batch(NULL, NULL, 1, NULL) == LEMMA_ERR_NULL_ARG,
+            "null ctx lemma_solver_check_batch"
+        );
+
+        /* 11a. SPACER CHC persistent TMA 4-stage mbarrier ring invariant synthesis + unsafe detection */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.6 chc");
+        {
+            const char *tma_chc_safe =
+                "(set-logic HORN) "
+                "(declare-rel Ring (Int Int Int)) "
+                "(declare-rel Overflow ()) "
+                "(declare-var prod Int) (declare-var cons Int) (declare-var bytes Int) "
+                "(declare-var p2 Int) (declare-var c2 Int) (declare-var b2 Int) "
+                "(rule (=> (and (= prod 0) (= cons 0) (= bytes 0)) (Ring prod cons bytes))) "
+                "(rule (=> (and (Ring prod cons bytes) (< (- prod cons) 4) "
+                "               (= p2 (+ prod 1)) (= c2 cons) (= b2 (+ bytes 4096))) "
+                "          (Ring p2 c2 b2))) "
+                "(rule (=> (and (Ring prod cons bytes) (> prod cons) "
+                "               (= p2 prod) (= c2 (+ cons 1)) (= b2 (- bytes 4096))) "
+                "          (Ring p2 c2 b2))) "
+                "(rule (=> (and (Ring prod cons bytes) (or (< bytes 0) (> bytes 16384))) Overflow)) "
+                "(query Overflow)";
+            int chc_safe = lemma_chc_solve(ctx, tma_chc_safe, 24);
+            require_true(chc_safe == LEMMA_SAT, "4-stage TMA mbarrier CHC proved SAFE + ProofChecker verified");
+            const char *inv_out = lemma_last_output(ctx);
+            require_true(inv_out != NULL && strstr(inv_out, "(define-fun Ring") != NULL, "CHC output contains Ring invariant");
+
+            const char *tma_chc_bug =
+                "(set-logic HORN) "
+                "(declare-rel Ring (Int Int)) "
+                "(declare-rel Overflow ()) "
+                "(declare-var prod Int) (declare-var cons Int) (declare-var p2 Int) "
+                "(rule (=> (and (= prod 0) (= cons 0)) (Ring prod cons))) "
+                "(rule (=> (and (Ring prod cons) (<= (- prod cons) 4) (= p2 (+ prod 1))) (Ring p2 cons))) "
+                "(rule (=> (and (Ring prod cons) (> (- prod cons) 4)) Overflow)) "
+                "(query Overflow)";
+            int chc_bug = lemma_chc_solve(ctx, tma_chc_bug, 16);
+            require_true(chc_bug == LEMMA_UNSAT, "off-by-one <= 4 TMA ring bug caught as UNSAFE");
+        }
+
+        /* 11b. Directed-rounding Taylor/Chebyshev `QF_NRA_TRANS` bounds (`SiLU`, `softmax`, `sin^2 + cos^2`) */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.6 trans");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const x Real) (declare-const y Real) "
+                "(and (>= x (- 6.0)) (<= x 6.0)) "
+                "(and (>= y (- 6.0)) (<= y 6.0))"
+            ) == LEMMA_OK,
+            "assert x, y in [-6, 6]"
+        );
+        {
+            double lo = 0.0;
+            double hi = 0.0;
+            int silu_ok = lemma_check_transcendental_bound(ctx, "(silu x)", -0.278465, 6.001, &lo, &hi);
+            require_true(silu_ok == 1 && lo >= -0.278465 && hi <= 6.001, "SiLU [-0.278465, 6.001] proved");
+
+            int pyth_ok = lemma_check_transcendental_bound(
+                ctx,
+                "(+ (* (sin x) (sin x)) (* (cos x) (cos x)))",
+                1.0 - 1.0e-12,
+                1.0 + 1.0e-12,
+                &lo,
+                &hi
+            );
+            require_true(pyth_ok == 1, "sin(x)^2 + cos(x)^2 == 1 proved");
+
+            int smax_ok = lemma_check_transcendental_bound(
+                ctx,
+                "(/ (exp x) (+ (exp x) (exp y)))",
+                0.0,
+                1.0,
+                &lo,
+                &hi
+            );
+            require_true(smax_ok == 1 && lo >= 0.0 && hi <= 1.0, "2-way softmax probability in [0, 1] proved");
+        }
+
+        /* 11c. Zero-copy `lemma_solver_check_batch` across incremental `push`/`pop` scopes */
+        require_true(lemma_reset(ctx) == LEMMA_OK, "lemma_reset v1.6 batch");
+        require_true(
+            lemma_assert_smtlib(
+                ctx,
+                "(declare-const tile_m Int) (declare-const tile_n Int) (declare-const smem Int) "
+                "(and (>= tile_m 1) (<= tile_m 4)) "
+                "(and (>= tile_n 1) (<= tile_n 4)) "
+                "(= smem (+ (* tile_m 16384) (* tile_n 16384)))"
+            ) == LEMMA_OK,
+            "assert SMEM tile occupancy"
+        );
+        require_true(lemma_solver_push(ctx, 1) == LEMMA_OK, "push batch scope");
+        require_true(lemma_assert_smtlib(ctx, "(<= (+ tile_m tile_n) 6)") == LEMMA_OK, "cap tile_m + tile_n <= 6");
+        {
+            const char *guards[6] = {
+                "(< smem 32768)",
+                "(> smem 98304)",
+                "(= smem 98304)",
+                "(= smem 65536)",
+                "(and (= tile_m 4) (= tile_n 3))",
+                "(and (>= tile_m 2) (<= smem 65536))"
+            };
+            int res[6] = { 0, 0, 0, 0, 0, 0 };
+            require_true(lemma_solver_check_batch(ctx, guards, 6, res) == LEMMA_OK, "lemma_solver_check_batch rc == OK");
+            require_true(res[0] == LEMMA_UNSAT, "smem < 32KB UNSAT");
+            require_true(res[1] == LEMMA_UNSAT, "smem > 96KB UNSAT under tile_m+tile_n <= 6");
+            require_true(res[2] == LEMMA_SAT, "smem == 96KB SAT");
+            require_true(res[3] == LEMMA_SAT, "smem == 64KB SAT");
+            require_true(res[4] == LEMMA_UNSAT, "tile_m=4 && tile_n=3 UNSAT under <= 6");
+            require_true(res[5] == LEMMA_SAT, "tile_m >= 2 && smem <= 64KB SAT");
+        }
+        require_true(lemma_solver_pop(ctx, 1) == LEMMA_OK, "pop batch scope");
     }
 
     lemma_free(ctx);

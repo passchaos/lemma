@@ -1,104 +1,95 @@
-# `lemma` (`v1.6.0`)
+# `lemma` (`v1.7.0`)
 
-A standalone, **zero-dependency Zig 0.16.0** symbolic constraint, `SPACER` CHC invariant-synthesis, transcendental enclosure, quantifier-elimination, and proof-producing CDCL(T) SMT solver library, standalone CLI (`zig-out/bin/lemma`), and zero-overhead incremental C99 ABI library (`zig-out/lib/liblemma.a`, `zig-out/lib/liblemma.so`, `zig-out/include/lemma.h`, **`v1.6.0`**).
+A standalone, **zero-dependency, pure-Zig (`0.16.0`)** symbolic constraint, `SPACER` / `PortfolioChc` Horn-clause invariant-synthesis, multivariate Taylor-model transcendental enclosure & optimization (`QF_NRA_TRANS` / `OMT_TRANS`), quantifier-elimination, and proof-producing CDCL(T) SMT solver library (`src/root.zig`) and CLI (`zig-out/bin/lemma`).
 
-`lemma` is engineered for deterministic, nanosecond-to-millisecond compiler, GPU TensorCore/TMA/`tcgen05`, and physics verification:
-- **`SPACER`-Style `CHC` / Inductive Loop-Invariant Synthesis (`v1.6.0`, `src/chc.zig`)**: Unifies `QeArena.projectLiaCube` Model-Based Projection (`MBP`), `LiaPdr` IC3/PDR, Dual Farkas cones, and McMillan Craig interpolation into a multi-predicate & non-linear **`ChcSolver`** supporting SMT-LIB2 `(set-logic HORN)` (`declare-rel`/`declare-var`/`rule`/`query` + `get-model`) and C99 `lemma_chc_solve` (**`1.11 ms`** on non-linear 4-predicate `HORN`, **`43.25 ms`** on 4-warp-group Blackwell `tcgen05` `s=2..7`, `n_tmem_bufs=2` pipelines), with **every synthesized invariant verified by the untouched `624`-line `ProofChecker`**.
-- **Directed-Rounding Taylor-Model / Chebyshev `QF_NRA_TRANS` Solver (`v1.6.0`, `src/transcendental.zig`)**: Exact TwoSum/`@mulAdd` + `SoftFloat` outward-rounded `RealInterval`, degree-6 `TaylorModel1D`, `HC4` contractor, and pointwise Mean-Value Lipschitz factorization across **`exp`, `log`/`ln`, `tanh`, `sigmoid`, `silu`, `rsqrt`, `sqrt`, `sin`, `cos`, `abs`, `min`, `max`** — proving 2D `SiLU` Lipschitz bounds in **`27.55 µs` (`362.4×` faster** than 4,096-box interval grids) and 4D `softmax` `[0, 1]` enclosures in **`568.60 µs`** via C99 `lemma_check_transcendental_bound`.
-- **Zero-Copy Batch Incremental Compiler Guard C99 API (`v1.6.0`, `lemma_solver_check_batch`)**: Pins warm `SparseTableau` + 4-model integer ring + warm-tableau B&B + `BvPropSolver` once across `N` compiler saturation guards, solving 64-guard polyhedral TMA batches in **`512.64 µs` (`8.01 µs/guard` = `109.9×` faster** than `64×` `lemma_check_sat_assuming`).
-- **Hardware TensorCore `QF_FP`, `QF_ABV` Memory Regions & Exact `LIA`/`LRA` QE (`v1.5.0`)**: `FP4 E2M1` / `FP8 E4M3FN` / `FP8 E5M2` / `BF16` / `F16` / `F32` / 106-bit `F64` FMA & `NVFP4` `0-ULP` (**`41.8 ns`**), `AbvMemoryArena` (`134.8×` 64-store `QF_ABV`, **`825 ns`** 64-buffer sweep), and Dual Cooper + Gauss–Presburger `LIA` QE (**`1.49 µs` = `149,977×`**) + Loos–Weispfenning `LRA` QE with `LMPRF005` & Carcara `Alethe` proofs.
-- **Word-Level `1..128`-Bit `QF_BV`, `O(Δ)` `push()`/`pop()`, Gröbner `NLSAT` & Core-Guided `RC2` (`v1.0`–`v1.4`)**: `word_bv_opt` modular congruence + Euclidean `udiv`/`urem` (`394.0×`), warm `SparseTableau` (`4.67 µs` = `699.9×`), `O(Δ)` `BvPropSolver` (`631 ns`), CSR+CSC + MIR `QF_LIA` (`131.7×`), Gröbner + CAD `NLSAT` (`9.8×`–`17.3×`), `CodeTree` E-matching + `MBQI`, `QF_SLIA` Brzozowski DFA (`25.6×`), `QF_DT`, and Stratified `RC2` MaxSAT/OMT (`56.9×`).
+> **Pure-Zig Interface (`v1.7.0`)**: `lemma` exposes idiomatic Zig APIs (`@import("lemma")`) and the standalone `lemma` CLI binary, with zero C/C99 FFI headers, zero `libc` linkage, and zero external packages in `build.zig.zon`. Propositional/EUF/LIA `UNSAT` certificates and lowered LIA/modular `CHC` `SAFE` invariants are checked by the untouched **624-line** trusted kernel `src/proof.zig` (`<= 700` lines).
+>
+> **Safety Correction Advisory (`v1.6.0` -> `v1.7.0`)**: Published `lemma v1.6.0` (`2dd1b6c`) contained non-outward rounding/definedness defects in `src/transcendental.zig` (`SiLU` deep-negative tail, subnormal `exp`, negative odd `powNat`, and partial-domain cancellation `log(x) - log(x)`). Blanket `"100% sound outward"` claims for `v1.6.0` are retracted and fixed in `v1.7.0`; see [`docs/safety-advisory-v1.6.md`](docs/safety-advisory-v1.6.md).
 
-## Standalone CLI (`zig-out/bin/lemma`) & Incremental C99 ABI (`liblemma`)
+## Key Capabilities (`v1.7.0`)
+
+- **Word-Level Modular `QF_BV` & Finite-Array `ChcSolver` + Parallel `PortfolioChc` (`v1.7.0`, `src/chc.zig`)**: Extends `(set-logic HORN)` with word-level `(_ BitVec w)` (`1 <= w <= 64`) wraparound `bvadd`/`bvsub`, exact sign-filling `bvashr` / `bvshl` / `bvlshr` / `bvudiv` / `bvurem`, 1-bit `(bvxor phase #b1)` parity, simultaneous lexical `let` & scoped `forall`/`exists` (shadowing 0-arity predicates), sort-checked `=`/`distinct`, finite `(Array (_ BitVec idx) (_ BitVec elem))` scalarization (`idx <= 4` with source-signature `get-model` lifting; `idx > 4` and unsupported non-linear BV ops fail closed with `UnsupportedChcConstruct`), `DivHalfspace` modular congruence invariants (`2*S | gk - S*phase - stage - c0` across multi-chunk `K % S != 0` Blackwell TMA/`mbarrier` loops in **`323.1 ms`**), complete initial-to-bad `unsafe` witness traces, and 4-strategy multi-thread `PortfolioChc` (`dual_farkas_modular`, `bmc_kind`, `mbp_spacer`, `interp_spacer`).
+- **Multivariate `TaylorModelND` (`2D`–`6D`) & Tri-State `OMT_TRANS` (`v1.7.0`, `src/transcendental.zig`)**: Outward-rounded `binary64` `RealInterval`, `TaylorModel1D`, quadratic 2D–6D `TaylorModelND` (`c0 + g^T d + d^T H d + rem` with Bernstein vertex/edge hull bounds and sound `>= 7D` interval fallback), definedness-preserving DAG telescoping, and tri-state `(minimize ...)` / `(maximize ...)` (`OptStatus = { sat, unsat, unknown }`, returning `sat` only with a point-verified feasible witness where all subterms are totally defined) — certifying Elen 2D `sin`/`cos`/`tanh` Lyapunov/CBF stability in **`7.42 ms`**, `SiLU` global minimum brackets (`tol = 1e-6`) in **`769.1 µs`**, 4-variable Online Softmax rescaling equivalence in **`14.98 µs`**, and 5-variable non-canceling Softmax perturbation enclosures in **`11.71 ms`**.
+- **Parallel Multi-Thread Batch Guard Engine (`v1.7.0`, `Solver.checkBatchGuardsParallel`)**: Combines 2-pass exact rational FBBT row-bound propagation, lock-free `FastGuardLexer`, lazy per-worker `SparseTableau` cloning on `std.heap.smp_allocator`, and a persistent per-`Solver` worker pool to evaluate 1,024-guard compiler saturation batches in **`1.69 ms` (`1.648 µs/guard`, `5.62×` faster than `v1.7.0` 1-thread `checkBatchGuards` on 8 ARM64 threads)** and 256-guard batches in **`316.0 µs` (`1.234 µs/guard`)**, with exact sequential fallback for disjunctive/non-LIA guards.
+- **Delayed Model-Based Theory Combination (`DTC` Filter, `v1.7.0`, `src/smt.zig` & `src/euf.zig`)**: Eliminates spurious $O(N^2)$ Nelson-Oppen interface splits on `Int` constants when no uninterpreted function applications, arrays, datatypes, strings, or quantifiers are active unless an explicit EUF disequality links their classes.
+- **Hardware TensorCore `QF_FP`, `QF_ABV` Memory Regions & Exact `LIA`/`LRA` QE (`v1.5.0`–`v1.6.0`)**: `FP4 E2M1` / `FP8 E4M3FN` / `FP8 E5M2` / `BF16` / `F16` / `F32` / 106-bit `F64` FMA & `NVFP4` `0-ULP` (`43.6 ns`), `AbvMemoryArena` (`357.7 µs` 64-store `QF_ABV`, `827 ns` 64-buffer sweep), and Dual Cooper + Gauss–Presburger `LIA` QE (`1.50 µs`) + Loos–Weispfenning `LRA` QE with `LMPRF005` & Carcara `Alethe` proofs.
+- **Word-Level `1..128`-Bit `QF_BV`, `O(Δ)` `push()`/`pop()`, Gröbner `NLSAT` & Core-Guided `RC2` (`v1.0`–`v1.4`)**: `word_bv_opt` modular congruence + Euclidean `udiv`/`urem`, warm `SparseTableau` (`5.01 µs`), `O(Δ)` `BvPropSolver` (`615 ns`), CSR+CSC + MIR `QF_LIA` (`474.2 µs`), Gröbner + CAD `NLSAT`, `CodeTree` E-matching + `MBQI`, `QF_SLIA` Brzozowski DFA, `QF_DT`, and Stratified `RC2` MaxSAT/OMT.
+
+## Pure-Zig Library Usage & Standalone CLI (`zig-out/bin/lemma`)
+
+```zig
+const std = @import("std");
+const lemma = @import("lemma");
+
+pub fn example(gpa: std.mem.Allocator) !void {
+    // 1. Multi-chunk 64-bit QF_BV TMA + mbarrier (phase ^ 1) wraparound CHC (lowered LIA proof checked by 624L ProofChecker)
+    var chc_res = try lemma.verifyMultiChunkMbarrierWrapProtocol(gpa, .{
+        .num_stages = 5,
+        .full_k_tiles = 17, // 17 % 5 != 0 across outer chunks
+        .bv_width = 64,
+        .reset_stage_on_chunk = false,
+    }, 4);
+    defer chc_res.deinit();
+    std.debug.assert(chc_res.result == .safe and chc_res.result.safe.proof_checked);
+
+    // 2. Tri-State Certified Transcendental Global Optimization (OMT_TRANS)
+    var solver = try lemma.Solver.init(gpa);
+    defer solver.deinit();
+    try solver.assertSmtlib("(declare-const x Real) (assert (and (>= x (- 4.0)) (<= x 4.0)))");
+    var opt = try solver.optimizeTranscendental("(silu x)", .minimize, null, null);
+    defer opt.deinit(gpa);
+    std.debug.assert(opt.status == .sat and opt.feasible and opt.opt_bounds.contains(-0.27846454276));
+
+    // 3. Parallel 8-Thread Compiler Saturation Guard Batch
+    try solver.reset();
+    try solver.assertSmtlib(
+        "(declare-const cta Int) (declare-const tid Int) (declare-const off Int) " ++
+            "(assert (and (>= cta 0) (< cta 16) (>= tid 0) (< tid 128) (= off (+ (* cta 4096) (* tid 32)))))",
+    );
+    const guards = [_][]const u8{ "(< off 0)", "(= cta 7)", "(>= off 65536)" };
+    var out: [3]lemma.smt.SolveResult = undefined;
+    try solver.checkBatchGuardsParallel(&guards, &out, 8); // .{ .unsat, .sat, .unsat }
+}
+```
 
 ```bash
-# Build CLI + C99 static/shared libraries -> zig-out/bin/lemma, zig-out/lib/liblemma.{a,so}, zig-out/include/lemma.h
-zig build
+# Build pure-Zig CLI -> zig-out/bin/lemma
+zig build -Doptimize=ReleaseSafe
 
-# Check CLI version (`lemma 1.6.0 ...`) and solve SMT-LIB2 / HORN / QF_NRA_TRANS files or interactive REPL
+# Version (`lemma 1.7.0`), parallel HORN/SMT portfolio, and OMT_TRANS optimization
 ./zig-out/bin/lemma --version
-./zig-out/bin/lemma problem.smt2
-./zig-out/bin/lemma --timeout-ms=5000 --portfolio=4 --stats problem.smt2
+./zig-out/bin/lemma --portfolio=4 horn_ring.smt2
+./zig-out/bin/lemma omt_trans_query.smt2
 
-# Emit backward-cone trimmed binary (LMPRF005) or Carcara-compatible Alethe proofs & verify with 624-line ProofChecker!
+# Emit & verify backward-cone trimmed LMPRF005 or Alethe proofs on standard SMT UNSAT queries
 ./zig-out/bin/lemma --proof-format=lmprf --emit-proof=out.lmprf unsat_query.smt2
 ./zig-out/bin/lemma --check-proof=out.lmprf                              # prints "valid" (exit 0)
 ./zig-out/bin/lemma --proof-format=alethe --emit-proof=out.alethe unsat_query.smt2
 ./zig-out/bin/lemma --check-proof=out.alethe                             # prints "valid" (exit 0)
 ```
 
-```c
-/* Embed from C99 / C++ / Rust / Python ctypes / MLIR / LLVM with zero runtime dependencies (`ldd -> statically linked`) */
-#include "lemma.h"
+## Architecture & Compiled Module Closure (`40` `.zig` Files, `0` External Deps)
 
-LemmaSolver *s = lemma_new();
-
-/* 1. SPACER CHC / Inductive Invariant Synthesis (`v1.6.0`, verified by 624L ProofChecker!) */
-int chc_st = lemma_chc_solve(
-    s,
-    "(set-logic HORN) (declare-rel Inv (Int Int)) (declare-rel Err ()) "
-    "(declare-var p Int) (declare-var c Int) (declare-var p1 Int) "
-    "(rule (=> (and (= p 0) (= c 0)) (Inv p c))) "
-    "(rule (=> (and (Inv p c) (< (- p c) 4) (= p1 (+ p 1))) (Inv p1 c))) "
-    "(rule (=> (and (Inv p c) (> (- p c) 4)) Err)) (query Err)",
-    32
-); /* chc_st == LEMMA_SAT (safe); lemma_last_output(s) holds verified `(define-fun Inv ...)` */
-
-/* 2. Directed-Rounding Taylor/Chebyshev Transcendental Bound Verification (`v1.6.0`) */
-lemma_reset(s);
-lemma_assert_smtlib(s, "(declare-const x Real) (and (>= x (- 6.0)) (<= x 6.0))");
-double enc_lo = 0.0, enc_hi = 0.0;
-int silu_ok = lemma_check_transcendental_bound(s, "(silu x)", -0.278465, 6.0, &enc_lo, &enc_hi); /* silu_ok == 1 */
-
-/* 3. Zero-Copy Batch Incremental Compiler Guard Checking (`v1.6.0`, 109.9x faster!) */
-lemma_reset(s);
-lemma_assert_smtlib(s, "(declare-const cta Int) (declare-const tid Int) (and (>= cta 0) (< cta 16) (>= tid 0) (< tid 128))");
-const char *guards[3] = { "(< (+ (* cta 4096) (* tid 32)) 0)", "(= cta 7)", "(>= (+ (* cta 4096) (* tid 32)) 65536)" };
-int batch_res[3];
-lemma_solver_check_batch(s, guards, 3, batch_res); /* { LEMMA_UNSAT, LEMMA_SAT, LEMMA_UNSAT } */
-
-(void)chc_st; (void)silu_ok;
-lemma_free(s);
-```
-
-## Architecture & Modules (`v1.6.0`)
-
-| Module | File | Responsibility |
+| Module | File(s) | Responsibility |
 | --- | --- | --- |
-| **Symbolic Expression Arena** | `src/expr.zig` | Flat hashconsed arena (`ExprId: u32`, `VarId: u32`, `ExprArena`) with canonical sorted affine sums, `add`/`sub`/`mul`/`floordiv`/`mod`/`min`/`max`/`select`, comparisons, boolean connectives, and deterministic `simplify()`. |
-| **Interval + Modular Analyzer** | `src/analyzer.zig` | Halide/TVM-grade signed 128-bit `Interval { lo, hi }` + `Modular { rem, mod }`, CRT `meet`, scoped `pushScope`/`popScope`, and **zero-allocation hot queries** (`canProve`, `canProveBounds`, `canProveAligned` in `1.7 µs`). |
-| **`SPACER` `CHC` & `tcgen05` Invariant Engine** | `src/chc.zig`, `src/interpolant.zig` | **Multi-predicate & non-linear `ChcSolver` (`(set-logic HORN)` `declare-rel`/`rule`/`query`, `1.11 ms` non-linear 4-pred `HORN`)** combining `QeArena.projectLiaCube` MBP, `LiaPdr` IC3/PDR, Dual Farkas cones, McMillan Craig interpolation, and Blackwell `tcgen05` `s=2..7` `n_tmem_bufs=2` verification, 100% checked by `624L` `ProofChecker`. |
-| **Directed-Rounding `QF_NRA_TRANS` Solver** | `src/transcendental.zig`, `src/smtlib.zig` | **TwoSum/`@mulAdd` + `SoftFloat` outward-rounded `RealInterval`, degree-6 `TaylorModel1D`, `HC4` contractor, and MVT Lipschitz factorization (`27.55 µs` = `362.4×` speedup)** over `exp`, `log`, `tanh`, `sigmoid`, `silu`, `rsqrt`, `sqrt`, `sin`, `cos`, `abs`, `min`, `max`. |
-| **Incremental Sparse Simplex + Batch `QF_LIA`** | `src/simplex.zig`, `src/lia.zig`, `src/smt.zig` | **CSR+CSC `SparseTableau` with steepest-edge pricing, warm `O(Δ)` `push`/`pop` (`4.67 µs`), `tryBatchCheckPinnedGuards` (`8.01 µs/guard` = `109.9×` batch speedup)**, Watch-FBBT, `c-MIR`/`k-MIR`, Hermite GCD & cone-trimmed `PresburgerProof`. |
-| **Exact `LIA` / `LRA` Quantifier Elimination (`QE`)** | `src/qe.zig`, `src/smtlib.zig` | **Positive-NNF Dual Cooper + Gauss–Presburger Equality Substitution (`1.49 µs` = `149,977×` speedup)**, single-cube $O(|C|)$ **MBP (`projectLiaCube`)**, **Loos–Weispfenning `LRA` virtual substitution**, and `LMPRF005`/`Alethe` proof export. |
-| **Exact 0-1 ILP Solver** | `src/ilp.zig` | Branch-and-Bound with fixpoint 0-1 propagation and exact `i128` dual-certified LP relaxation bounds (`solveEgraphDagExtraction`, `solveSpmdSharding`). |
-| **Trusted Proof Checker (`624L`)** | `src/proof.zig` | Self-contained **624-line** (`<= 700`-line hard limit, **untouched**) stdlib-only trusted kernel (`ProofChecker.verifyChecked`) verifying Farkas, Chvátal–Gomory/MIR, Presburger B&B, interval/modular, EUF congruence, DRAT/RUP SAT, and combined CDCL(T) `.smt` certificates. |
-| **Hardware TensorCore & Mixed-Precision `QF_FP`** | `src/fp_mixed.zig`, `src/fp.zig`, `src/alive.zig` | **`FP4 E2M1` (`1-2-1`), `FP8 E4M3FN`, `FP8 E5M2`, `BF16`, `F16`, `F32`, and bit-exact 106-bit two-limb `F64` FMA**, `.satfinite` (`to_fp_sat`), `NVFP4`/`MX` TensorCore dot-product ULP verification (`41.8 ns`), 3-tier `FpTheoryEngine`, and Alive2 rewrite prover. |
-| **`QF_ABV` Memory-Region & Pointer-Alias Solver** | `src/abv_memory.zig`, `src/arrays.zig` | **`MemRegion` + `AbvMemoryArena` ($O(N \log N)$ `825 ns` across 64 buffers / `2,016` pairs)**, 2-adic difference-polynomial GCD congruence + `ModResidue` store-chain forwarding (`134.8×` on 64-store `QF_ABV`), plus McCarthy RoW / `as const` / `(_ map f)`. |
-| **Word-Level `1..128`-Bit `QF_BV` & Modular Congruence** | `src/word_bv_opt.zig`, `src/bv_prop.zig`, `src/bv.zig`, `src/bv_opt.zig`, `src/bv_sls.zig` | **$\mathbb{Z}/2^w\mathbb{Z}$ `AffinePoly16` linearizer + 2-adic Hensel elimination + mask fusion + `Known-Bits × Interval × ModResidue` CRT reduced product + Euclidean `udiv`/`urem` (`394.0×` 64b TMA, `252.3×` 128b `udiv`)**, `O(Δ)` `push`/`pop` (`631 ns`), and `bv2nat`/`int2bv` bridge. |
-| **CDCL SAT Core + CaDiCaL Inprocessing** | `src/sat.zig`, `src/inprocess.zig` | Flat SoA 2-Watched-Literal CDCL with EVSIDS + rephasing, 1-UIP minimization, tiered LBD DB, BVE, ELS, SSR, vivification, probing + HBR, scoped `orig_clauses_log`, and conflict-driven `analyzeFinal` `unsatCore()`. |
-| **EUF, Datatypes, Code-Tree Quantifiers & `MBQI`** | `src/euf.zig`, `src/datatypes.zig`, `src/quant.zig`, `src/mbqi.zig` | Nieuwenhuis–Oliveras $O(\log N)$ LCA Congruence Closure (`EUF`), inductive `QF_DT` datatypes, **compiled `CodeTree` VM (`4.8×`)**, and Ge–de Moura **MBQI**. |
-| **Gröbner Ideal + Incremental `NLSAT` (`QF_NRA`/`QF_NIA`)** | `src/poly.zig`, `src/nlsat.zig`, `src/nia.zig` | **Buchberger/Gröbner S-polynomial ideal reduction (`9.8×` 4-sphere, `17.3×` 4D friction cone)**, `0.30 µs` incremental `NlsatSolver` `push`/`pop`, and McCallum CAD projection. |
-| **Strings/Regex & `RC2` MaxSAT/OMT** | `src/strings.zig`, `src/omt.zig`, `src/portfolio.zig` | **`QF_S`/`QF_SLIA` Brzozowski DFA (`25.6×`)**, Stratified `RC2` MaxSAT/OMT (`56.9×`), and multi-threaded proof-producing `PortfolioSolver`. |
-| **Unified `Solver`, Proof I/O, CLI & C99 `liblemma`** | `src/smtlib.zig`, `src/proof_io.zig`, `src/cli_runner.zig`, `src/c_abi.zig`, `include/lemma.h` | **`root.Solver` + C99 `lemma_chc_solve` / `lemma_check_transcendental_bound` / `lemma_solver_check_batch` / `lemma_qe_lia` / `lemma_fp_check_mixed_ulp` / `lemma_abv_check_disjoint`**, `LMPRF005` & `Alethe` export, and standalone `lemma 1.6.0` CLI. |
+| **Public Root & CLI** | `src/root.zig`, `src/cli.zig`, `src/cli_runner.zig` | Pure-Zig `lemma` module (`v1.7.0`), `Solver` (`SmtLibRunner`), `verifyProofBuffer`, and standalone `lemma` CLI / REPL. |
+| **Trusted Proof Kernel (`624L`)** | `src/proof.zig`, `src/proof_io.zig` | **Untouched 624-line** (`<= 700L`) kernel (`ProofChecker.verifyChecked`) + `LMPRF005` / `LEMMA-PROOF-V5` / `Alethe` serialization & `verifyProofBuffer`. |
+| **`PortfolioChc` & `QF_BV`/Array `CHC`** | `src/chc.zig`, `src/interpolant.zig` | Word-level `QF_BV` (`<= 64b`) + finite `Array` (`idx <= 4`) `ChcSolver`, `DivHalfspace` modular invariants, 4-strategy multi-thread `PortfolioChc`, `SPACER` MBP-PDR, and Craig interpolation. |
+| **`TaylorModelND` & `OMT_TRANS`** | `src/transcendental.zig` | Outward-rounded `RealInterval`, `TaylorModel1D`, 2D–6D quadratic `TaylorModelND` (Bernstein hull), MVT difference enclosures, `HC4`, and tri-state `TransSolver.optimize` (`minimize`/`maximize`). |
+| **Sparse Simplex, `QF_LIA` & Parallel Batch** | `src/simplex.zig`, `src/lia.zig`, `src/smt.zig`, `src/smtlib.zig` | CSR+CSC `SparseTableau` (`cloneWithAllocator`), 2-pass exact `Rat` FBBT, `c-MIR`/`k-MIR`, Gomory/Hermite cuts, `checkBatchGuards` (`1T`), and `checkBatchGuardsParallel` (`8T` `1.648 µs/guard`). |
+| **Symbolic Arena, Analyzer, 0-1 ILP & Helpers** | `src/expr.zig`, `src/analyzer.zig`, `src/ilp.zig`, `src/compiler.zig` | Hashconsed `ExprArena`, signed 128-bit `Interval × Modular` `Analyzer`, 0-1 `IlpSolver`, and TMA/`mbarrier`/view-injectivity verifiers. |
+| **Exact `LIA` / `LRA` Quantifier Elimination** | `src/qe.zig` | Positive-NNF Dual Cooper + Gauss–Presburger `LIA` QE, `projectLiaCube` MBP, and Loos–Weispfenning `LRA` virtual substitution. |
+| **Mixed-Precision `QF_FP` & Alive2 Prover** | `src/fp.zig`, `src/fp_mixed.zig`, `src/alive.zig` | `FP4 E2M1`, `FP8 E4M3FN`/`E5M2`, `BF16`, `F16`, `F32`, 106-bit two-limb `F64` FMA, `SoftFloat`, `FpAbsVal`, and `0-ULP` rule verifier. |
+| **`QF_ABV` Memory & `1..128`-Bit `QF_BV`** | `src/abv_memory.zig`, `src/arrays.zig`, `src/word_bv_opt.zig`, `src/bv_prop.zig`, `src/bv.zig`, `src/bv_opt.zig`, `src/bv_sls.zig` | `AbvMemoryArena`, McCarthy arrays, $\mathbb{Z}/2^w\mathbb{Z}$ `AffinePoly16`, `Known-Bits × Interval × ModResidue` `BvPropSolver`, AIG bit-blasting, and `bv2nat`/`int2bv` bridge. |
+| **CDCL SAT, EUF/DTC, Datatypes, Quantifiers, Strings, NLSAT & OMT** | `src/sat.zig`, `src/inprocess.zig`, `src/portfolio.zig`, `src/euf.zig`, `src/datatypes.zig`, `src/quant.zig`, `src/mbqi.zig`, `src/strings.zig`, `src/poly.zig`, `src/nlsat.zig`, `src/nia.zig`, `src/omt.zig` | CaDiCaL-grade CDCL + parallel `PortfolioSolver`, LCA `EUF` with DTC disequality filter, `QF_DT`, `CodeTree` E-matching + `MBQI`, `QF_SLIA` DFA, Gröbner + CAD `NLSAT`, and `RC2` MaxSAT/OMT. |
 
 ## Building, Testing & Benchmarking
 
-Requires Zig `0.16.0` (zero external dependencies):
-
 ```bash
-# Format check
 zig fmt --check src/ bench/ build.zig build.zig.zon
-
-# Build standalone CLI + C99 static/shared libraries -> zig-out/{bin/lemma,lib/liblemma.a,lib/liblemma.so,include/lemma.h}
-zig build -Doptimize=ReleaseSafe
-
-# Full unit, integration, CLI subprocess, strict C99 static/shared -Werror -pedantic ABI, & exhaustive OOM tests (114/114 + C99)
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
-
-# Phase 1 – Phase 16 (v1.6.0) ReleaseFast microbenchmarks
 zig build bench -Doptimize=ReleaseFast
 ```
 
-See [`docs/benchmark-v1.0.md`](docs/benchmark-v1.0.md), [`docs/benchmark-v1.1.md`](docs/benchmark-v1.1.md), [`docs/benchmark-v1.2.md`](docs/benchmark-v1.2.md), [`docs/benchmark-v1.3.md`](docs/benchmark-v1.3.md), [`docs/benchmark-v1.4.md`](docs/benchmark-v1.4.md), [`docs/benchmark-v1.5.md`](docs/benchmark-v1.5.md), and [`docs/benchmark-v1.6.md`](docs/benchmark-v1.6.md) for measured `ReleaseFast` latencies and speedups.
+See [`docs/benchmark-v1.7.md`](docs/benchmark-v1.7.md), [`docs/safety-advisory-v1.6.md`](docs/safety-advisory-v1.6.md), and [`docs/benchmark-v1.0.md`](docs/benchmark-v1.0.md)–[`docs/benchmark-v1.6.md`](docs/benchmark-v1.6.md) for raw `ReleaseFast` latencies, warm-state amortization notes, audit verification results, and scope/limitations.

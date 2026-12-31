@@ -1,5 +1,7 @@
 # `lemma` `v1.6.0` (Phase 16) Benchmark Report (`ReleaseFast`)
 
+> **SAFETY RETRACTION & CORRECTION NOTICE (`v1.7.0`, 2026-12-30)**: Published `lemma v1.6.0` (`2dd1b6c`, `src/transcendental.zig` SHA-256 `56ba7fded15e2331c093a52ce502369bb1e3fb01ef35c548a05ad075ec2a152f`) contains non-outward interval defects in `src/transcendental.zig` (`SiLU` derivative tail `x < -40`, `silu(-746)` tail cutoff, subnormal `exp` `ldexp`, negative odd `powNat`, and partial-domain algebraic cancellation `log(x) - log(x)`). Blanket claims of `"100% sound outward"` enclosure for `v1.6.0` are **retracted**. All listed defects are fixed in `v1.7.0`; see [`docs/safety-advisory-v1.6.md`](safety-advisory-v1.6.md) for affected versions, exact mathematical root causes, counterexamples, and scope boundaries.
+
 - **Compiler**: Zig `0.16.0` (`/nav_env/tmp/opencode/zig-aarch64-linux-0.16.0/zig`)
 - **Optimization**: `-Doptimize=ReleaseFast` (`zig build bench -Doptimize=ReleaseFast`)
 - **External Dependencies**: **0** (`build.zig.zon` pure Zig stdlib; `liblemma.so` statically linked)

@@ -32,8 +32,11 @@ const mbqi = @import("mbqi.zig");
 const cli = @import("cli_runner.zig");
 const bv_prop = @import("bv_prop.zig");
 const nlsat = @import("nlsat.zig");
-const c_abi = @import("c_abi.zig");
 const root = @import("root.zig");
+
+fn ensureTestScratchDir() !void {
+    try std.Io.Dir.cwd().createDirPath(testing.io, ".zig-cache");
+}
 const poly_mod = @import("poly.zig");
 const simplex_mod = @import("simplex.zig");
 
@@ -3412,6 +3415,7 @@ test "cli: standalone zig-out/bin/lemma binary, incremental SMT-LIB2 commands, u
 
     // 3. End-to-end subprocess test of `zig-out/bin/lemma` (`file.smt2` + `--emit-proof` + `--check-proof`)!
     {
+        try ensureTestScratchDir();
         const smt_path = ".zig-cache/phase7_cli_test.smt2";
         const prf_path = ".zig-cache/phase7_cli_test.lmprf";
         const smt_content =
@@ -3887,6 +3891,7 @@ test "portfolio & alethe: 4-thread PortfolioSolver.solveWithProof PHP(6,5) + Ale
 
     // 3. End-to-end subprocess check: `lemma --portfolio=4 --proof-format=alethe --emit-proof=...` + `--check-proof=...`!
     {
+        try ensureTestScratchDir();
         const smt_path = ".zig-cache/phase8_cli_pf.smt2";
         const alethe_path = ".zig-cache/phase8_cli_pf.alethe";
         const smt_src =
@@ -4019,7 +4024,7 @@ test "oom: alethe proof export & portfolio proof builder exhaustive allocation f
 
 // ============================================================================
 // Phase 9 Tests: Core-Guided `RC2` MaxSAT/OMT, Gomory/Hermite `QF_LIA`,
-// `QF_ABV` Memory Model (`as const` + 64-bit Offset RoW), & C99 ABI `liblemma`
+// `QF_ABV` Memory Model (`as const` + 64-bit Offset RoW), & Pure Zig `Solver` API
 // ============================================================================
 
 test "rc2 omt: stratified RC2 weighted MaxSAT with IncrementalTotalizer, hardening, and compiler register-spill OMT" {
@@ -4238,16 +4243,16 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
     }
 }
 
-test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
+test "solver api: pure Zig Solver roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.6.0", std.mem.span(c_abi.lemma_version()));
+    try testing.expectEqualStrings("1.7.0", root.version);
 
-    const ctx = c_abi.lemma_new().?;
-    defer c_abi.lemma_free(ctx);
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_threads(ctx, 2));
+    var solver = try root.Solver.initWithProofLog(gpa);
+    defer solver.deinit();
+    solver.portfolio_threads = 2;
 
-    const unsat_smt: [:0]const u8 =
+    const unsat_smt =
         \\(set-logic QF_UFLIA)
         \\(declare-fun f (Int) Int)
         \\(declare-const x Int)
@@ -4257,33 +4262,33 @@ test "c_abi: opaque-handle C99 API roundtrip, LMPRF005/TEXT/Alethe proof verific
         \\(assert (distinct (f (+ x y)) (f 1)))
         \\(check-sat)
     ;
-    const res_ptr = c_abi.lemma_eval_smtlib(ctx, unsat_smt.ptr).?;
-    try testing.expectEqualStrings("unsat\n", std.mem.span(res_ptr));
-    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_last_status(ctx));
-    try testing.expectEqualStrings("unsat\n", std.mem.span(c_abi.lemma_last_output(ctx)));
+    const res_out = try solver.execToString(unsat_smt);
+    defer gpa.free(res_out);
+    try testing.expectEqualStrings("unsat\n", res_out);
+    try testing.expectEqual(smt.SolveResult.unsat, solver.lastResult().?);
 
-    // Verify all 3 proof formats (`LMPRF005` binary, `LEMMA-PROOF-V5` text, `Alethe`) via `lemma_check_proof`:
-    for ([_]u32{ c_abi.LEMMA_PROOF_LMPRF, c_abi.LEMMA_PROOF_TEXT, c_abi.LEMMA_PROOF_ALETHE }) |fmt| {
-        var pbytes: [*]const u8 = undefined;
-        var plen: usize = 0;
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_emit_proof(ctx, fmt, &pbytes, &plen));
-        try testing.expect(plen > 0);
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_check_proof(pbytes, plen));
-    }
+    var bundle = try solver.buildProof(gpa);
+    defer bundle.deinit();
+    try testing.expect(try bundle.verifyChecked());
 
-    // Parse-error reporting + recovery via `lemma_reset`:
-    try testing.expect(c_abi.lemma_eval_smtlib(ctx, "(invalid-cmd)") == null);
-    try testing.expectEqual(c_abi.LEMMA_ERR_PARSE, c_abi.lemma_last_status(ctx));
-    try testing.expect(std.mem.span(c_abi.lemma_last_error(ctx)).len > 0);
+    const lm_bytes = try proof_io.serializeBinary(gpa, bundle.asProblem(), bundle.cert);
+    defer gpa.free(lm_bytes);
+    try testing.expect(try root.verifyProofBuffer(gpa, lm_bytes));
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
-    const sat_smt: [:0]const u8 = "(declare-const z Int)\n(assert (= z 42))\n(check-sat)\n";
-    var out_len: usize = 0;
-    const sat_out = c_abi.lemma_eval_smtlib_len(ctx, sat_smt.ptr, sat_smt.len, &out_len).?;
-    try testing.expectEqual(@as(usize, 4), out_len);
-    try testing.expectEqualStrings("sat\n", std.mem.span(sat_out));
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_last_status(ctx));
-    _ = gpa;
+    const txt_bytes = try proof_io.serializeText(gpa, bundle.asProblem(), bundle.cert);
+    defer gpa.free(txt_bytes);
+    try testing.expect(try root.verifyProofBuffer(gpa, txt_bytes));
+
+    const al_bytes = try proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
+    defer gpa.free(al_bytes);
+    try testing.expect(try root.verifyProofBuffer(gpa, al_bytes));
+
+    try testing.expectError(error.UnsupportedCommand, solver.execToString("(invalid-cmd)"));
+    try solver.reset();
+    const sat_out = try solver.execToString("(declare-const z Int)\n(assert (= z 42))\n(check-sat)\n");
+    defer gpa.free(sat_out);
+    try testing.expectEqualStrings("sat\n", sat_out);
+    try testing.expectEqual(smt.SolveResult.sat, solver.lastResult().?);
 }
 
 test "oom: rc2 weighted MaxSAT & OMT pseudo-Boolean decomposition exhaustive allocation failure safety" {
@@ -4364,78 +4369,74 @@ test "oom: gomory cutting planes, Hermite GCD & bound-tightening LIA exhaustive 
     }.run, .{});
 }
 
-test "oom: c_abi opaque-handle API & proof emission/verification exhaustive allocation failure safety" {
+test "oom: pure Zig Solver API & proof emission/verification exhaustive allocation failure safety" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: Allocator) !void {
-            const ctx = c_abi.newWithAllocator(allocator, true) orelse return error.OutOfMemory;
-            defer c_abi.lemma_free(ctx);
+            var solver = try root.Solver.initWithProofLog(allocator);
+            defer solver.deinit();
 
             const script = "(declare-const x Int)\n(assert (= (* 2 x) 1))\n(check-sat)\n";
-            var out_len: usize = 0;
-            const out_ptr = c_abi.lemma_eval_smtlib_len(ctx, script.ptr, script.len, &out_len) orelse {
-                if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-                return error.TestUnexpectedResult;
-            };
-            try testing.expectEqualStrings("unsat\n", out_ptr[0..out_len]);
+            const out_str = try solver.execToString(script);
+            defer allocator.free(out_str);
+            try testing.expectEqualStrings("unsat\n", out_str);
 
-            var pbytes: [*]const u8 = undefined;
-            var plen: usize = 0;
-            const emit_rc = c_abi.lemma_emit_proof(ctx, c_abi.LEMMA_PROOF_LMPRF, &pbytes, &plen);
-            if (emit_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_OK, emit_rc);
+            var bundle = try solver.buildProof(allocator);
+            defer bundle.deinit();
+            const lm = try proof_io.serializeBinary(allocator, bundle.asProblem(), bundle.cert);
+            defer allocator.free(lm);
+            try testing.expect(try root.verifyProofBuffer(allocator, lm));
 
-            const chk_rc = c_abi.checkProofWithAllocator(allocator, pbytes, plen);
-            if (chk_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(@as(c_int, 1), chk_rc);
-
-            const rst_rc = c_abi.lemma_reset(ctx);
-            if (rst_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_OK, rst_rc);
+            try solver.reset();
         }
     }.run, .{});
 }
 
 // ===========================================================================
-// Phase 10 (`v1.0.0` Milestone): Incremental C99 FFI, Hybrid `QF_FP`, & `NLSAT` Preprocessing
+// Phase 10 (`v1.0.0` Milestone): Incremental `Solver` API, Hybrid `QF_FP`, & `NLSAT` Preprocessing
 // ===========================================================================
 
-test "v1.0 c_abi: stateful incremental push/pop/assert/check_sat/check_sat_assuming/get_model_value" {
-    const ctx = c_abi.lemma_new().?;
-    defer c_abi.lemma_free(ctx);
+test "v1.0 solver: stateful incremental push/pop/assertSmtlib/checkSat/checkSatAssuming/evalModelValueToString" {
+    const gpa = testing.allocator;
+    var solver = try root.Solver.init(gpa);
+    defer solver.deinit();
 
-    try testing.expectEqual(@as(u32, 0), c_abi.lemma_scope_depth(ctx));
-    try testing.expectEqual(c_abi.LEMMA_ERR_SCOPE, c_abi.lemma_pop(ctx, 1));
+    try testing.expectError(error.ScopeUnderflow, solver.popScopes(1));
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const a Int) (declare-const b Int)"));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(= (+ a b) 20)"));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(>= a 5)"));
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat(ctx));
+    try solver.assertSmtlib("(declare-const a Int) (declare-const b Int)");
+    try solver.assertSmtlib("(= (+ a b) 20)");
+    try solver.assertSmtlib("(>= a 5)");
+    try testing.expectEqual(smt.SolveResult.sat, try solver.checkSat());
 
-    // Check `lemma_check_sat_assuming` + `lemma_get_model_value` without mutating permanent scopes:
-    var assumps_sat = [_]?[*:0]const u8{ "(= a 12)", "(= b 8)" };
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat_assuming(ctx, &assumps_sat, assumps_sat.len));
-    try testing.expectEqualStrings("12", std.mem.span(c_abi.lemma_get_model_value(ctx, "a").?));
-    try testing.expectEqualStrings("8", std.mem.span(c_abi.lemma_get_model_value(ctx, "b").?));
-    try testing.expectEqualStrings("4", std.mem.span(c_abi.lemma_get_model_value(ctx, "(- a b)").?));
+    try testing.expectEqual(smt.SolveResult.sat, try solver.checkSatAssuming(&.{ "(= a 12)", "(= b 8)" }));
+    {
+        const va = try solver.evalModelValueToString("a");
+        defer gpa.free(va);
+        try testing.expectEqualStrings("12", va);
+        const vb = try solver.evalModelValueToString("b");
+        defer gpa.free(vb);
+        try testing.expectEqualStrings("8", vb);
+        const vdiff = try solver.evalModelValueToString("(- a b)");
+        defer gpa.free(vdiff);
+        try testing.expectEqualStrings("4", vdiff);
+    }
 
-    var assumps_unsat = [_]?[*:0]const u8{ "(>= a 15)", "(>= b 10)" };
-    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_check_sat_assuming(ctx, &assumps_unsat, assumps_unsat.len));
-    try testing.expect(c_abi.lemma_get_model_value(ctx, "a") == null);
-    try testing.expectEqual(c_abi.LEMMA_ERR_NO_MODEL, c_abi.lemma_last_status(ctx));
+    try testing.expectEqual(smt.SolveResult.unsat, try solver.checkSatAssuming(&.{ "(>= a 15)", "(>= b 10)" }));
+    try testing.expectError(error.NoModelAvailable, solver.evalModelValueToString("a"));
 
-    // Incremental `push` / `pop` scopes:
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_push(ctx, 2));
-    try testing.expectEqual(@as(u32, 2), c_abi.lemma_scope_depth(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(>= b 18)"));
-    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_abi.lemma_check_sat(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_pop(ctx, 2));
-    try testing.expectEqual(@as(u32, 0), c_abi.lemma_scope_depth(ctx));
+    try solver.pushScopes(2);
+    try solver.assertSmtlib("(>= b 18)");
+    try testing.expectEqual(smt.SolveResult.unsat, try solver.checkSat());
+    try solver.popScopes(2);
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_push(ctx, 1));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(= a 9)"));
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_check_sat(ctx));
-    try testing.expectEqualStrings("11", std.mem.span(c_abi.lemma_get_model_value(ctx, "b").?));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_pop(ctx, 1));
+    try solver.pushScopes(1);
+    try solver.assertSmtlib("(= a 9)");
+    try testing.expectEqual(smt.SolveResult.sat, try solver.checkSat());
+    {
+        const vb = try solver.evalModelValueToString("b");
+        defer gpa.free(vb);
+        try testing.expectEqualStrings("11", vb);
+    }
+    try solver.popScopes(1);
 }
 
 test "v1.0 qf_fp: hybrid FpAbsVal + SoftFloat + bit-exact SMT-LIB2 Float16/Float32/Float64 & RNE/RTP/RTN/RTZ" {
@@ -4606,31 +4607,22 @@ test "v1.0 nlsat: 3D/4D variable elimination, even-power symmetry reduction & de
     }
 }
 
-test "v1.0 oom: incremental c_abi, hybrid qf_fp & nlsat preprocessing exhaustive allocation failure safety" {
-    // 1. Exhaustive OOM on incremental `c_abi` (`push`/`pop`/`assert_smtlib`/`check_sat`/`assuming`/`get_model_value`):
+test "v1.0 oom: incremental Solver, hybrid qf_fp & nlsat preprocessing exhaustive allocation failure safety" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: Allocator) !void {
-            const ctx = c_abi.newWithAllocator(allocator, false) orelse return error.OutOfMemory;
-            defer c_abi.lemma_free(ctx);
+            var solver = try root.Solver.init(allocator);
+            defer solver.deinit();
 
-            if (c_abi.lemma_assert_smtlib(ctx, "(declare-const x Int) (>= x 2)") == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            if (c_abi.lemma_push(ctx, 1) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            if (c_abi.lemma_assert_smtlib(ctx, "(<= x 0)") == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            const rc1 = c_abi.lemma_check_sat(ctx);
-            if (rc1 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_UNSAT, rc1);
+            try solver.assertSmtlib("(declare-const x Int) (>= x 2)");
+            try solver.pushScopes(1);
+            try solver.assertSmtlib("(<= x 0)");
+            try testing.expectEqual(smt.SolveResult.unsat, try solver.checkSat());
 
-            if (c_abi.lemma_pop(ctx, 1) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            var assumps = [_]?[*:0]const u8{"(= x 5)"};
-            const rc2 = c_abi.lemma_check_sat_assuming(ctx, &assumps, assumps.len);
-            if (rc2 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_SAT, rc2);
-
-            const mv = c_abi.lemma_get_model_value(ctx, "(+ x 1)") orelse {
-                if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-                return error.TestUnexpectedResult;
-            };
-            try testing.expectEqualStrings("6", std.mem.span(mv));
+            try solver.popScopes(1);
+            try testing.expectEqual(smt.SolveResult.sat, try solver.checkSatAssuming(&.{"(= x 5)"}));
+            const mv = try solver.evalModelValueToString("(+ x 1)");
+            defer allocator.free(mv);
+            try testing.expectEqualStrings("6", mv);
         }
     }.run, .{});
 
@@ -4710,11 +4702,12 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.6.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.7.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
     {
+        try ensureTestScratchDir();
         const smt_path = ".zig-cache/v1_qffp_cli.smt2";
         const prf_path = ".zig-cache/v1_qffp_cli.lmprf";
         const smt_content =
@@ -5162,6 +5155,7 @@ test "v1.1 cli: lemma 1.1.0 trimmed Alethe/LMPRF005 proof roundtrip & QF_SLIA re
 
     // 1. Trimmed Alethe proof export + `--check-proof` roundtrip on `QF_UFLIA` with decoy assertions:
     {
+        try ensureTestScratchDir();
         const smt_path = ".zig-cache/v1_1_trim_cli.smt2";
         const prf_path = ".zig-cache/v1_1_trim_cli.alethe";
         const smt_content =
@@ -5228,7 +5222,7 @@ test "v1.1 cli: lemma 1.1.0 trimmed Alethe/LMPRF005 proof roundtrip & QF_SLIA re
 // and Fingerprint + Compiled Code-Tree E-Matching + Quantified Array Range Proofs
 // ---------------------------------------------------------------------------
 
-test "v1.2 bv_prop: Warren reduced product (&, |, ^, ashr, udiv, urem, sdiv, srem, smod), TMA swizzle XOR & C99 bounds" {
+test "v1.2 bv_prop: Warren reduced product (&, |, ^, ashr, udiv, urem, sdiv, srem, smod), TMA swizzle XOR & Solver bounds" {
     const gpa = testing.allocator;
 
     // 1. Exhaustive soundness check of 4-bit reduced-product transfer functions across ALL `[lo, hi]` + tristate masks:
@@ -5314,7 +5308,7 @@ test "v1.2 bv_prop: Warren reduced product (&, |, ^, ashr, udiv, urem, sdiv, sre
         try testing.expectEqual(@as(?u128, 2), s.domains.items[m].isConst());
     }
 
-    // 3. `SmtLibRunner` `:bv-word-prop` + `QF_ABV` `(_ map bvxor)` + C99 `lemma_bv_query_bounds64`:
+    // 3. `SmtLibRunner` `:bv-word-prop` + `QF_ABV` `(_ map bvxor)` + `Solver.queryBvExprAbsVal`:
     {
         const script =
             \\(set-logic QF_ABV)
@@ -5333,19 +5327,15 @@ test "v1.2 bv_prop: Warren reduced product (&, |, ^, ashr, udiv, urem, sdiv, sre
         try testing.expectEqualStrings("unsat\n", out);
     }
     {
-        const ctx = c_abi.lemma_new() orelse return error.OutOfMemory;
-        defer c_abi.lemma_free(ctx);
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_bv_word_prop(ctx, 1));
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x (_ BitVec 64))"));
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(bvsge x #xfffffffffffffff6)")); // x >= -10
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(bvsle x #xfffffffffffffffc)")); // x <= -4
-        var umin: u64 = 0;
-        var umax: u64 = 0;
-        var kz: u64 = 0;
-        var ko: u64 = 0;
-        // `x sdiv -2` for `x in [-10, -4]` lies in `[2, 5]`!
-        try testing.expectEqual(c_abi.LEMMA_SAT, c_abi.lemma_bv_query_bounds64(ctx, "(bvsdiv x #xfffffffffffffffe)", &umin, &umax, &kz, &ko));
-        try testing.expect(umin >= 2 and umax <= 5);
+        var solver = try root.Solver.init(gpa);
+        defer solver.deinit();
+        solver.opt_bv_word_prop = true;
+        solver.opt_bv_word_prop_explicit = true;
+        try solver.assertSmtlib("(declare-const x (_ BitVec 64))");
+        try solver.assertSmtlib("(bvsge x #xfffffffffffffff6)"); // x >= -10
+        try solver.assertSmtlib("(bvsle x #xfffffffffffffffc)"); // x <= -4
+        const abs = try solver.queryBvExprAbsVal("(bvsdiv x #xfffffffffffffffe)");
+        try testing.expect(abs.umin >= 2 and abs.umax <= 5);
     }
 }
 
@@ -5643,8 +5633,9 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
 
+    try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
     const smt_content =
         \\(set-option :bv-word-prop true)
@@ -5668,12 +5659,12 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
 }
 
 // ---------------------------------------------------------------------------
-// Phase 13 (`v1.3.0`): Minimized Proof-Producing Unsat Cores & C99 Proof ABI,
+// Phase 13 (`v1.3.0`): Minimized Proof-Producing Unsat Cores & Proof Buffer Verification,
 // Sparse Tableau Simplex + Steepest-Edge + Watch-FBBT + MIR Cuts, & Word-Level
 // `QF_BV` <-> `QF_LIA` Cross-Theory Bridge (`bv2nat` / `(_ int2bv w)`)
 // ---------------------------------------------------------------------------
 
-test "v1.3 unsat_core & c_abi: minimized QuickXplain/cone cores & proof replay across QF_LIA/QF_BV/QF_ABV/QF_SLIA/QF_FP" {
+test "v1.3 unsat_core & solver_api: minimized QuickXplain/cone cores & proof replay across QF_LIA/QF_BV/QF_ABV/QF_SLIA/QF_FP" {
     const gpa = testing.allocator;
 
     const Case = struct {
@@ -5768,30 +5759,30 @@ test "v1.3 unsat_core & c_abi: minimized QuickXplain/cone cores & proof replay a
     };
 
     for (cases) |tc| {
-        const ctx = c_abi.lemma_new() orelse return error.OutOfMemory;
-        defer c_abi.lemma_free(ctx);
+        var solver = try root.Solver.initWithProofLog(gpa);
+        defer solver.deinit();
 
-        const script_z = try gpa.dupeZ(u8, tc.script);
-        defer gpa.free(script_z);
-        const out_c = c_abi.lemma_eval_smtlib(ctx, script_z) orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("unsat\n", std.mem.span(out_c));
+        const out_s = try solver.execToString(tc.script);
+        defer gpa.free(out_s);
+        try testing.expect(std.mem.startsWith(u8, out_s, "unsat\n"));
 
-        const core_c = c_abi.lemma_get_unsat_core(ctx) orelse return error.TestUnexpectedResult;
-        const core_s = std.mem.span(core_c);
+        const core_s = try solver.getUnsatCoreToString(gpa);
+        defer gpa.free(core_s);
         try testing.expect(std.mem.indexOf(u8, core_s, tc.must_have[0]) != null);
         try testing.expect(std.mem.indexOf(u8, core_s, tc.must_have[1]) != null);
         try testing.expect(std.mem.indexOf(u8, core_s, tc.must_drop[0]) == null);
         try testing.expect(std.mem.indexOf(u8, core_s, tc.must_drop[1]) == null);
 
-        var alethe_len: usize = 0;
-        const alethe_c = c_abi.lemma_get_proof_alethe(ctx, &alethe_len) orelse return error.TestUnexpectedResult;
-        try testing.expect(alethe_len > 16);
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(alethe_c, alethe_len));
+        var bundle = try solver.buildProof(gpa);
+        defer bundle.deinit();
+        const alethe_b = try proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
+        defer gpa.free(alethe_b);
+        try testing.expect(alethe_b.len > 16);
+        try testing.expect(try root.verifyProofBuffer(gpa, alethe_b));
 
-        var lmprf_ptr: [*]const u8 = undefined;
-        var lmprf_len: usize = 0;
-        try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_emit_proof(ctx, c_abi.LEMMA_PROOF_LMPRF, &lmprf_ptr, &lmprf_len));
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(lmprf_ptr, lmprf_len));
+        const lmprf_b = try proof_io.serializeBinary(gpa, bundle.asProblem(), bundle.cert);
+        defer gpa.free(lmprf_b);
+        try testing.expect(try root.verifyProofBuffer(gpa, lmprf_b));
     }
 }
 
@@ -6041,8 +6032,9 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
 
+    try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
     const proof_path = ".zig-cache/v1_3_cli_core.alethe";
     const smt_content =
@@ -6314,11 +6306,11 @@ test "v1.4 proof export: LMPRF005 + Alethe verified by 624L ProofChecker on 64/1
         const lm1 = try proof_io.serializeBinary(gpa, b1.asProblem(), b1.cert);
         defer gpa.free(lm1);
         try testing.expect(std.mem.startsWith(u8, lm1, "LMPRF005"));
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(lm1.ptr, lm1.len));
+        try testing.expect(try root.verifyProofBuffer(gpa, lm1));
 
         const al1 = try proof_io.serializeAlethe(gpa, b1.asProblem(), b1.cert);
         defer gpa.free(al1);
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(al1.ptr, al1.len));
+        try testing.expect(try root.verifyProofBuffer(gpa, al1));
         try runner.pop();
 
         // Tier-2 128-bit XOR swizzle bijectivity under `push` + `checkSatAssuming`:
@@ -6338,12 +6330,12 @@ test "v1.4 proof export: LMPRF005 + Alethe verified by 624L ProofChecker on 64/1
         try testing.expect(try b2.verifyChecked());
         const al2 = try proof_io.serializeAlethe(gpa, b2.asProblem(), b2.cert);
         defer gpa.free(al2);
-        try testing.expectEqual(@as(c_int, 1), c_abi.lemma_verify_proof_buffer(al2.ptr, al2.len));
+        try testing.expect(try root.verifyProofBuffer(gpa, al2));
         try runner.pop();
     }
 }
 
-test "v1.4 oom: word_bv_opt, O(delta) push/pop, warm SparseTableau, lemma_solver_* C99 & 128-bit BV proof exhaustive allocation safety" {
+test "v1.4 oom: word_bv_opt, O(delta) push/pop, warm SparseTableau, Solver API & 128-bit BV proof exhaustive allocation safety" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(allocator: Allocator) !void {
             // 1. Word-level `BvPropSolver` + `ModResidue` + `O(delta)` `push`/`pop` + `buildProof`:
@@ -6441,8 +6433,9 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
 
+    try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
     const lmprf_path = ".zig-cache/v1_4_cli_inc.lmprf";
     const alethe_path = ".zig-cache/v1_4_cli_inc.alethe";
@@ -6685,7 +6678,7 @@ test "v1.5 qe: Cooper & Gauss-Presburger LIA QE, Loos-Weispfenning LRA QE, MBP &
         try testing.expect(try bundle.verifyChecked());
         const alethe = try root.proof_io.serializeAlethe(gpa, bundle.asProblem(), bundle.cert);
         defer gpa.free(alethe);
-        try testing.expectEqual(@as(c_int, 1), c_abi.checkProofWithAllocator(gpa, alethe.ptr, alethe.len));
+        try testing.expect(try root.verifyProofBuffer(gpa, alethe));
 
         // Query 2: Pop & allow `n >= 7` -> SAT with exact Frobenius witness `n = 7`!
         out.clearRetainingCapacity();
@@ -6745,7 +6738,7 @@ test "v1.5 qe: Cooper & Gauss-Presburger LIA QE, Loos-Weispfenning LRA QE, MBP &
     }
 }
 
-test "v1.5 cli & c_abi: lemma 1.5.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alethe proof roundtrip & C99 FFI" {
+test "v1.5 cli & solver_api: lemma 1.7.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alethe proof roundtrip" {
     const gpa = testing.allocator;
 
     // 1. CLI `lemma 1.5.0` + quantified Presburger LIA Alethe proof roundtrip
@@ -6755,8 +6748,9 @@ test "v1.5 cli & c_abi: lemma 1.5.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alet
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
 
+    try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
     const alethe_path = ".zig-cache/v1_5_cli_qe.alethe";
     const smt_content =
@@ -6784,36 +6778,31 @@ test "v1.5 cli & c_abi: lemma 1.5.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE + Alet
     defer gpa.free(r_chk.stderr);
     try testing.expectEqualStrings("valid\n", r_chk.stdout);
 
-    // 2. Direct Zig-side check of C99 `lemma_qe_lia`, `lemma_fp_check_mixed_ulp`, `lemma_abv_check_disjoint`
-    const ctx = c_abi.newWithAllocator(gpa, true).?;
-    defer c_abi.lemma_free(ctx);
+    // 2. Direct pure-Zig `Solver` checks (`eliminateQuantifiersToString`, `checkMixedUlp`, `checkAbvDisjoint`)
+    var solver = try root.Solver.init(gpa);
+    defer solver.deinit();
 
-    const qe_res = c_abi.lemma_qe_lia(ctx, "(forall ((k Int)) (=> (and (>= k 0) (< k 4)) (< (+ base (* 16 k)) limit)))");
-    try testing.expect(qe_res != null);
-    try testing.expect(std.mem.indexOf(u8, std.mem.span(qe_res.?), "forall") == null);
+    try solver.assertSmtlib("(declare-const base Int) (declare-const limit Int)");
+    const qe_res = try solver.eliminateQuantifiersToString("(forall ((k Int)) (=> (and (>= k 0) (< k 4)) (< (+ base (* 16 k)) limit)))");
+    defer gpa.free(qe_res);
+    try testing.expect(std.mem.indexOf(u8, qe_res, "forall") == null);
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x Float4E2M1)"));
+    try solver.reset();
+    try solver.assertSmtlib("(declare-const x Float4E2M1)");
     var w_ulp: u64 = 99;
-    try testing.expectEqual(
-        @as(c_int, 1),
-        c_abi.lemma_fp_check_mixed_ulp(ctx, "(fp.add RNE x (_ -zero 2 2))", "x", 0, &w_ulp),
-    );
+    const ulp_ok = try solver.checkMixedUlp("(fp.add RNE x (_ -zero 2 2))", "x", 0, &w_ulp);
+    try testing.expect(ulp_ok);
     try testing.expectEqual(@as(u64, 0), w_ulp);
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_set_bv_word_prop(ctx, 1));
-    try testing.expectEqual(
-        c_abi.LEMMA_OK,
-        c_abi.lemma_assert_smtlib(ctx, "(declare-const p (_ BitVec 64)) (bvult p #x00007fff00000000)"),
-    );
-    try testing.expectEqual(
-        @as(c_int, 1),
-        c_abi.lemma_abv_check_disjoint(ctx, "p", 128, "(bvadd p #x0000000000000080)", 128),
-    );
+    try solver.reset();
+    solver.opt_bv_word_prop = true;
+    solver.opt_bv_word_prop_explicit = true;
+    try solver.assertSmtlib("(declare-const p (_ BitVec 64)) (bvult p #x00007fff00000000)");
+    const disj = try solver.checkAbvDisjoint("p", 128, "(bvadd p #x0000000000000080)", 128);
+    try testing.expect(disj);
 }
 
-test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memory, qe & C99 v1.5 FFI" {
+test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memory & qe" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(alloc: std.mem.Allocator) !void {
             // 1. `QeArena` Cooper + Gauss-Presburger + Loos-Weispfenning + SMT-LIB2 formatter under OOM
@@ -6870,24 +6859,18 @@ test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memor
                 try testing.expect(ov == null);
             }
 
-            // 4. C99 `lemma_qe_lia` + `lemma_abv_check_disjoint` + `lemma_fp_check_mixed_ulp` under OOM
+            // 4. `Solver` `eliminateQuantifiersToString` + `checkAbvDisjoint` under OOM
             {
-                const ctx = c_abi.newWithAllocator(alloc, true) orelse return error.OutOfMemory;
-                defer c_abi.lemma_free(ctx);
+                var s = try root.Solver.init(alloc);
+                defer s.deinit();
+                try s.assertSmtlib("(declare-const n Int)");
+                const qf_s = try s.eliminateQuantifiersToString("(exists ((k Int)) (and (= n (* 2 k)) (>= k 0)))");
+                defer alloc.free(qf_s);
+                try testing.expect(std.mem.indexOf(u8, qf_s, "exists") == null);
 
-                const qf_c = c_abi.lemma_qe_lia(ctx, "(exists ((k Int)) (and (= n (* 2 k)) (>= k 0)))") orelse {
-                    if (c_abi.lemma_last_status(ctx) == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-                    return error.TestUnexpectedResult;
-                };
-                try testing.expect(std.mem.indexOf(u8, std.mem.span(qf_c), "exists") == null);
-
-                const st1 = c_abi.lemma_assert_smtlib(ctx, "(declare-const p (_ BitVec 64))");
-                if (st1 == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-                try testing.expectEqual(c_abi.LEMMA_OK, st1);
-
-                const dj = c_abi.lemma_abv_check_disjoint(ctx, "p", 64, "(bvadd p #x0000000000000040)", 64);
-                if (dj == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-                try testing.expectEqual(@as(c_int, 1), dj);
+                try s.assertSmtlib("(declare-const p (_ BitVec 64))");
+                const dj = try s.checkAbvDisjoint("p", 64, "(bvadd p #x0000000000000040)", 64);
+                try testing.expect(dj);
             }
         }
     }.run, .{});
@@ -6895,7 +6878,7 @@ test "v1.5 oom: exhaustive checkAllAllocationFailures across fp_mixed, abv_memor
 
 // ============================================================================
 // Phase 16 (`v1.6.0`): `SPACER`-Style `CHC` (`ChcSolver` + `tcgen05` `s=2..7`),
-// Directed-Rounding Taylor/Chebyshev `QF_NRA_TRANS`, & Batch Guard C99 API
+// Directed-Rounding Taylor/Chebyshev `QF_NRA_TRANS`, & Batch Guard Solver API
 // ============================================================================
 
 test "v1.6 chc: SPACER multi-predicate & non-linear HORN + tcgen05 s=2..7 n_tmem_bufs=2 + 624L ProofChecker" {
@@ -7089,7 +7072,7 @@ test "v1.6 transcendental: directed-rounding Taylor/Chebyshev QF_NRA_TRANS (soft
     }
 }
 
-test "v1.6 batch guards: zero-copy checkBatchGuards & C99 lemma_solver_check_batch equivalence" {
+test "v1.6 batch guards: zero-copy checkBatchGuards equivalence & scoped push/pop" {
     const alloc = testing.allocator;
 
     var solver = try root.Solver.init(alloc);
@@ -7146,18 +7129,19 @@ test "v1.6 batch guards: zero-copy checkBatchGuards & C99 lemma_solver_check_bat
     try testing.expectEqual(root.smt.SolveResult.sat, batch_out[1]);
 }
 
-test "v1.6 cli & c_abi: lemma 1.6.0 --version, CLI HORN & QF_NRA_TRANS, and C99 FFI roundtrips" {
+test "v1.6 cli & solver_api: lemma 1.7.0 --version, CLI HORN & QF_NRA_TRANS, and Solver roundtrips" {
     const alloc = testing.allocator;
 
-    // 1. CLI `lemma 1.6.0` + `HORN` query & invariant synthesis
+    // 1. CLI `lemma 1.7.0` + `HORN` query & invariant synthesis
     const r_ver = try std.process.run(alloc, testing.io, .{
         .argv = &.{ "./zig-out/bin/lemma", "--version" },
     });
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.6.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
 
+    try ensureTestScratchDir();
     const horn_path = ".zig-cache/v1_6_cli_horn.smt2";
     const horn_content =
         \\(set-logic HORN)
@@ -7184,48 +7168,51 @@ test "v1.6 cli & c_abi: lemma 1.6.0 --version, CLI HORN & QF_NRA_TRANS, and C99 
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, horn_cli.term);
     try testing.expectEqualStrings("unsat\n", horn_cli.stdout);
 
-    // 2. C99 `lemma_chc_solve`, `lemma_check_transcendental_bound`, and `lemma_solver_check_batch`
-    const ctx = c_abi.lemma_new_with_proofs(0).?;
-    defer c_abi.lemma_free(ctx);
+    // 2. Pure Zig `ChcSolver.solveSmtLib`, `Solver.checkTranscendentalBound`, and `Solver.checkBatchGuards`
+    {
+        var chc_res = try root.ChcSolver.solveSmtLib(alloc,
+            \\(set-logic HORN)
+            \\(declare-fun Inv (Int Int) Bool)
+            \\(assert (forall ((x Int) (y Int)) (=> (and (= x 0) (= y 0)) (Inv x y))))
+            \\(assert (forall ((x Int) (y Int) (x2 Int) (y2 Int))
+            \\  (=> (and (Inv x y) (< x 10) (= x2 (+ x 1)) (= y2 (+ y 2))) (Inv x2 y2))))
+            \\(assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> y 20)) false)))
+            \\(check-sat)
+        , 24);
+        defer chc_res.deinit();
+        try testing.expect(chc_res == .safe);
+        try testing.expect(chc_res.safe.proof_checked);
+        const inv_txt = try chc_res.safe.formatSmtLibModel(alloc);
+        defer alloc.free(inv_txt);
+        try testing.expect(std.mem.indexOf(u8, inv_txt, "(define-fun Inv") != null);
+    }
 
-    const chc_rc = c_abi.lemma_chc_solve(ctx,
-        \\(set-logic HORN)
-        \\(declare-fun Inv (Int Int) Bool)
-        \\(assert (forall ((x Int) (y Int)) (=> (and (= x 0) (= y 0)) (Inv x y))))
-        \\(assert (forall ((x Int) (y Int) (x2 Int) (y2 Int))
-        \\  (=> (and (Inv x y) (< x 10) (= x2 (+ x 1)) (= y2 (+ y 2))) (Inv x2 y2))))
-        \\(assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (> y 20)) false)))
-        \\(check-sat)
-    , 24);
-    try testing.expectEqual(c_abi.LEMMA_SAT, chc_rc);
-    const inv_txt = std.mem.span(c_abi.lemma_last_output(ctx));
-    try testing.expect(std.mem.indexOf(u8, inv_txt, "(define-fun Inv") != null);
-
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const x Real) (and (>= x (- 5.0)) (<= x 5.0))"));
+    var solver = try root.Solver.init(alloc);
+    defer solver.deinit();
+    try solver.assertSmtlib("(declare-const x Real) (and (>= x (- 5.0)) (<= x 5.0))");
     var enc_lo: f64 = 0.0;
     var enc_hi: f64 = 0.0;
-    const tr_ok = c_abi.lemma_check_transcendental_bound(ctx, "(sigmoid x)", 0.0, 1.0, &enc_lo, &enc_hi);
-    try testing.expectEqual(@as(c_int, 1), tr_ok);
+    const tr_res = try solver.checkTranscendentalBound("(sigmoid x)", 0.0, 1.0, &enc_lo, &enc_hi);
+    try testing.expect(tr_res.proved);
     try testing.expect(enc_lo >= 0.0 and enc_hi <= 1.0);
 
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_reset(ctx));
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_assert_smtlib(ctx, "(declare-const idx Int) (and (>= idx 0) (< idx 64))"));
-    const c_guards = [_]?[*:0]const u8{
+    try solver.reset();
+    try solver.assertSmtlib("(declare-const idx Int) (and (>= idx 0) (< idx 64))");
+    const b_guards = [_][]const u8{
         "(< idx 0)",
         "(>= idx 64)",
         "(= idx 31)",
         "(and (>= idx 16) (< idx 32))",
     };
-    var c_res: [4]c_int = undefined;
-    try testing.expectEqual(c_abi.LEMMA_OK, c_abi.lemma_solver_check_batch(ctx, &c_guards, 4, &c_res));
-    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_res[0]);
-    try testing.expectEqual(c_abi.LEMMA_UNSAT, c_res[1]);
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_res[2]);
-    try testing.expectEqual(c_abi.LEMMA_SAT, c_res[3]);
+    var b_res: [4]smt.SolveResult = undefined;
+    try solver.checkBatchGuards(&b_guards, &b_res);
+    try testing.expectEqual(smt.SolveResult.unsat, b_res[0]);
+    try testing.expectEqual(smt.SolveResult.unsat, b_res[1]);
+    try testing.expectEqual(smt.SolveResult.sat, b_res[2]);
+    try testing.expectEqual(smt.SolveResult.sat, b_res[3]);
 }
 
-test "v1.6 oom: exhaustive checkAllAllocationFailures on ChcSolver, TransSolver, and Batch Guards C99 ABI" {
+test "v1.6 oom: exhaustive checkAllAllocationFailures on ChcSolver, TransSolver, and Batch Guards" {
     // 1. SPACER `ChcSolver` + `ProofChecker` invariant synthesis & verification under OOM
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(alloc: std.mem.Allocator) !void {
@@ -7259,48 +7246,2879 @@ test "v1.6 oom: exhaustive checkAllAllocationFailures on ChcSolver, TransSolver,
         }
     }.run, .{});
 
-    // 3. C99 `lemma_check_transcendental_bound` + `lemma_chc_solve` under OOM
+    // 3. `Solver.checkTranscendentalBound` + `ChcSolver.solveSmtLib` UNSAFE counterexample under OOM
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const ctx = c_abi.newWithAllocator(alloc, false) orelse return error.OutOfMemory;
-            defer c_abi.lemma_free(ctx);
+            var s = try root.Solver.init(alloc);
+            defer s.deinit();
+            try s.assertSmtlib("(declare-const x Real) (and (>= x (- 2.0)) (<= x 2.0))");
+            const tb = try s.checkTranscendentalBound("(tanh x)", -1.0, 1.0, null, null);
+            try testing.expect(tb.proved);
 
-            const st_r = c_abi.lemma_assert_smtlib(ctx, "(declare-const x Real) (and (>= x (- 2.0)) (<= x 2.0))");
-            if (st_r == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_OK, st_r);
-
-            const tb = c_abi.lemma_check_transcendental_bound(ctx, "(tanh x)", -1.0, 1.0, null, null);
-            if (tb == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(@as(c_int, 1), tb);
-
-            const chc_rc = c_abi.lemma_chc_solve(
-                ctx,
+            var chc_r = try root.ChcSolver.solveSmtLib(
+                alloc,
                 "(set-logic HORN) (declare-rel R (Int)) (declare-var x Int) (rule (=> (= x 0) (R x))) (rule (=> (and (R x) (= x 0)) false))",
                 8,
             );
-            if (chc_rc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_UNSAT, chc_rc);
+            defer chc_r.deinit();
+            try testing.expect(chc_r == .unsafe);
         }
     }.run, .{});
 
-    // 4. C99 `lemma_solver_check_batch` zero-copy pinned batch guards under OOM
+    // 4. `Solver.checkBatchGuards` zero-copy pinned batch guards under OOM
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const ctx = c_abi.newWithAllocator(alloc, false) orelse return error.OutOfMemory;
-            defer c_abi.lemma_free(ctx);
-
-            const st_i = c_abi.lemma_assert_smtlib(ctx, "(declare-const k Int) (and (>= k 0) (< k 16))");
-            if (st_i == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_OK, st_i);
-
-            const gs = [_]?[*:0]const u8{ "(< k 0)", "(= k 7)", "(>= k 16)" };
-            var outs: [3]c_int = undefined;
-            const brc = c_abi.lemma_solver_check_batch(ctx, &gs, 3, &outs);
-            if (brc == c_abi.LEMMA_ERR_OOM) return error.OutOfMemory;
-            try testing.expectEqual(c_abi.LEMMA_OK, brc);
-            try testing.expectEqual(c_abi.LEMMA_UNSAT, outs[0]);
-            try testing.expectEqual(c_abi.LEMMA_SAT, outs[1]);
-            try testing.expectEqual(c_abi.LEMMA_UNSAT, outs[2]);
+            var s = try root.Solver.init(alloc);
+            defer s.deinit();
+            try s.assertSmtlib("(declare-const k Int) (and (>= k 0) (< k 16))");
+            const gs = [_][]const u8{ "(< k 0)", "(= k 7)", "(>= k 16)" };
+            var outs: [3]smt.SolveResult = undefined;
+            try s.checkBatchGuards(&gs, &outs);
+            try testing.expectEqual(smt.SolveResult.unsat, outs[0]);
+            try testing.expectEqual(smt.SolveResult.sat, outs[1]);
+            try testing.expectEqual(smt.SolveResult.unsat, outs[2]);
         }
     }.run, .{});
+}
+
+test "v1.7 chc: word-level QF_BV wraparound ring + mbarrier (phase ^ 1) parity + Array CHC + 4T PortfolioChc" {
+    const allocator = testing.allocator;
+
+    // 1. Multi-chunk `m_off` TMA + Blackwell `mbarrier` `(phase ^ 1)` parity across `full_k_tiles % n_stages != 0`:
+    //    `num_stages = 3, full_k_tiles = 10` (`10 % 3 = 1 != 0`, 32-bit BV) and `num_stages = 5, full_k_tiles = 17` (`17 % 5 = 2 != 0`, 64-bit BV)!
+    {
+        var safe_3 = try chc.verifyMultiChunkMbarrierWrapProtocol(allocator, .{
+            .num_stages = 3,
+            .full_k_tiles = 10,
+            .bv_width = 32,
+            .reset_stage_on_chunk = false,
+        }, 4);
+        defer safe_3.deinit();
+        try testing.expect(safe_3.result == .safe);
+        try testing.expect(safe_3.result.safe.proof_checked);
+
+        const smt_model = try safe_3.result.safe.formatSmtLibModel(allocator);
+        defer allocator.free(smt_model);
+        try testing.expect(std.mem.indexOf(u8, smt_model, "(_ BitVec 64)") != null);
+        try testing.expect(std.mem.indexOf(u8, smt_model, "mod") != null);
+    }
+    {
+        var safe_5 = try chc.verifyMultiChunkMbarrierWrapProtocol(allocator, .{
+            .num_stages = 5,
+            .full_k_tiles = 17,
+            .bv_width = 64,
+            .reset_stage_on_chunk = false,
+        }, 4);
+        defer safe_5.deinit();
+        try testing.expect(safe_5.result == .safe);
+        try testing.expect(safe_5.result.safe.proof_checked);
+    }
+
+    // 2. Buggy persistent kernel resetting `(stage = 0, phase = 0)` on `m_off` chunk boundary when `10 % 3 != 0`:
+    //    `PortfolioChc` (`bmc_kind` + `mbp_spacer` racing on 4 threads) catches the parity corruption at chunk 1!
+    {
+        var buggy_3 = try chc.verifyMultiChunkMbarrierWrapProtocol(allocator, .{
+            .num_stages = 3,
+            .full_k_tiles = 6, // wait: 6 % 3 == 0? No, test 4 % 3 = 1!
+            .bv_width = 32,
+            .reset_stage_on_chunk = true,
+        }, 4);
+        buggy_3.deinit();
+
+        var buggy_nondiv = try chc.verifyMultiChunkMbarrierWrapProtocol(allocator, .{
+            .num_stages = 3,
+            .full_k_tiles = 4, // `4 % 3 == 1 != 0` -> parity mismatch immediately after chunk reset!
+            .bv_width = 32,
+            .reset_stage_on_chunk = true,
+        }, 4);
+        defer buggy_nondiv.deinit();
+        try testing.expect(buggy_nondiv.result == .unsafe);
+        try testing.expect(buggy_nondiv.result.unsafe.depth() >= 4);
+    }
+
+    // 3. Bounded Array `CHC`: 4-stage `mbarrier` phase array `(Array (_ BitVec 2) (_ BitVec 1))`
+    //    with power-of-2 bit-mask wrap `(bvand (bvadd step #x00000001) #x00000003)` and `(bvxor ... #b1)`!
+    {
+        const arr_chc =
+            \\(set-logic HORN)
+            \\(declare-rel Ring ((_ BitVec 2) (_ BitVec 1) (Array (_ BitVec 2) (_ BitVec 1))))
+            \\(declare-rel Bad ())
+            \\(declare-var s (_ BitVec 2))
+            \\(declare-var p (_ BitVec 1))
+            \\(declare-var arr (Array (_ BitVec 2) (_ BitVec 1)))
+            \\(rule (Ring #b00 #b0 ((as const (Array (_ BitVec 2) (_ BitVec 1))) #b0)))
+            \\(rule (=> (Ring s p arr)
+            \\          (Ring (bvadd s #b01)
+            \\                (ite (= s #b11) (bvxor p #b1) p)
+            \\                (store arr s (bvxor (select arr s) #b1)))))
+            \\(rule (=> (and (Ring s p arr) (= s #b00) (distinct (select arr #b00) p)) Bad))
+            \\(query Bad)
+        ;
+        var pres = try chc.PortfolioChc.solveSmtLib(allocator, arr_chc, 24, 4);
+        defer pres.deinit();
+        try testing.expect(pres.result == .safe);
+        try testing.expect(pres.result.safe.proof_checked);
+    }
+}
+
+test "v1.7 transcendental: TaylorModelND (2D-6D Online Softmax, Elen Lyapunov/CBF) & certified OMT_TRANS" {
+    const allocator = testing.allocator;
+
+    // 1. 4D FlashAttention / Online Softmax 2-block streaming identity:
+    //    Block 1 max `m1`, Block 2 global max `m2 >= m1`:
+    //    `online_num = (exp(x0 - m1) + exp(x1 - m1)) * exp(m1 - m2) + exp(x2 - m2) + exp(x3 - m2)`
+    //    `online_p0  = (exp(x0 - m1) * exp(m1 - m2)) / online_num`
+    //    Must equal standard 4D Softmax `exp(x0 - m2) / (exp(x0 - m2) + ... + exp(x3 - m2))` to 0 error!
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+
+        const vnames = [_][]const u8{ "x0", "x1", "x2", "x3" };
+        var xv: [4]u32 = undefined;
+        var xn: [4]u32 = undefined;
+        for (vnames, 0..) |vnm, i| {
+            xv[i] = try ts.addVar(vnm, root.RealInterval.init(-6.0, 6.0));
+            try testing.expectEqual(@as(u32, @intCast(i)), xv[i]);
+            xn[i] = try ts.mkVar(xv[i]);
+        }
+        try testing.expectEqual(@as(usize, 4), ts.var_domains.items.len);
+        const m1 = try ts.mkBinary(.max, xn[0], xn[1]);
+        const m2_blk = try ts.mkBinary(.max, xn[2], xn[3]);
+        const m2 = try ts.mkBinary(.max, m1, m2_blk);
+
+        // Online 2-block FlashAttention accumulator:
+        const e0_b1 = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[0], m1));
+        const e1_b1 = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[1], m1));
+        const l1 = try ts.mkBinary(.add, e0_b1, e1_b1);
+        const rescale = try ts.mkUnary(.exp, try ts.mkBinary(.sub, m1, m2));
+        const l1_rescaled = try ts.mkBinary(.mul, l1, rescale);
+
+        const e2_b2 = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[2], m2));
+        const e3_b2 = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[3], m2));
+        const l_online = try ts.mkBinary(.add, l1_rescaled, try ts.mkBinary(.add, e2_b2, e3_b2));
+        const num_online = try ts.mkBinary(.mul, e0_b1, rescale);
+        const p0_online = try ts.mkBinary(.div, num_online, l_online);
+
+        // Full 4D Softmax reference:
+        const e0_ref = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[0], m2));
+        const e1_ref = try ts.mkUnary(.exp, try ts.mkBinary(.sub, xn[1], m2));
+        const l_ref = try ts.mkBinary(.add, try ts.mkBinary(.add, e0_ref, e1_ref), try ts.mkBinary(.add, e2_b2, e3_b2));
+        const p0_ref = try ts.mkBinary(.div, e0_ref, l_ref);
+
+        const diff = try ts.mkBinary(.sub, p0_online, p0_ref);
+        const bres = try ts.encloseBound(diff, -1.0e-15, 1.0e-15, 32);
+        try testing.expect(bres.proved);
+        try testing.expect(@abs(bres.enclosure.lo) <= 1.0e-15 and @abs(bres.enclosure.hi) <= 1.0e-15);
+    }
+
+    // 2. Direct 3-var (`x0, x1, dx`) Online Softmax perturbation bound via `TaylorModelND` + Bernstein hull:
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const x0 = try ts.mkVar(try ts.addVar("x0", root.RealInterval.init(-2.0, 2.0)));
+        const x1 = try ts.mkVar(try ts.addVar("x1", root.RealInterval.init(-2.0, 2.0)));
+        const dx = try ts.mkVar(try ts.addVar("dx", root.RealInterval.init(-0.04, 0.04)));
+
+        const x0_p = try ts.mkBinary(.add, x0, dx);
+        const s_base = try ts.mkUnary(.sigmoid, try ts.mkBinary(.sub, x0, x1));
+        const s_pert = try ts.mkUnary(.sigmoid, try ts.mkBinary(.sub, x0_p, x1));
+        const err_expr = try ts.mkBinary(.sub, s_pert, s_base);
+
+        // Since `0 < sigmoid'(u) <= 0.25` and `|dx| <= 0.04`, `|err| <= 0.01`!
+        const bres = try ts.encloseBound(err_expr, -0.0100001, 0.0100001, 128);
+        try testing.expect(bres.proved);
+    }
+
+    // 3. Elen Robotics Lyapunov & Control-Barrier-Function (`CBF`) Transcendental Stability (`2D` `sin`/`cos`/`tanh`):
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const q = try ts.mkVar(try ts.addVar("q", root.RealInterval.init(-0.8, 0.8)));
+        const dq = try ts.mkVar(try ts.addVar("dq", root.RealInterval.init(0.3, 1.2)));
+
+        const one = try ts.mkConst(1.0);
+        const half = try ts.mkConst(0.5);
+        const k_damp = try ts.mkConst(1.5);
+        const alpha = try ts.mkConst(0.2);
+
+        const v_pot = try ts.mkBinary(.sub, one, try ts.mkUnary(.cos, q));
+        const v_kin = try ts.mkBinary(.mul, half, try ts.mkBinary(.mul, dq, dq));
+        const lyap_v = try ts.mkBinary(.add, v_pot, v_kin);
+
+        const neg_sin = try ts.mkUnary(.neg, try ts.mkUnary(.sin, q));
+        const damp_lin = try ts.mkBinary(.mul, k_damp, dq);
+        const damp_sat = try ts.mkBinary(.mul, half, try ts.mkUnary(.tanh, dq));
+        const ddq = try ts.mkBinary(.sub, try ts.mkBinary(.sub, neg_sin, damp_lin), damp_sat);
+
+        const v_dot = try ts.mkBinary(
+            .add,
+            try ts.mkBinary(.mul, try ts.mkUnary(.sin, q), dq),
+            try ts.mkBinary(.mul, dq, ddq),
+        );
+        // CBF / exponential decay margin `V_dot + alpha * V <= 0`:
+        const cbf_margin = try ts.mkBinary(.add, v_dot, try ts.mkBinary(.mul, alpha, lyap_v));
+        const bres = try ts.encloseBound(cbf_margin, -10.0, -1.0e-3, 128);
+        try testing.expect(bres.proved);
+        try testing.expect(bres.enclosure.hi < 0.0);
+    }
+
+    // 4. 6D `TaylorModelND` direct enclosure check (`max_dim = 6` positive-definite coupled quadratic + `exp`):
+    {
+        var doms: [6]root.RealInterval = undefined;
+        for (0..6) |i| doms[i] = root.RealInterval.init(-0.25, 0.25);
+        var sum_sq = root.TaylorModelND.zero(&doms);
+        for (0..6) |i| {
+            const vi = root.TaylorModelND.variable(&doms, i);
+            sum_sq = root.TaylorModelND.add(sum_sq, root.TaylorModelND.mul(vi, vi));
+        }
+        const exp_e = root.TaylorModelND.exp(sum_sq);
+        const r6 = exp_e.encloseRange();
+        try testing.expect(r6.lo >= 0.98 and r6.lo <= 1.0);
+        try testing.expect(r6.hi >= 1.45499 and r6.hi <= 1.49);
+    }
+
+    // 5. Certified `OMT_TRANS` (`TransSolver.optimize` + SMT-LIB2 `(minimize ...)` / `(maximize ...)`):
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const x = try ts.mkVar(try ts.addVar("x", root.RealInterval.init(-4.0, 4.0)));
+        const silu_x = try ts.mkUnary(.silu, x);
+
+        var opt = try ts.optimize(silu_x, .minimize, 256, 1.0e-6);
+        defer opt.deinit(allocator);
+        try testing.expect(opt.feasible);
+        try testing.expect(opt.opt_bounds.contains(-0.2784645427610738));
+        try testing.expect(opt.opt_bounds.width() < 1.0e-4);
+        try testing.expectEqual(@as(usize, 1), opt.witness.len);
+        try testing.expect(@abs(opt.witness[0] - (-1.27846454276)) < 1.0e-2);
+    }
+
+    {
+        var runner = try root.SmtLibRunner.init(allocator);
+        defer runner.deinit();
+        const out = try runner.execToString(
+            \\(set-logic OMT_TRANS)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (and (>= x (- 1.0)) (<= x 1.0) (>= y (- 1.0)) (<= y 1.0)))
+            \\(minimize (+ (+ (* (- x 0.5) (- x 0.5)) (* (+ y 0.25) (+ y 0.25))) (* 0.2 (- 1.0 (cos (+ x (* 2.0 y)))))))
+            \\(check-sat)
+            \\(get-objectives)
+        );
+        defer allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\n(objectives\n  (trans-obj!0 (interval "));
+        try testing.expectEqual(@as(usize, 1), runner.last_trans_obj_bounds.items.len);
+        const iv = runner.last_trans_obj_bounds.items[0];
+        try testing.expect(iv.lo <= 1.0e-9 and iv.lo >= -1.0e-4);
+        try testing.expect(iv.hi >= 0.0 and iv.hi <= 1.0e-4);
+    }
+}
+
+test "v1.7 parallel batch: deterministic 512-guard checkBatchGuardsParallel (1T vs 8T + push/pop + fallback)" {
+    const allocator = testing.allocator;
+
+    var solver = try root.Solver.init(allocator);
+    defer solver.deinit();
+
+    const base_smt =
+        \\(set-logic QF_LIA)
+        \\(declare-const tid Int)
+        \\(declare-const cta Int)
+        \\(declare-const k_tile Int)
+        \\(declare-const smem_off Int)
+        \\(assert (and (>= tid 0) (< tid 128)))
+        \\(assert (and (>= cta 0) (< cta 16)))
+        \\(assert (and (>= k_tile 0) (< k_tile 64)))
+        \\(assert (= smem_off (+ (* cta 4096) (+ (* k_tile 64) (* tid 16)))))
+    ;
+    const init_out = try solver.execToString(base_smt);
+    allocator.free(init_out);
+
+    const num_guards = 512;
+    var guard_bufs = try allocator.alloc([]u8, num_guards);
+    defer {
+        for (guard_bufs) |gb| allocator.free(gb);
+        allocator.free(guard_bufs);
+    }
+    var guard_views = try allocator.alloc([]const u8, num_guards);
+    defer allocator.free(guard_views);
+
+    for (0..num_guards) |gi| {
+        guard_bufs[gi] = switch (gi % 8) {
+            // 0: Box UNSAT (`tid < 0`)
+            0 => try std.fmt.allocPrint(allocator, "(< tid (- {d}))", .{(gi % 7) + 1}),
+            // 1: Coupled Simplex UNSAT (`smem_off >= 16*4096 + ...`)
+            1 => try std.fmt.allocPrint(allocator, "(>= smem_off {d})", .{16 * 4096 + 64 * 64 + 128 * 16 + gi}),
+            // 2: Coupled Simplex SAT (`valid tile coordinate`)
+            2 => try std.fmt.allocPrint(allocator, "(and (= cta {d}) (= k_tile {d}) (>= tid {d}))", .{ gi % 16, gi % 64, gi % 64 }),
+            // 3: Single-var scaled bound SAT (`4 * tid <= ...`)
+            3 => try std.fmt.allocPrint(allocator, "(<= (* 4 tid) {d})", .{(gi % 128) * 4}),
+            // 4: De Morgan negated `or` (`not (or (< tid 0) (>= cta 16))` -> SAT!)
+            4 => try std.fmt.allocPrint(allocator, "(not (or (< tid 0) (>= cta {d})))", .{16 + (gi % 8)}),
+            // 5: Multi-var linear contradiction (`smem_off - 4096*cta > 63*64 + 127*16 = 6064` -> UNSAT!)
+            5 => try std.fmt.allocPrint(allocator, "(> (- smem_off (* 4096 cta)) {d})", .{6064 + (gi % 32) + 1}),
+            // 6: Disjunctive fallback (`(or (= tid 0) (= tid 127))` -> SAT via exact sequential fallback!)
+            6 => try std.fmt.allocPrint(allocator, "(or (= tid {d}) (= tid 127))", .{gi % 4}),
+            // 7: Negated equality (`(distinct cta ...)` -> SAT!)
+            else => try std.fmt.allocPrint(allocator, "(distinct cta {d})", .{gi % 16}),
+        };
+        guard_views[gi] = guard_bufs[gi];
+    }
+
+    const ref_out = try allocator.alloc(smt.SolveResult, num_guards);
+    defer allocator.free(ref_out);
+    const par1_out = try allocator.alloc(smt.SolveResult, num_guards);
+    defer allocator.free(par1_out);
+    const par8_out = try allocator.alloc(smt.SolveResult, num_guards);
+    defer allocator.free(par8_out);
+
+    try solver.checkBatchGuards(guard_views, ref_out);
+    try solver.checkBatchGuardsParallel(guard_views, par1_out, 1);
+    try solver.checkBatchGuardsParallel(guard_views, par8_out, 8);
+
+    for (0..num_guards) |gi| {
+        const expected: smt.SolveResult = switch (gi % 8) {
+            0, 1, 5 => .unsat,
+            else => .sat,
+        };
+        try testing.expectEqual(expected, ref_out[gi]);
+        try testing.expectEqual(ref_out[gi], par1_out[gi]);
+        try testing.expectEqual(ref_out[gi], par8_out[gi]);
+    }
+
+    // Verify `push()` / `pop()` scoped tightening (`cta == 0` -> `smem_off <= 6064`!) works deterministically on 8T:
+    try solver.push();
+    {
+        const s_out = try solver.execToString("(assert (= cta 0))");
+        allocator.free(s_out);
+        const scoped_guards = [_][]const u8{
+            "(>= smem_off 6065)",
+            "(= smem_off 6064)",
+            "(>= cta 1)",
+            "(and (= k_tile 0) (= tid 3) (= smem_off 48))",
+        };
+        var s_res: [4]smt.SolveResult = undefined;
+        try solver.checkBatchGuardsParallel(&scoped_guards, &s_res, 4);
+        try testing.expectEqual(smt.SolveResult.unsat, s_res[0]);
+        try testing.expectEqual(smt.SolveResult.sat, s_res[1]);
+        try testing.expectEqual(smt.SolveResult.unsat, s_res[2]);
+        try testing.expectEqual(smt.SolveResult.sat, s_res[3]);
+    }
+    try solver.pop();
+}
+
+test "v1.7 oom: exhaustive checkAllAllocationFailures on QF_BV ChcSolver, TaylorModelND/OMT_TRANS, and checkBatchGuardsParallel" {
+    // 1. Word-level `QF_BV` (`bvxor` + `bvugt`) `ChcSolver` + `624L` `ProofChecker` under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var cres = try root.ChcSolver.solveSmtLib(alloc,
+                \\(set-logic HORN)
+                \\(declare-rel Ring ((_ BitVec 1)))
+                \\(declare-var p (_ BitVec 1))
+                \\(rule (=> (= p #b1) (Ring (bvxor p #b1))))
+                \\(rule (=> (and (Ring p) (= p #b1)) false))
+            , 4);
+            defer cres.deinit();
+            try testing.expect(cres == .safe);
+            try testing.expect(cres.safe.proof_checked);
+        }
+    }.run, .{});
+
+    // 2. Multivariate `TaylorModelND` + `TransSolver.optimize` (`OMT_TRANS`) under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var ts = root.TransSolver.init(alloc);
+            defer ts.deinit();
+            const x = try ts.mkVar(try ts.addVar("x", root.RealInterval.init(-0.1, 0.1)));
+            const y = try ts.mkVar(try ts.addVar("y", root.RealInterval.init(-0.1, 0.1)));
+            const obj = try ts.mkBinary(.add, try ts.mkBinary(.mul, x, x), try ts.mkUnary(.exp, y));
+            var ores = try ts.optimize(obj, .minimize, 6, 1.0e-3);
+            defer ores.deinit(alloc);
+            try testing.expect(ores.feasible);
+            try testing.expect(ores.opt_bounds.contains(std.math.exp(-0.1)));
+        }
+    }.run, .{});
+
+    // 3. `Solver.optimizeTranscendental` (`OMT_TRANS`) under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var s = try root.Solver.init(alloc);
+            defer s.deinit();
+            try s.assertSmtlib("(declare-const x Real) (and (>= x 0.0) (<= x 0.0))");
+            var lo: f64 = 0.0;
+            var hi: f64 = 0.0;
+            var ores = try s.optimizeTranscendental("(exp x)", .minimize, &lo, &hi);
+            defer ores.deinit(alloc);
+            try testing.expect(ores.feasible);
+            try testing.expect(lo <= 1.0 and hi >= 1.0);
+        }
+    }.run, .{});
+
+    // 4. `checkBatchGuardsParallel` (`zero-alloc stack parser + cloned SparseTableau + De Morgan`) under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var s = try root.Solver.init(alloc);
+            defer s.deinit();
+            try s.assertSmtlib("(declare-const idx Int) (declare-const tile Int)");
+            try s.assertSmtlib("(and (>= idx 0) (< idx 64) (>= tile 0) (< tile 8))");
+            const gs = [_][]const u8{
+                "(< idx 0)",
+                "(>= (+ (* tile 64) idx) 512)",
+                "(and (= tile 3) (= idx 17))",
+                "(not (or (< tile 0) (>= idx 64)))",
+            };
+            var outs: [4]smt.SolveResult = undefined;
+            try s.checkBatchGuardsParallel(&gs, &outs, 1);
+            try testing.expectEqual(smt.SolveResult.unsat, outs[0]);
+            try testing.expectEqual(smt.SolveResult.unsat, outs[1]);
+            try testing.expectEqual(smt.SolveResult.sat, outs[2]);
+            try testing.expectEqual(smt.SolveResult.sat, outs[3]);
+        }
+    }.run, .{});
+}
+
+test "v1.7 cli: lemma 1.7.0 --version, --portfolio=4 QF_BV HORN & OMT_TRANS CLI roundtrips" {
+    const alloc = testing.allocator;
+
+    const r_ver = try std.process.run(alloc, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--version" },
+    });
+    defer alloc.free(r_ver.stdout);
+    defer alloc.free(r_ver.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+
+    // 1. CLI `--portfolio=4` on word-level `QF_BV` wraparound + `(bvxor ... #b1)` parity `HORN` (`SAFE` -> `unsat`)!
+    try ensureTestScratchDir();
+    const horn_path = ".zig-cache/v17_bv_horn.smt2";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = horn_path,
+        .data =
+        \\(set-logic HORN)
+        \\(declare-rel Ring ((_ BitVec 2) (_ BitVec 1)))
+        \\(declare-rel Bad ())
+        \\(declare-var s (_ BitVec 2))
+        \\(declare-var p (_ BitVec 1))
+        \\(rule (Ring #b00 #b0))
+        \\(rule (=> (Ring s p) (Ring (bvadd s #b01) (ite (= s #b11) (bvxor p #b1) p))))
+        \\(rule (=> (and (Ring s p) (bvugt s #b11)) Bad))
+        \\(query Bad)
+        ,
+    });
+    const r_horn = try std.process.run(alloc, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", "--portfolio=4", horn_path },
+    });
+    defer alloc.free(r_horn.stdout);
+    defer alloc.free(r_horn.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_horn.term);
+    try testing.expectEqualStrings("unsat\n", r_horn.stdout);
+
+    // 2. CLI `OMT_TRANS` `(minimize ...)` + `(get-objectives)` roundtrip!
+    const omt_path = ".zig-cache/v17_omt_trans.smt2";
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = omt_path,
+        .data =
+        \\(set-logic OMT_TRANS)
+        \\(declare-const x Real)
+        \\(assert (and (>= x (- 4.0)) (<= x 4.0)))
+        \\(minimize (silu x))
+        \\(check-sat)
+        \\(get-objectives)
+        ,
+    });
+    const r_omt = try std.process.run(alloc, testing.io, .{
+        .argv = &.{ "./zig-out/bin/lemma", omt_path },
+    });
+    defer alloc.free(r_omt.stdout);
+    defer alloc.free(r_omt.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_omt.term);
+    try testing.expect(std.mem.startsWith(u8, r_omt.stdout, "sat\n(objectives\n  (trans-obj!0 (interval (- 0.2784"));
+}
+
+test "v1.7 chc rework: exhaustive small-width bvashr/shift/div0 truth-table oracle, lexical let/forall/exists shadowing, wide-array/declare-const fail-closed, lifted array model, proof gate, & PortfolioChc result_allocator ownership" {
+    const allocator = testing.allocator;
+
+    // 1. Exhaustive bit-exact truth-table oracle across widths w = 1, 2, 3 (`all values x` x `all shifts/divisors y`,
+    //    checking BOTH ground equality `(= (op x y) z)` -> UNSAFE and negated `(distinct (op x y) z)` -> SAFE + ProofChecker!):
+    inline for ([_]u8{ 1, 2, 3 }) |w| {
+        const card: u32 = @as(u32, 1) << w;
+        const mask: u32 = card - 1;
+        const half: u32 = @as(u32, 1) << (w - 1);
+        for (0..card) |xv_usize| {
+            for (0..card) |yv_usize| {
+                const xv: u32 = @intCast(xv_usize);
+                const yv: u32 = @intCast(yv_usize);
+                const expected_ashr: u32 = if (yv >= w) (if (xv >= half) mask else 0) else blk: {
+                    const sx_i32: i32 = if (xv >= half) @as(i32, @intCast(xv)) - @as(i32, @intCast(card)) else @intCast(xv);
+                    const q = sx_i32 >> @intCast(yv);
+                    break :blk @as(u32, @bitCast(q)) & mask;
+                };
+                const expected_lshr: u32 = if (yv >= w) 0 else (xv >> @intCast(yv));
+                const expected_shl: u32 = if (yv >= w) 0 else ((xv << @intCast(yv)) & mask);
+                const expected_udiv: u32 = if (yv == 0) mask else (xv / yv);
+                const expected_urem: u32 = if (yv == 0) xv else (xv % yv);
+
+                const ops = [_]struct { name: []const u8, z: u32 }{
+                    .{ .name = "bvashr", .z = expected_ashr },
+                    .{ .name = "bvlshr", .z = expected_lshr },
+                    .{ .name = "bvshl", .z = expected_shl },
+                    .{ .name = "bvudiv", .z = expected_udiv },
+                    .{ .name = "bvurem", .z = expected_urem },
+                };
+                for (ops) |op_case| {
+                    const q_eq = try std.fmt.allocPrint(
+                        allocator,
+                        "(set-logic HORN)\n(query (= ({s} (_ bv{d} {d}) (_ bv{d} {d})) (_ bv{d} {d})))\n",
+                        .{ op_case.name, xv, w, yv, w, op_case.z, w },
+                    );
+                    defer allocator.free(q_eq);
+                    var r_eq = try chc.ChcSolver.solveSmtLib(allocator, q_eq, 4);
+                    defer r_eq.deinit();
+                    try testing.expect(r_eq == .unsafe);
+
+                    const q_ne = try std.fmt.allocPrint(
+                        allocator,
+                        "(set-logic HORN)\n(query (distinct ({s} (_ bv{d} {d}) (_ bv{d} {d})) (_ bv{d} {d})))\n",
+                        .{ op_case.name, xv, w, yv, w, op_case.z, w },
+                    );
+                    defer allocator.free(q_ne);
+                    var r_ne = try chc.ChcSolver.solveSmtLib(allocator, q_ne, 4);
+                    defer r_ne.deinit();
+                    try testing.expect(r_ne == .safe and r_ne.safe.proof_checked);
+                }
+            }
+        }
+    }
+
+    // 2. Multi-step `bvashr` `shift >= width` CHC reachability (`#b01 -> #b00` in 1 step; `#b11 -> #b11` sign-fill stays SAFE for `#b00`):
+    {
+        const ashr_unsafe =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (Inv #b01))
+            \\(rule (=> (Inv x) (Inv (bvashr x #b10))))
+            \\(query (and (Inv x) (= x #b00)))
+        ;
+        for ([_]chc.PortfolioChcStrategy{ .mbp_spacer, .bmc_kind, .dual_farkas_modular }) |st| {
+            var solver = chc.ChcSolver.init(allocator);
+            defer solver.deinit();
+            solver.strategy = st;
+            try solver.parseSmtLib(ashr_unsafe);
+            var res = try solver.solve(12);
+            defer res.deinit();
+            try testing.expect(res == .unsafe);
+            try testing.expect(res.unsafe.steps.len >= 2);
+            try testing.expectEqual(@as(i128, 1), res.unsafe.steps[0].values[0]);
+            try testing.expectEqual(@as(i128, 0), res.unsafe.steps[res.unsafe.steps.len - 1].values[0]);
+        }
+        var pres = try chc.PortfolioChc.solveSmtLib(allocator, ashr_unsafe, 12, 4);
+        defer pres.deinit();
+        try testing.expect(pres.result == .unsafe);
+
+        const ashr_neg_safe =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (Inv #b10))
+            \\(rule (=> (Inv x) (Inv (bvashr x #b10))))
+            \\(query (and (Inv x) (= x #b00)))
+        ;
+        var sres = try chc.PortfolioChc.solveSmtLib(allocator, ashr_neg_safe, 12, 4);
+        defer sres.deinit();
+        try testing.expect(sres.result == .safe and sres.result.safe.proof_checked);
+    }
+
+    // 3. Lexical binder restoration & parallel `let` (`quantifier-scope`, `let-parallel`, `let-self`, `forall-shadow`, duplicate `let` error):
+    {
+        const q_scope =
+            \\(set-logic HORN)
+            \\(declare-var x (_ BitVec 1))
+            \\(query (and (= x #b0) (exists ((x (_ BitVec 1))) (= x #b1)) (= x #b0)))
+        ;
+        var r_qs = try chc.PortfolioChc.solveSmtLib(allocator, q_scope, 8, 4);
+        defer r_qs.deinit();
+        try testing.expect(r_qs.result == .unsafe);
+
+        const let_par =
+            \\(set-logic HORN)
+            \\(declare-var x (_ BitVec 2))
+            \\(query (and (= x #b01) (let ((x #b10) (y x)) (= y #b01))))
+        ;
+        var r_lp = try chc.PortfolioChc.solveSmtLib(allocator, let_par, 8, 4);
+        defer r_lp.deinit();
+        try testing.expect(r_lp.result == .unsafe);
+
+        const let_self =
+            \\(set-logic HORN)
+            \\(declare-var x (_ BitVec 1))
+            \\(query (and (= x #b1) (let ((x (bvxor x #b1))) (= x #b0))))
+        ;
+        var r_ls = try chc.PortfolioChc.solveSmtLib(allocator, let_self, 8, 4);
+        defer r_ls.deinit();
+        try testing.expect(r_ls.result == .unsafe);
+
+        const forall_shadow_chc =
+            \\(set-logic HORN)
+            \\(declare-rel Ok ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (forall ((x (_ BitVec 1))) (=> (bvule x #b1) (Ok #b10))))
+            \\(query (and (Ok x) (= x #b10)))
+        ;
+        var r_fs = try chc.ChcSolver.solveSmtLib(allocator, forall_shadow_chc, 8);
+        defer r_fs.deinit();
+        try testing.expect(r_fs == .unsafe);
+
+        try testing.expectError(
+            error.ParseError,
+            chc.ChcSolver.solveSmtLib(allocator, "(set-logic HORN)\n(query (let ((x 1) (x 2)) (= x 2)))\n", 4),
+        );
+    }
+
+    // 4. Fail-closed gates (`array-wide-accepted`, `declare-const`, `valid-safe-xor` proof gate) & source-lifted `Array` `get-model`:
+    {
+        const wide_arr =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((Array (_ BitVec 5) (_ BitVec 1))))
+            \\(declare-var a (Array (_ BitVec 5) (_ BitVec 1)))
+            \\(rule (=> (= (select a (_ bv0 5)) #b0) (Inv a)))
+            \\(query (and (Inv a) (= (select a (_ bv0 5)) #b1)))
+        ;
+        try testing.expectError(error.UnsupportedChcConstruct, chc.ChcSolver.solveSmtLib(allocator, wide_arr, 8));
+        try testing.expectError(error.UnsupportedTerm, smtlib.SmtLibRunner.runToString(allocator, wide_arr));
+
+        const const_glob = "(set-logic HORN)\n(declare-const x (_ BitVec 1))\n(assert (= x #b0))\n(check-sat)\n";
+        try testing.expectError(error.UnsupportedChcConstruct, chc.ChcSolver.solveSmtLib(allocator, const_glob, 8));
+        const out_cg = try smtlib.SmtLibRunner.runToString(allocator, const_glob);
+        defer allocator.free(out_cg);
+        try testing.expectEqualStrings("sat\n", out_cg);
+
+        const out_fs = try smtlib.SmtLibRunner.runToString(
+            allocator,
+            "(set-logic HORN)\n(declare-const x (_ BitVec 2))\n(assert (forall ((x (_ BitVec 1))) (bvule x #b1)))\n(check-sat)\n",
+        );
+        defer allocator.free(out_fs);
+        try testing.expectEqualStrings("sat\n", out_fs);
+
+        const valid_xor =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (Inv #b00))
+            \\(rule (=> (Inv x) (Inv (bvxor x #b01))))
+            \\(query (and (Inv x) (= x #b10)))
+        ;
+        var runner = try smtlib.SmtLibRunner.initWithProofLog(allocator);
+        defer runner.deinit();
+        const out_vx = try runner.execToString(valid_xor);
+        defer allocator.free(out_vx);
+        try testing.expectEqualStrings("unsat\n", out_vx);
+        try testing.expectError(error.ProofUnavailable, runner.buildProof(allocator));
+
+        // Array `get-model` signature lifting + independent SMT-LIB2 re-verification of the emitted `define-fun`:
+        const arr_model_script =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((Array (_ BitVec 1) (_ BitVec 1))))
+            \\(declare-var a (Array (_ BitVec 1) (_ BitVec 1)))
+            \\(rule (Inv ((as const (Array (_ BitVec 1) (_ BitVec 1))) #b0)))
+            \\(query (and (Inv a) (= (select a #b0) #b1)))
+            \\(get-model)
+        ;
+        const out_am = try smtlib.SmtLibRunner.runToString(allocator, arr_model_script);
+        defer allocator.free(out_am);
+        try testing.expect(std.mem.indexOf(u8, out_am, "(define-fun Inv ((x0 (Array (_ BitVec 1) (_ BitVec 1)))) Bool") != null);
+        try testing.expect(std.mem.indexOf(u8, out_am, "(select x0 (_ bv0 1))") != null);
+    }
+
+    // 5. `PortfolioChc.solveFromTemplate` `result_allocator` ownership across `n = 0, 1, 2, 4, 8` (destroying template arena first!):
+    for ([_]usize{ 0, 1, 2, 4, 8 }) |nthr| {
+        var tmpl_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var tmpl_destroyed = false;
+        defer if (!tmpl_destroyed) tmpl_arena.deinit();
+
+        var tmpl = chc.ChcSolver.init(tmpl_arena.allocator());
+        try tmpl.parseSmtLib(
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (Inv #b00))
+            \\(rule (=> (Inv x) (Inv (bvxor x #b01))))
+            \\(query (and (Inv x) (= x #b10)))
+        );
+        var pres = try chc.PortfolioChc.solveFromTemplate(allocator, &tmpl, 12, nthr);
+        // Destroy `tmpl_arena` BEFORE inspecting, formatting, or freeing `pres`!
+        tmpl_arena.deinit();
+        tmpl_destroyed = true;
+        defer pres.deinit();
+
+        try testing.expect(pres.result == .safe);
+        try testing.expect(pres.result.safe.proof_checked);
+        try testing.expectEqual(allocator.ptr, pres.result.safe.allocator.ptr);
+        const mtxt = try pres.result.safe.formatSmtLibModel(allocator);
+        defer allocator.free(mtxt);
+        try testing.expect(std.mem.indexOf(u8, mtxt, "(define-fun Inv") != null);
+    }
+}
+
+test "v1.7 math & OMT_TRANS rework: subnormal exp/silu, negative odd powNat, definedness guards, TaylorModelND >6D fallback, tri-state OMT_TRANS, & produce-proofs-invariant assertion replay" {
+    const allocator = testing.allocator;
+
+    // 1. Outward non-singleton subnormal `exp`, negative odd `powNat`, `silu(-746)`, and `SiLU(-41) - SiLU(-42)` MVT:
+    {
+        const e740 = root.RealInterval.exp(root.RealInterval.exact(-740.0));
+        try testing.expect(e740.lo < e740.hi);
+        try testing.expect(e740.lo <= 4.188739880048049e-322 and e740.hi >= 4.188739880048049e-322);
+
+        const c_neg = root.RealInterval.exact(-0.1).powNat(3);
+        try testing.expect(c_neg.lo < c_neg.hi);
+        try testing.expect(c_neg.lo < -0.0010000000000000002 and c_neg.hi > -0.00100000000000000016);
+
+        const s746 = root.RealInterval.silu(root.RealInterval.exact(-746.0));
+        try testing.expect(s746.lo < s746.hi);
+        try testing.expect(s746.lo <= -7.745604678988079e-322 and s746.hi >= -7.745604678988079e-322);
+
+        // Published `v1.6.0` regression: `SiLU(-41) - SiLU(-42) < -1e-20` is TRUE (`~= -3.9930176e-17`) and MUST be `sat`!
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const x = try ts.mkVar(try ts.addVar("x", root.RealInterval.exact(-41.0)));
+        const y = try ts.mkVar(try ts.addVar("y", root.RealInterval.exact(-42.0)));
+        const diff = try ts.mkBinary(.sub, try ts.mkUnary(.silu, x), try ts.mkUnary(.silu, y));
+        try ts.addUnitAtom(try ts.mkBinary(.add, diff, try ts.mkConst(1.0e-20)), .lt);
+        var sres = try ts.solve();
+        defer sres.deinit(allocator);
+        try testing.expect(sres == .sat);
+    }
+
+    // 2. Partial-domain definedness guards (`log(-1) - log(-1)`, `sqrt(-1) - sqrt(-1)`, `n = 0` `optimize(log(-1))`) & 7D `TaylorModelND`:
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const x = try ts.mkVar(try ts.addVar("x", root.RealInterval.exact(-1.0)));
+        const lx = try ts.mkUnary(.log, x);
+        try ts.addUnitAtom(try ts.mkBinary(.sub, lx, lx), .eq);
+        var sres = try ts.solve();
+        defer sres.deinit(allocator);
+        try testing.expect(sres == .unsat);
+
+        var ts0 = root.TransSolver.init(allocator);
+        defer ts0.deinit();
+        const bad_obj = try ts0.mkUnary(.log, try ts0.mkConst(-1.0));
+        var ores0 = try ts0.optimize(bad_obj, .minimize, 16, 1.0e-6);
+        defer ores0.deinit(allocator);
+        try testing.expectEqual(root.OptStatus.unknown, ores0.status);
+        try testing.expect(!ores0.feasible);
+        try testing.expect(ores0.opt_bounds.empty);
+
+        const doms7 = [_]root.RealInterval{root.RealInterval.init(1.0, 2.0)} ** 7;
+        const tm6 = root.TaylorModelND.variable(&doms7, 6);
+        const enc6 = tm6.encloseRange();
+        try testing.expect(enc6.lo <= 1.0 and enc6.hi >= 2.0);
+    }
+
+    // 3. Tri-state `OMT_TRANS` & `:produce-proofs`-invariant assertion/assumption replay:
+    {
+        // Indeterminate near-boundary constant `exp(0.1) > 1.1051709180756475` -> `unknown` regardless of `:produce-proofs`!
+        const s_proof_on =
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-proofs true)
+            \\(assert (> (exp 0.1) 1.1051709180756475))
+            \\(minimize (exp 0.1))
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const s_proof_off =
+            \\(set-logic OMT_TRANS)
+            \\(assert (> (exp 0.1) 1.1051709180756475))
+            \\(minimize (exp 0.1))
+            \\(check-sat)
+            \\(get-objectives)
+        ;
+        const out_on = try smtlib.SmtLibRunner.runToString(allocator, s_proof_on);
+        defer allocator.free(out_on);
+        const out_off = try smtlib.SmtLibRunner.runToString(allocator, s_proof_off);
+        defer allocator.free(out_off);
+        try testing.expectEqualStrings("unknown\n(objectives\n  (trans-obj!0 unknown)\n)\n", out_on);
+        try testing.expectEqualStrings(out_on, out_off);
+
+        // `(assert false)` with `OMT_TRANS` -> `unsat`!
+        const out_false = try smtlib.SmtLibRunner.runToString(
+            allocator,
+            "(set-logic OMT_TRANS)\n(assert false)\n(minimize (exp 0.0))\n(check-sat)\n(get-objectives)\n",
+        );
+        defer allocator.free(out_false);
+        try testing.expectEqualStrings("unsat\n(objectives\n  (trans-obj!0 unsat)\n)\n", out_false);
+
+        // Tiny-box AM-GM contradiction `x^2 + y^2 <= 1e-24 /\ x*y >= 6e-25` on `[0, 1e-12]^2` -> `unsat`!
+        {
+            var ts_amgm = root.TransSolver.init(allocator);
+            defer ts_amgm.deinit();
+            const vx = try ts_amgm.mkVar(try ts_amgm.addVar("x", root.RealInterval.init(0.0, 1.0e-12)));
+            const vy = try ts_amgm.mkVar(try ts_amgm.addVar("y", root.RealInterval.init(0.0, 1.0e-12)));
+            const x2y2 = try ts_amgm.mkBinary(.add, try ts_amgm.mkBinary(.mul, vx, vx), try ts_amgm.mkBinary(.mul, vy, vy));
+            const xy = try ts_amgm.mkBinary(.mul, vx, vy);
+            try ts_amgm.addUnitAtom(try ts_amgm.mkBinary(.sub, x2y2, try ts_amgm.mkConst(1.0e-24)), .le);
+            try ts_amgm.addUnitAtom(try ts_amgm.mkBinary(.sub, try ts_amgm.mkConst(6.0e-25), xy), .le);
+            const c1 = try ts_amgm.mkConst(1.0);
+
+            var r_full = try ts_amgm.optimize(c1, .minimize, 64, 1.0e-6);
+            defer r_full.deinit(allocator);
+            try testing.expectEqual(root.OptStatus.unsat, r_full.status);
+            try testing.expect(!r_full.feasible);
+        }
+
+        // Budget exhaustion vs full refutation (`sin(x) + cos(x) > 1.42` on `[0, 3]`):
+        // - `subdiv_budget = 1`: root box `[0, 3]` is unresolved and has no witness -> MUST be `.unknown` (NEVER `.sat` or `.unsat`!),
+        // - `subdiv_budget = 64`: every sub-box refuted since `sin(x) + cos(x) <= sqrt(2) < 1.42` -> `.unsat`!
+        {
+            var ts_sc = root.TransSolver.init(allocator);
+            defer ts_sc.deinit();
+            const vx = try ts_sc.mkVar(try ts_sc.addVar("x", root.RealInterval.init(0.0, 3.0)));
+            const sc = try ts_sc.mkBinary(.add, try ts_sc.mkUnary(.sin, vx), try ts_sc.mkUnary(.cos, vx));
+            try ts_sc.addUnitAtom(try ts_sc.mkBinary(.sub, try ts_sc.mkConst(1.42), sc), .lt);
+
+            var r_b1 = try ts_sc.optimize(sc, .minimize, 1, 1.0e-6);
+            defer r_b1.deinit(allocator);
+            try testing.expectEqual(root.OptStatus.unknown, r_b1.status);
+            try testing.expect(!r_b1.feasible);
+
+            var r_b64 = try ts_sc.optimize(sc, .minimize, 64, 1.0e-6);
+            defer r_b64.deinit(allocator);
+            try testing.expectEqual(root.OptStatus.unsat, r_b64.status);
+            try testing.expect(!r_b64.feasible);
+        }
+
+        // `:named` assertions + `push`/`pop` + `check-sat-assuming` with `OMT_TRANS`:
+        const out_scoped = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const x Real)
+            \\(assert (! (and (>= x 0.0) (<= x 2.0)) :named dom))
+            \\(minimize (exp x))
+            \\(push 1)
+            \\(assert (! (< x (- 1.0)) :named bad))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat-assuming ((>= x 1.0)))
+            \\(check-sat-assuming ((< x (- 5.0))))
+        );
+        defer allocator.free(out_scoped);
+        try testing.expectEqualStrings("unsat\nsat\nunsat\n", out_scoped);
+    }
+}
+
+test "v1.7 parallel guard pool resize & multi-context stress" {
+    const allocator = testing.allocator;
+    var s = try root.Solver.init(allocator);
+    defer s.deinit();
+    try s.assertSmtlib("(declare-const a Int) (declare-const b Int)");
+    try s.assertSmtlib("(and (>= a 0) (< a 32) (>= b 0) (< b 32) (= (+ a b) 30))");
+
+    const guards = [_][]const u8{
+        "(< a 0)",
+        "(> b 31)",
+        "(and (= a 10) (= b 20))",
+        "(and (= a 10) (= b 21))",
+        "(>= (+ a b) 31)",
+        "(<= (+ a b) 30)",
+    };
+    var expected: [guards.len]smt.SolveResult = undefined;
+    for (guards, 0..) |g, i| {
+        const one = [_][]const u8{g};
+        expected[i] = try s.checkSatAssuming(&one);
+    }
+
+    // Resize worker pool up and down across `1, 2, 4, 8, 3, 12, 1, 8` threads + `push`/`pop` scopes:
+    for ([_]usize{ 1, 2, 4, 8, 3, 12, 1, 8 }) |nt| {
+        var got: [guards.len]smt.SolveResult = undefined;
+        try s.checkBatchGuardsParallel(&guards, &got, nt);
+        try testing.expectEqualSlices(smt.SolveResult, &expected, &got);
+    }
+
+    try s.push();
+    try s.assertSmtlib("(= a 10)");
+    var scoped_got: [guards.len]smt.SolveResult = undefined;
+    try s.checkBatchGuardsParallel(&guards, &scoped_got, 6);
+    for (guards, 0..) |g, i| {
+        const one = [_][]const u8{g};
+        try testing.expectEqual(try s.checkSatAssuming(&one), scoped_got[i]);
+    }
+    try s.pop();
+
+    var after_pop: [guards.len]smt.SolveResult = undefined;
+    try s.checkBatchGuardsParallel(&guards, &after_pop, 8);
+    try testing.expectEqualSlices(smt.SolveResult, &expected, &after_pop);
+}
+
+test "v1.7 rework oom: checkAllAllocationFailures on simultaneous let/quantifiers, PortfolioChc.solveFromTemplate, & OMT_TRANS CNF lowering" {
+    // 1. Simultaneous `let` + `exists` scoping + `bvashr` under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const script =
+                \\(set-logic HORN)
+                \\(declare-var x (_ BitVec 2))
+                \\(query (and (= x #b01) (exists ((x (_ BitVec 2))) (= x #b10)) (let ((x #b10) (y (bvashr x #b10))) (= y #b00))))
+            ;
+            var res = try chc.ChcSolver.solveSmtLib(alloc, script, 4);
+            defer res.deinit();
+            try testing.expect(res == .unsafe);
+        }
+    }.run, .{});
+
+    // 2. `PortfolioChc.solveFromTemplate` (`1T` single-thread path under deterministic OOM):
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var tmpl = chc.ChcSolver.init(alloc);
+            defer tmpl.deinit();
+            try tmpl.parseSmtLib(
+                \\(set-logic HORN)
+                \\(declare-rel Inv ((_ BitVec 1)))
+                \\(declare-var x (_ BitVec 1))
+                \\(rule (Inv #b0))
+                \\(query (and (Inv x) (= x #b1)))
+            );
+            var pres = try chc.PortfolioChc.solveFromTemplate(alloc, &tmpl, 4, 1);
+            defer pres.deinit();
+            try testing.expect(pres.result == .safe and pres.result.safe.proof_checked);
+        }
+    }.run, .{});
+
+    // 3. `OMT_TRANS` `:named` + disjunctive `or` + `let` lowering under exhaustive OOM:
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const out = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic OMT_TRANS)
+                \\(declare-const x Real)
+                \\(assert (! (and (>= x 0.0) (<= x 0.0)) :named box))
+                \\(assert (or (<= x 0.0) (>= x 1.0)))
+                \\(minimize (let ((y x)) (exp y)))
+                \\(check-sat)
+                \\(get-objectives)
+            );
+            defer alloc.free(out);
+            try testing.expect(std.mem.startsWith(u8, out, "sat\n"));
+        }
+    }.run, .{});
+}
+
+test "v1.7 rework-v2: CHC 0-arity shadowing, multi-relation trace, TypeMismatch, & multi-thread Portfolio OOM/error join" {
+    const allocator = testing.allocator;
+
+    // 1. 0-arity predicate shadowed by `forall`, `exists`, and `let` binders (must NOT produce false SAFE/UNSAFE):
+    {
+        const shadow_forall =
+            \\(set-logic HORN)
+            \\(declare-rel P ())
+            \\(rule (forall ((P Bool)) (=> (not P) P)))
+            \\(query P)
+        ;
+        var r1 = try chc.ChcSolver.solveSmtLib(allocator, shadow_forall, 8);
+        defer r1.deinit();
+        try testing.expect(r1 == .unsafe);
+
+        const shadow_head_forall =
+            \\(set-logic HORN)
+            \\(declare-rel P ())
+            \\(assert (forall ((P Bool)) P))
+            \\(assert (=> P false))
+            \\(check-sat)
+        ;
+        var r2 = try chc.ChcSolver.solveSmtLib(allocator, shadow_head_forall, 8);
+        defer r2.deinit();
+        try testing.expect(r2 == .unsafe);
+
+        const shadow_exists =
+            \\(set-logic HORN)
+            \\(declare-rel P ())
+            \\(rule (=> (exists ((P Bool)) (not P)) P))
+            \\(query P)
+        ;
+        var r3 = try chc.ChcSolver.solveSmtLib(allocator, shadow_exists, 8);
+        defer r3.deinit();
+        try testing.expect(r3 == .unsafe);
+
+        const shadow_let =
+            \\(set-logic HORN)
+            \\(declare-rel P ())
+            \\(rule (=> (let ((P false)) (not P)) P))
+            \\(query P)
+        ;
+        var r4 = try chc.ChcSolver.solveSmtLib(allocator, shadow_let, 8);
+        defer r4.deinit();
+        try testing.expect(r4 == .unsafe);
+
+        const shadow_false_unsafe =
+            \\(set-logic HORN)
+            \\(declare-rel P ())
+            \\(rule P)
+            \\(query (exists ((P Bool)) (not P)))
+        ;
+        var r5 = try chc.ChcSolver.solveSmtLib(allocator, shadow_false_unsafe, 8);
+        defer r5.deinit();
+        try testing.expect(r5 == .unsafe);
+    }
+
+    // 2. Multi-relation Spacer `P -> Q` trace reconstruction preserves initial fact `P(0)`:
+    {
+        const pipeline_script =
+            \\(set-logic HORN)
+            \\(declare-rel P ((_ BitVec 2)))
+            \\(declare-rel Q ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (P #b00))
+            \\(rule (=> (P x) (Q (bvadd x #b01))))
+            \\(query (and (Q x) (= x #b01)))
+        ;
+        var rp = try chc.ChcSolver.solveSmtLib(allocator, pipeline_script, 8);
+        defer rp.deinit();
+        try testing.expect(rp == .unsafe);
+        try testing.expectEqual(@as(usize, 2), rp.unsafe.steps.len);
+        try testing.expectEqualStrings("P", rp.unsafe.steps[0].rel_name);
+        try testing.expectEqual(@as(i128, 0), rp.unsafe.steps[0].values[0]);
+        try testing.expectEqualStrings("Q", rp.unsafe.steps[1].rel_name);
+        try testing.expectEqual(@as(i128, 1), rp.unsafe.steps[1].values[0]);
+
+        const mutual_script =
+            \\(set-logic HORN)
+            \\(declare-rel P ((_ BitVec 2)))
+            \\(declare-rel Q ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (P #b00))
+            \\(rule (=> (P x) (Q (bvadd x #b01))))
+            \\(rule (=> (Q x) (P (bvadd x #b01))))
+            \\(query (and (P x) (= x #b10)))
+        ;
+        var rm = try chc.ChcSolver.solveSmtLib(allocator, mutual_script, 8);
+        defer rm.deinit();
+        try testing.expect(rm == .unsafe);
+        try testing.expectEqual(@as(usize, 3), rm.unsafe.steps.len);
+        try testing.expectEqualStrings("P", rm.unsafe.steps[0].rel_name);
+        try testing.expectEqual(@as(i128, 0), rm.unsafe.steps[0].values[0]);
+        try testing.expectEqualStrings("Q", rm.unsafe.steps[1].rel_name);
+        try testing.expectEqual(@as(i128, 1), rm.unsafe.steps[1].values[0]);
+        try testing.expectEqualStrings("P", rm.unsafe.steps[2].rel_name);
+        try testing.expectEqual(@as(i128, 2), rm.unsafe.steps[2].values[0]);
+    }
+
+    // 3. Ill-typed equality `(= bv2 true)` and `(= bv2 bv3)` rejected with `error.TypeMismatch`:
+    {
+        try testing.expectError(
+            error.TypeMismatch,
+            chc.ChcSolver.solveSmtLib(allocator, "(set-logic HORN)\n(declare-var x (_ BitVec 2))\n(query (= x true))\n", 4),
+        );
+        try testing.expectError(
+            error.TypeMismatch,
+            chc.ChcSolver.solveSmtLib(allocator, "(set-logic HORN)\n(declare-var x (_ BitVec 2))\n(declare-var y (_ BitVec 3))\n(query (= x y))\n", 4),
+        );
+    }
+
+    // 4. Multi-thread `PortfolioChc.solveSmtLib` worker overflow error returns cleanly without double-joining:
+    {
+        const overflow_horn =
+            \\(set-logic HORN)
+            \\(declare-rel Inv (Int))
+            \\(declare-var x Int)
+            \\(rule (=> (= x 170141183460469231731687303715884105727) (Inv x)))
+            \\(rule (=> (and (Inv x) (>= x 0)) (Inv (+ x 1))))
+            \\(query (and (Inv x) (<= x (- 170141183460469231731687303715884105727))))
+        ;
+        for ([_]usize{ 2, 4, 8 }) |nt| {
+            try testing.expectError(error.Overflow, chc.PortfolioChc.solveSmtLib(allocator, overflow_horn, 4, nt));
+        }
+    }
+
+    // 5. Multi-thread `PortfolioChc.solveFromTemplate`, `PortfolioSolver`, and `CubeAndConquerSolver` `n_threads in {2, 4, 8}` caller OOM sweep:
+    {
+        const safe_horn =
+            \\(set-logic HORN)
+            \\(declare-rel Inv ((_ BitVec 2)))
+            \\(declare-var x (_ BitVec 2))
+            \\(rule (Inv #b00))
+            \\(rule (=> (Inv x) (Inv (bvxor x #b01))))
+            \\(query (and (Inv x) (= x #b10)))
+        ;
+        var tmpl = chc.ChcSolver.init(allocator);
+        defer tmpl.deinit();
+        try tmpl.parseSmtLib(safe_horn);
+
+        var cnf = portfolio.CnfFormula.init(allocator);
+        defer cnf.deinit();
+        try cnf.addClause(&.{ sat.posLit(0), sat.posLit(1) });
+        try cnf.addClause(&.{ sat.negLit(0), sat.posLit(1) });
+        try cnf.addClause(&.{ sat.posLit(0), sat.negLit(1) });
+
+        for ([_]usize{ 2, 4, 8 }) |nt| {
+            var chc_fails: usize = 0;
+            var chc_ok: usize = 0;
+            for (0..64) |fi| {
+                var fa = testing.FailingAllocator.init(allocator, .{ .fail_index = fi });
+                if (chc.PortfolioChc.solveFromTemplate(fa.allocator(), &tmpl, 8, nt)) |*pres| {
+                    var p = pres.*;
+                    defer p.deinit();
+                    try testing.expect(p.result == .safe and p.result.safe.proof_checked);
+                    chc_ok += 1;
+                } else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    chc_fails += 1;
+                }
+                try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            }
+            try testing.expect(chc_fails > 0 and chc_ok > 0);
+
+            var sat_fails: usize = 0;
+            var sat_ok: usize = 0;
+            for (0..16) |fi| {
+                var fa = testing.FailingAllocator.init(allocator, .{ .fail_index = fi });
+                if (portfolio.PortfolioSolver.solve(fa.allocator(), &cnf, nt)) |*sres| {
+                    var sr = sres.*;
+                    defer sr.deinit();
+                    try testing.expectEqual(sat.SolveResult.sat, sr.result);
+                    sat_ok += 1;
+                } else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    sat_fails += 1;
+                }
+                try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            }
+            try testing.expect(sat_fails > 0 and sat_ok > 0);
+
+            var cnc_fails: usize = 0;
+            var cnc_ok: usize = 0;
+            for (0..16) |fi| {
+                var fa = testing.FailingAllocator.init(allocator, .{ .fail_index = fi });
+                if (portfolio.CubeAndConquerSolver.solve(fa.allocator(), &cnf, 1, nt)) |*cres| {
+                    var cr = cres.*;
+                    defer cr.deinit();
+                    try testing.expectEqual(sat.SolveResult.sat, cr.result);
+                    cnc_ok += 1;
+                } else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    cnc_fails += 1;
+                }
+                try testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            }
+            try testing.expect(cnc_fails > 0 and cnc_ok > 0);
+        }
+    }
+}
+
+test "v1.7 rework-v2: QF_NRA_TRANS & OMT_TRANS partial-domain definedness, Int fail-closed, symbol-mapped models, & multi-objective" {
+    const allocator = testing.allocator;
+
+    // 1. `RealInterval.log` on non-positive intervals with `hi == 0.0` returns `empty` (`[-5e-324, -0.0]`, `[-1, +0.0]`, `[-5e-324, +0.0]`):
+    {
+        const min_sub = std.math.floatTrueMin(f64);
+        try testing.expect(root.RealInterval.log(root.RealInterval.init(-min_sub, -0.0)).empty);
+        try testing.expect(root.RealInterval.log(root.RealInterval.init(-1.0, 0.0)).empty);
+        try testing.expect(root.RealInterval.log(root.RealInterval.init(-min_sub, 0.0)).empty);
+    }
+
+    // 2. Partial-domain `0.0 * log(x) == 0.0` on `[-1, 0]` is `unsat`, and `0.0 * (1.0 / x) == 0.0` on `[-1, 1]` picks a non-zero witness!
+    {
+        var ts1 = root.TransSolver.init(allocator);
+        defer ts1.deinit();
+        const x1 = try ts1.mkVar(try ts1.addVar("x", root.RealInterval.init(-1.0, 0.0)));
+        const zlx = try ts1.mkBinary(.mul, try ts1.mkConst(0.0), try ts1.mkUnary(.log, x1));
+        try ts1.addUnitAtom(zlx, .eq);
+        var sr1 = try ts1.solve();
+        defer sr1.deinit(allocator);
+        try testing.expect(sr1 == .unsat);
+
+        const out_log = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (and (>= x (- 1.0)) (<= x 0.0)))
+            \\(assert (= (* 0.0 (log x)) 0.0))
+            \\(check-sat)
+        );
+        defer allocator.free(out_log);
+        try testing.expectEqualStrings("unsat\n", out_log);
+
+        var ts2 = root.TransSolver.init(allocator);
+        defer ts2.deinit();
+        const x2 = try ts2.mkVar(try ts2.addVar("x", root.RealInterval.init(-1.0, 1.0)));
+        const zinv = try ts2.mkBinary(.mul, try ts2.mkConst(0.0), try ts2.mkBinary(.div, try ts2.mkConst(1.0), x2));
+        try ts2.addUnitAtom(zinv, .eq);
+        var sr2 = try ts2.solve();
+        defer sr2.deinit(allocator);
+        try testing.expect(sr2 == .sat);
+        try testing.expect(sr2.sat[0] != 0.0);
+        try testing.expect(!root.RealInterval.div(root.RealInterval.exact(1.0), root.RealInterval.exact(sr2.sat[0])).empty);
+    }
+
+    // 3. `encloseBound` / `checkTranscendentalBound` on feasible box `x in [-2, -1]` with undefined `(log x)` returns `proved = false`:
+    {
+        var ts = root.TransSolver.init(allocator);
+        defer ts.deinit();
+        const x = try ts.mkVar(try ts.addVar("x", root.RealInterval.init(-2.0, -1.0)));
+        const lx = try ts.mkUnary(.log, x);
+        const br = try ts.encloseBound(lx, 5.0, 6.0, 16);
+        try testing.expect(!br.proved);
+        try testing.expect(br.enclosure.empty);
+
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib("(declare-const x Real) (assert (and (>= x (- 2.0)) (<= x (- 1.0))))");
+        const sbr = try s.checkTranscendentalBound("(log x)", 5.0, 6.0, null, null);
+        try testing.expect(!sbr.proved);
+    }
+
+    // 4. `Int` declarations in `OMT_TRANS` and `checkTranscendentalBound` fail closed (`unsat` when LIA-infeasible, `unknown`/`UnsupportedTerm` when satisfiable):
+    {
+        const out_int_unsat = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const a Int)
+            \\(declare-const x Real)
+            \\(assert (= (* 2 a) 1))
+            \\(assert (= x 0.0))
+            \\(minimize (exp x))
+            \\(check-sat)
+            \\(get-objectives)
+        );
+        defer allocator.free(out_int_unsat);
+        try testing.expectEqualStrings("unsat\n(objectives\n  (trans-obj!0 unsat)\n)\n", out_int_unsat);
+
+        const out_int_opt = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const a Int)
+            \\(assert (and (> a 0) (<= a 5)))
+            \\(minimize (exp a))
+            \\(check-sat)
+            \\(get-objectives)
+        );
+        defer allocator.free(out_int_opt);
+        try testing.expectEqualStrings("unknown\n(objectives\n  (trans-obj!0 unknown)\n)\n", out_int_opt);
+
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib("(declare-const a Int) (assert (and (> a 0) (<= a 5)))");
+        var d_opt = try s.optimizeTranscendental("(exp a)", .minimize, null, null);
+        defer d_opt.deinit(allocator);
+        try testing.expectEqual(root.OptStatus.unknown, d_opt.status);
+        try testing.expect(!d_opt.feasible);
+        try testing.expectError(error.UnsupportedTerm, s.checkTranscendentalBound("a", 0.0, 10.0, null, null));
+    }
+
+    // 5. `OMT_TRANS` `(get-model)` and `(get-value)` map witness values by symbol name even with auxiliary `trans_defs` and unreferenced `Int` vars:
+    {
+        var runner = try smtlib.SmtLibRunner.init(allocator);
+        defer runner.deinit();
+        const out_model = try runner.execToString(
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-models true)
+            \\(declare-const a Int)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (and (>= x 1.0) (<= x 2.0)))
+            \\(assert (and (>= y 10.0) (<= y 11.0)))
+            \\(assert (>= (exp x) 1.0))
+            \\(minimize (+ x y))
+            \\(check-sat)
+            \\(get-model)
+            \\(get-value (x y))
+        );
+        defer allocator.free(out_model);
+        try testing.expect(std.mem.startsWith(u8, out_model, "sat\n"));
+        const nm = runner.last_nra_model.?;
+        const x_var = runner.fun_list.items[runner.funs.get("x").?].const_real_var.?;
+        const y_var = runner.fun_list.items[runner.funs.get("y").?].const_real_var.?;
+        try testing.expect(nm[x_var] >= 1.0 and nm[x_var] <= 1.001);
+        try testing.expect(nm[y_var] >= 10.0 and nm[y_var] <= 10.001);
+        try testing.expect(std.mem.indexOf(u8, out_model, "(define-fun x () Real (/ 2251800672678707.0 2251799813685248.0))") != null);
+        try testing.expect(std.mem.indexOf(u8, out_model, "(define-fun y () Real (/ 5629499748961485.0 562949953421312.0))") != null);
+        try testing.expect(std.mem.indexOf(u8, out_model, "((x (/ 2251800672678707.0 2251799813685248.0))") != null);
+        try testing.expect(std.mem.indexOf(u8, out_model, "(y (/ 5629499748961485.0 562949953421312.0))") != null);
+    }
+
+    // 6. Multi-objective `OMT_TRANS` fails closed to `unknown` on conflicting objectives (and `unsat` when constraints are infeasible):
+    {
+        const out_multi = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const x Real)
+            \\(assert (and (>= x 0.0) (<= x 2.0)))
+            \\(minimize x)
+            \\(minimize (- x))
+            \\(check-sat)
+            \\(get-objectives)
+        );
+        defer allocator.free(out_multi);
+        try testing.expectEqualStrings("unknown\n(objectives\n  (trans-obj!0 unknown)\n  (trans-obj!1 unknown)\n)\n", out_multi);
+    }
+}
+
+test "v1.7 rework-v3: div-zero crash guard, let-bound partial cancellation, partial-box encloseBound, 20-var Int fallback, get-value/model precision, and HORN declare-const fail-closed" {
+    const allocator = testing.allocator;
+
+    // 1. Blocker 1: `(/ x (- x x))` constant division by zero returns `unsat` without integer overflow panic or OOB write:
+    {
+        const out_div0 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (<= (- 1.0) x))
+            \\(assert (<= x 1.0))
+            \\(assert (= (/ x (- x x)) 0.0))
+            \\(check-sat)
+        );
+        defer allocator.free(out_div0);
+        try testing.expectEqualStrings("unsat\n", out_div0);
+    }
+
+    // 2. Blocker 2: `let`-bound partial terms `(log x)`, `(/ 1.0 x)`, `(sqrt x)` that cancel algebraically (`(- y y)` / `(= y y)`) still enforce domain definedness (plus `push`/`pop` scoping):
+    {
+        const out_let1 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (and (>= x (- 2.0)) (<= x (- 1.0))))
+            \\(assert (let ((y (log x))) (= (- y y) 0.0)))
+            \\(check-sat)
+        );
+        defer allocator.free(out_let1);
+        try testing.expectEqualStrings("unsat\n", out_let1);
+
+        const out_let2 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (and (>= x (- 2.0)) (<= x (- 1.0))))
+            \\(assert (let ((y (log x))) (= y y)))
+            \\(check-sat)
+        );
+        defer allocator.free(out_let2);
+        try testing.expectEqualStrings("unsat\n", out_let2);
+
+        const out_let3 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (= x 0.0))
+            \\(assert (let ((y (/ 1.0 x))) (= (- y y) 0.0)))
+            \\(check-sat)
+        );
+        defer allocator.free(out_let3);
+        try testing.expectEqualStrings("unsat\n", out_let3);
+
+        const out_let_scope = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (= x (- 1.0)))
+            \\(assert (>= (exp x) 0.0))
+            \\(push 1)
+            \\(assert (let ((y (log x))) (= (- y y) 0.0)))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat)
+        );
+        defer allocator.free(out_let_scope);
+        try testing.expectEqualStrings("unsat\nsat\n", out_let_scope);
+    }
+
+    // 3. Blocker 3: `verifyAndEncloseBound` / `checkTranscendentalBound` returns `proved = false` on partially-undefined expressions over feasible boxes:
+    {
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib("(declare-const x Real) (assert (and (>= x (- 1.0)) (<= x 1.0)))");
+        for ([_]struct { expr: []const u8, lo: f64, hi: f64 }{
+            .{ .expr = "(sqrt x)", .lo = 0.0, .hi = 1.0 },
+            .{ .expr = "(* 0.0 (log x))", .lo = 0.0, .hi = 0.0 },
+            .{ .expr = "(* 0.0 (/ 1.0 x))", .lo = 0.0, .hi = 0.0 },
+            .{ .expr = "(tanh (/ 1.0 x))", .lo = -1.0, .hi = 1.0 },
+            .{ .expr = "(sigmoid (/ 1.0 x))", .lo = 0.0, .hi = 1.0 },
+            .{ .expr = "(/ (+ 1.0 (sqrt x)) (+ 1.0 (sqrt x)))", .lo = 1.0, .hi = 1.0 },
+        }) |tc| {
+            const br = try s.checkTranscendentalBound(tc.expr, tc.lo, tc.hi, null, null);
+            try testing.expect(!br.proved);
+        }
+    }
+
+    // 4. Blocker 4: `Int` + `>16` Real vars with `x0 = 200000.0` or `0 < x0 < 1e-5` does NOT falsely return `unsat` / `proved = true`:
+    {
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib(
+            \\(declare-const k Int)
+            \\(declare-const x0 Real) (declare-const x1 Real) (declare-const x2 Real) (declare-const x3 Real)
+            \\(declare-const x4 Real) (declare-const x5 Real) (declare-const x6 Real) (declare-const x7 Real)
+            \\(declare-const x8 Real) (declare-const x9 Real) (declare-const x10 Real) (declare-const x11 Real)
+            \\(declare-const x12 Real) (declare-const x13 Real) (declare-const x14 Real) (declare-const x15 Real)
+            \\(declare-const x16 Real) (declare-const x17 Real)
+            \\(assert (= k 1))
+            \\(assert (= x0 200000.0))
+        );
+        var opt_res = try s.optimizeTranscendental("(exp x0)", .minimize, null, null);
+        defer opt_res.deinit(allocator);
+        try testing.expectEqual(root.OptStatus.unknown, opt_res.status);
+        try testing.expectError(error.UnsupportedTerm, s.checkTranscendentalBound("x0", 0.0, 1.0, null, null));
+    }
+
+    // 5. Blocker 5: `(get-value)` evaluates compound affine products accurately and `(get-model)` preserves full precision on tight strict intervals:
+    {
+        const out_gv = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (and (>= x 1.0) (<= x 2.0)))
+            \\(minimize (exp x))
+            \\(check-sat)
+            \\(get-value ((* (+ x 1.0) (+ x 2.0))))
+        );
+        defer allocator.free(out_gv);
+        try testing.expectEqualStrings("sat\n(((* (+ x 1.0) (+ x 2.0)) 6.00000000))\n", out_gv);
+
+        const out_tight = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (> x 0.0))
+            \\(assert (< x 0.0000000001))
+            \\(minimize x)
+            \\(check-sat)
+            \\(get-model)
+        );
+        defer allocator.free(out_tight);
+        try testing.expect(std.mem.indexOf(u8, out_tight, "(/ 7737125245533627.0 154742504910672534362390528.0)") != null);
+    }
+
+    // 6. Blocker 6 & Secondary Item 7: Mixed `declare-const` + `declare-rel` in `HORN` fails closed, and CHC `ite` width mismatch / duplicate `forall` binders fail closed:
+    {
+        try testing.expectError(error.UnsupportedCommand, smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic HORN)
+            \\(declare-const g Int)
+            \\(assert (= g 5))
+            \\(declare-rel P (Int))
+            \\(declare-var x Int)
+            \\(rule (=> (= x g) (P x)))
+            \\(query (and (P x) (distinct x 5)))
+        ));
+        var cs1 = chc.ChcSolver.init(allocator);
+        defer cs1.deinit();
+        try testing.expectError(error.TypeMismatch, cs1.parseSmtLib(
+            \\(set-logic HORN)
+            \\(assert (forall ((b Bool)) (=> (= #b01 (ite b #b01 #b001)) false)))
+            \\(check-sat)
+        ));
+        var cs2 = chc.ChcSolver.init(allocator);
+        defer cs2.deinit();
+        try testing.expectError(error.ParseError, cs2.parseSmtLib(
+            \\(set-logic HORN)
+            \\(assert (forall ((x Int) (x Bool)) (=> x false)))
+            \\(check-sat)
+        ));
+    }
+}
+
+test "v1.7 rework-v4: guarded partial terms, QF_NRA_TRANS push/pop & check-sat-assuming, exact binary64 dyadic formatting, HORN fail-closed, Int NLSAT guard, and CHC array ite sort check" {
+    const allocator = testing.allocator;
+
+    // 1. V3-BLOCKER 1: Guarded / disjunctive partial terms (`=>`, `or`, `ite`, `OMT_TRANS` `or`+`let`) return `sat` / `proved = false`:
+    {
+        for ([_][]const u8{
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (=> (not (= x 0.0)) (= (* x (/ 1.0 x)) 1.0)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (or (= x 1.0) (= (/ x (- x x)) 0.0)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (=> (> x 0.0) (> (log x) (- 10.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (ite (> x 0.0) (= (log x) 0.0) (= x (- 1.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (or true (= (log x) 0.0)))\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (or (= x (- 1.0)) (let ((y (log x))) (= y 0.0))))\n(minimize x)\n(check-sat)\n",
+        }) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n", out);
+        }
+
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib("(declare-const x Real) (assert (= x (- 1.0))) (assert (or (= x (- 1.0)) (let ((y (log x))) (= y 0.0))))");
+        const br = try s.checkTranscendentalBound("x", 0.0, 1.0, null, null);
+        try testing.expect(!br.proved);
+    }
+
+    // 2. V3-BLOCKER 2: `QF_NRA_TRANS` `push`/`pop` restores `trans_defs`/`div_defs`/`nra_atoms`, and `check-sat-assuming` enforces assumption-scoped partial defs:
+    {
+        const out_pp_log = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (= x (- 1.0)))
+            \\(push 1)
+            \\(assert (= (log x) 0.0))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat)
+        );
+        defer allocator.free(out_pp_log);
+        try testing.expectEqualStrings("unsat\nsat\n", out_pp_log);
+
+        const out_pp_div = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (= x 0.0))
+            \\(push 1)
+            \\(assert (= (/ 1.0 x) 1.0))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat)
+        );
+        defer allocator.free(out_pp_div);
+        try testing.expectEqualStrings("unsat\nsat\n", out_pp_div);
+
+        const out_assump = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (and (>= x (- 2.0)) (<= x (- 1.0))))
+            \\(check-sat-assuming ((let ((y (log x))) (= (- y y) 0.0))))
+            \\(check-sat)
+        );
+        defer allocator.free(out_assump);
+        try testing.expectEqualStrings("unsat\nsat\n", out_assump);
+    }
+
+    // 3. V3-BLOCKER 3: `writeFormattedReal` emits exact binary64 dyadic rationals with zero `e` scientific notation and zero precision loss:
+    {
+        const out_sci = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (= x 1.0))
+            \\(minimize x)
+            \\(check-sat)
+            \\(get-value ((exp (- 100.0)) (exp (- 700.0)) (exp (- 744.4400719213812)) (exp 100.0)))
+        );
+        defer allocator.free(out_sci);
+        try testing.expect(std.mem.startsWith(u8, out_sci, "sat\n"));
+        // Strip the echoed `(exp ...)` input variable names when checking that no `e` exponent appears in formatted numeric values:
+        try testing.expect(std.mem.indexOf(u8, out_sci, "e-") == null and std.mem.indexOf(u8, out_sci, "e+") == null);
+
+        const out_1e20 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (> x 0.00000000000000000001))
+            \\(assert (< x 0.000000000000000000010000001))
+            \\(minimize x)
+            \\(check-sat)
+            \\(get-value (x))
+        );
+        defer allocator.free(out_1e20);
+        try testing.expect(std.mem.indexOf(u8, out_1e20, "(/ 3323070155615789.0 332306998946228968225951765070086144.0)") != null);
+    }
+
+    // 4. V3-BLOCKER 4: `HORN` mode rejects `define-fun`, `push`/`pop`, `declare-sort`, etc. with `error.UnsupportedCommand`:
+    {
+        try testing.expectError(error.UnsupportedCommand, smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic HORN)
+            \\(declare-rel P (Int))
+            \\(define-fun bad () Bool false)
+            \\(assert bad)
+            \\(check-sat)
+        ));
+        try testing.expectError(error.UnsupportedCommand, smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic HORN)
+            \\(declare-rel P (Int))
+            \\(declare-var x Int)
+            \\(rule (P 0))
+            \\(push 1)
+            \\(query (P x))
+        ));
+    }
+
+    // 5. V3-BLOCKER 5: `Int` fallback never trusts heuristic float `NlsatSolver` `.unsat`:
+    {
+        const out_int1 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const k Int)
+            \\(declare-const x Real)
+            \\(assert (= k 1))
+            \\(assert (> x 0.0))
+            \\(assert (< x 0.000000000001))
+            \\(minimize x)
+            \\(check-sat)
+        );
+        defer allocator.free(out_int1);
+        try testing.expectEqualStrings("unknown\n", out_int1);
+
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib("(declare-const k Int) (declare-const x Real) (assert (= k 1)) (assert (> x 0.0)) (assert (< x 0.000000000001))");
+        try testing.expectError(error.UnsupportedTerm, s.checkTranscendentalBound("x", 10.0, 20.0, null, null));
+    }
+
+    // 6. Secondary Item 6: CHC array `ite` sort mismatch rejected with `error.TypeMismatch`:
+    {
+        var cs = chc.ChcSolver.init(allocator);
+        defer cs.deinit();
+        try testing.expectError(error.TypeMismatch, cs.parseSmtLib(
+            \\(set-logic HORN)
+            \\(assert (forall ((b Bool) (a1 (Array (_ BitVec 2) (_ BitVec 4))) (a2 (Array (_ BitVec 2) (_ BitVec 8)))) (=> (= #x0 (select (ite b a1 a2) #b00)) false)))
+            \\(check-sat)
+        ));
+    }
+}
+
+test "v1.7 rework-v5: lexical def_lit partial-term soundness, check-sat-assuming backtracking, certified NRA UNSAT, pre-HORN fail-closed, exact dyadic formatting & CLI" {
+    const allocator = testing.allocator;
+
+    // 1. V4-Blocker 1: Commuted `or`, real-valued `ite` in `=`/arithmetic, `not`/`=`/`distinct`/`xor`, nested partial terms, and `OMT_TRANS` `let ... true`:
+    {
+        for ([_][]const u8{
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (or (= (log x) 0.0) (= x (- 1.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (or (= (/ x (- x x)) 0.0) (= x 1.0)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (or (= (log x) 0.0) (= (sqrt x) 0.0)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (ite (= x 0.0) 0.0 (/ 1.0 x)) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (ite (> x 0.0) (log x) 0.0) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x (- 1.0)))\n(assert (= y 0.0))\n(assert (= (+ 1.0 (ite (> x 0.0) (ite (not (= y 0.0)) (/ 1.0 y) (log x)) 2.0)) 3.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const b Bool)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (ite b (log x) 0.0) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (and (> x 0.0) (= (log x) 0.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= true (or (= x (- 1.0)) (= (log x) 0.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (distinct false (=> (> x 0.0) (> (log x) (- 10.0)))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (xor (= x (- 1.0)) (= (log x) 0.0)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (xor (= (log x) 0.0) (= x (- 1.0))))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.5))\n(assert (or (= (log (log x)) 0.0) (= x 0.5)))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (or (= (/ 1.0 (log x)) 0.0) (= x 1.0)))\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (= (log x) 0.0)))\n(minimize x)\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (<= (- 2.0) x))\n(assert (<= x (- 1.0)))\n(assert (or true (let ((y (log x))) true)))\n(minimize x)\n(check-sat)\n",
+        }) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n", out);
+        }
+
+        // Active undefined branches & `OMT_TRANS` `(or false (let ((y (log x))) true))` MUST return `unsat`!
+        for ([_][]const u8{
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (ite (< x 0.0) (log x) 0.0) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (ite (< x 0.0) (let ((y (log x))) (- y y)) 0.0) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.5))\n(assert (= (log (log x)) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (/ 1.0 (log x)) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (xor (= (log x) 0.0) (= x 1.0)))\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (<= (- 2.0) x))\n(assert (<= x (- 1.0)))\n(assert (or false (let ((y (log x))) true)))\n(minimize x)\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (<= (- 2.0) x))\n(assert (<= x (- 1.0)))\n(assert (or (let ((y (log x))) true) false))\n(minimize x)\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (<= (- 2.0) x))\n(assert (<= x (- 1.0)))\n(assert (or false (let ((y (log x))) (or true false))))\n(minimize x)\n(check-sat)\n",
+            "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (not (= (log x) 0.0)))\n(minimize x)\n(check-sat)\n",
+        }) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+    }
+
+    // 2. V4-Blocker 2: `check-sat-assuming` backtracks cleanly across ALL disjuncts (total `exp` and partial `log`/`/`):
+    {
+        const out_exp = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (or (= x 1.0) (= x 0.0)))
+            \\(check-sat-assuming ((= (exp x) 1.0)))
+        );
+        defer allocator.free(out_exp);
+        try testing.expectEqualStrings("sat\n", out_exp);
+
+        const out_log = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (or (= x (- 1.0)) (= x 1.0)))
+            \\(check-sat-assuming ((= (log x) 0.0)))
+        );
+        defer allocator.free(out_log);
+        try testing.expectEqualStrings("sat\n", out_log);
+
+        const out_multi = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const x Real)
+            \\(assert (or (= x (- 2.0)) (= x (- 1.0)) (= x 0.0) (= x 1.0)))
+            \\(check-sat-assuming ((= (log x) 0.0)))
+            \\(check-sat-assuming ((= (exp x) 1.0)))
+            \\(check-sat-assuming ((= (log x) 0.0) (= x (- 1.0))))
+            \\(check-sat)
+        );
+        defer allocator.free(out_multi);
+        try testing.expectEqualStrings("sat\nsat\nunsat\nsat\n", out_multi);
+    }
+
+    // 3. V4-Blocker 3: Repeated `(check-sat)` NEVER flips `unknown -> unsat`, and `QF_NRA_TRANS` / `QF_NRA` never falsely refutes `0 < x < 1e-12` or `1e40`:
+    {
+        const out_5a = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const k Int)
+            \\(declare-const x Real)
+            \\(assert (= k 1))
+            \\(assert (> x 0.0))
+            \\(assert (< x 0.000000000001))
+            \\(minimize (exp x))
+            \\(check-sat)
+            \\(check-sat)
+        );
+        defer allocator.free(out_5a);
+        try testing.expectEqualStrings("unknown\nunknown\n", out_5a);
+
+        const out_5b = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic OMT_TRANS)
+            \\(declare-const k Int)
+            \\(declare-const x Real)
+            \\(assert (= k 1))
+            \\(assert (= x 10000000000000000000000000000000000000000.0))
+            \\(minimize (exp x))
+            \\(check-sat)
+            \\(check-sat)
+        );
+        defer allocator.free(out_5b);
+        try testing.expectEqualStrings("unknown\nunknown\n", out_5b);
+
+        const out_5c = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA_TRANS)
+            \\(declare-const k Int)
+            \\(declare-const x Real)
+            \\(assert (= k 1))
+            \\(assert (> x 0.0))
+            \\(assert (< x 0.000000000001))
+            \\(check-sat)
+        );
+        defer allocator.free(out_5c);
+        try testing.expectEqualStrings("sat\n", out_5c);
+
+        const out_qfnra = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(assert (> x 0.0))
+            \\(assert (< x 0.000000000001))
+            \\(check-sat)
+            \\(check-sat)
+        );
+        defer allocator.free(out_qfnra);
+        try testing.expectEqualStrings("sat\nsat\n", out_qfnra);
+    }
+
+    // 4. V4-Blocker 4: Pre-`set-logic HORN` fail-closed (`push`/`pop`/`assert-soft`/`minimize`/`declare-sort`/`define-fun`/`assert`) AND exact dyadic formatting:
+    {
+        for ([_][]const u8{
+            "(push 1)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(push 1)\n(pop 1)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(assert-soft true)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(declare-const x Int)\n(minimize x)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(declare-sort S 0)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(define-fun f () Int 5)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(assert false)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+            "(push 1)\n(declare-rel P (Int))\n(query (P 0))\n",
+        }) |bad_horn| {
+            try testing.expectError(error.UnsupportedCommand, smtlib.SmtLibRunner.runToString(allocator, bad_horn));
+        }
+
+        // Exact `writeFormattedReal` (no inexact `buf17`!) and outward `writeOutwardObjectiveReal`:
+        const W = struct {
+            a: Allocator,
+            l: *std.ArrayList(u8),
+            pub fn writeAll(self: *@This(), s: []const u8) Allocator.Error!void {
+                try self.l.appendSlice(self.a, s);
+            }
+            pub fn print(self: *@This(), comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+                const tmp = try std.fmt.allocPrint(self.a, fmt, args);
+                defer self.a.free(tmp);
+                try self.l.appendSlice(self.a, tmp);
+            }
+        };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        var w: W = .{ .a = allocator, .l = &buf };
+
+        // `1.0 + 2^-52` MUST emit exact dyadic `(/ 4503599627370497.0 4503599627370496.0)`, NEVER truncated `1.00000000000000022`!
+        try smtlib.SmtLibRunner.writeFormattedReal(&w, 1.0 + @as(f64, 0x1p-52));
+        try testing.expectEqualStrings("(/ 4503599627370497.0 4503599627370496.0)", buf.items);
+
+        // `0x414d19ef5ebdc786` (`exp2 = -30 < -8`) MUST emit exact dyadic with zero `'e'`!
+        buf.clearRetainingCapacity();
+        try smtlib.SmtLibRunner.writeFormattedReal(&w, @bitCast(@as(u64, 0x414d19ef5ebdc786)));
+        try testing.expect(std.mem.startsWith(u8, buf.items, "(/ ") and std.mem.indexOfAny(u8, buf.items, "eE") == null);
+
+        // Tiny `0.000010000000000006` in `writeOutwardObjectiveReal`: `{d:.17}` would round UP past `val` for lower bound -> falls back to exact dyadic!
+        buf.clearRetainingCapacity();
+        try smtlib.SmtLibRunner.writeOutwardObjectiveReal(&w, 0.000010000000000006, false);
+        try testing.expect(std.mem.startsWith(u8, buf.items, "(/ ") and std.mem.indexOfAny(u8, buf.items, "eE") == null);
+
+        // `floatMax` in `writeOutwardObjectiveReal` stays finite exact integer with zero `'e'`!
+        buf.clearRetainingCapacity();
+        try smtlib.SmtLibRunner.writeOutwardObjectiveReal(&w, std.math.floatMax(f64), true);
+        try testing.expect(std.mem.endsWith(u8, buf.items, ".0") and std.mem.indexOfAny(u8, buf.items, "eE") == null);
+    }
+
+    // 5. End-to-end CLI subprocess verification on Blocker 1..4 probes:
+    {
+        try ensureTestScratchDir();
+        const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
+            .{
+                .path = ".zig-cache/v5_cli_b1.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (or (= (log x) 0.0) (= x (- 1.0))))\n(assert (= (ite (> x 0.0) (log x) 0.0) 0.0))\n(assert (xor (= x (- 1.0)) (= (log x) 0.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .path = ".zig-cache/v5_cli_b2.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (or (= x 1.0) (= x 0.0)))\n(check-sat-assuming ((= (exp x) 1.0)))\n",
+                .exp = "sat\n",
+            },
+            .{
+                .path = ".zig-cache/v5_cli_b3.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= k 1))\n(assert (> x 0.0))\n(assert (< x 0.000000000001))\n(minimize (exp x))\n(check-sat)\n(check-sat)\n",
+                .exp = "unknown\nunknown\n",
+            },
+            .{
+                .path = ".zig-cache/v5_cli_b4.smt2",
+                .body = "(push 1)\n(set-logic HORN)\n(declare-fun P (Int) Bool)\n(assert (P 0))\n(check-sat)\n",
+                .exp = "(error \"UnsupportedCommand\")\n",
+            },
+        };
+        for (cli_cases) |cc| {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cc.path, .data = cc.body });
+            defer std.Io.Dir.cwd().deleteFile(testing.io, cc.path) catch {};
+            const rv = try std.process.run(allocator, testing.io, .{
+                .argv = &.{ "./zig-out/bin/lemma", cc.path },
+            });
+            defer allocator.free(rv.stdout);
+            defer allocator.free(rv.stderr);
+            if (std.mem.startsWith(u8, cc.exp, "(error")) {
+                try testing.expect(std.mem.indexOf(u8, rv.stdout, cc.exp) != null or std.mem.indexOf(u8, rv.stderr, cc.exp) != null);
+            } else {
+                try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+                try testing.expectEqualStrings(cc.exp, rv.stdout);
+            }
+        }
+    }
+
+    // 6. Exhaustive OOM safety (`checkAllAllocationFailures`) on v5 `def_lit` + `check-sat-assuming` backtracking + `OMT_TRANS` `let ... true`:
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const o1 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA_TRANS)
+                \\(declare-const x Real)
+                \\(assert (= x 0.0))
+                \\(assert (or (= (/ x (- x x)) 0.0) (= x 0.0)))
+                \\(assert (= (ite (= x 0.0) 0.0 (/ 1.0 x)) 0.0))
+                \\(assert (= (ite (> x 0.0) (log x) 0.0) 0.0))
+                \\(check-sat)
+            );
+            defer alloc.free(o1);
+            try testing.expectEqualStrings("sat\n", o1);
+
+            const o2 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA_TRANS)
+                \\(declare-const x Real)
+                \\(assert (or (= x 1.0) (= x 0.0)))
+                \\(check-sat-assuming ((= (exp x) 1.0)))
+            );
+            defer alloc.free(o2);
+            try testing.expectEqualStrings("sat\n", o2);
+
+            const o3 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic OMT_TRANS)
+                \\(declare-const x Real)
+                \\(assert (<= (- 2.0) x))
+                \\(assert (<= x (- 1.0)))
+                \\(assert (or false (let ((y (log x))) true)))
+                \\(minimize x)
+                \\(check-sat)
+            );
+            defer alloc.free(o3);
+            try testing.expectEqualStrings("unsat\n", o3);
+        }
+    }.run, .{});
+}
+
+test "v1.7.0 rework-v6: V5-Blockers 1..5 soundness regressions + exhaustive OOM" {
+    const allocator = testing.allocator;
+
+    // 1. V5-Blocker 1: `def_lit` preserved across ALL `EvalVal` variants (`Int`, `to_real`, `BV`, `FP`, `Array`, `String`, `UF`, `ite`, `define-fun`):
+    {
+        const b1_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (let ((y (log x))) 0) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (= (let ((y (log x))) 0) 0.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (to_real (let ((y (log x))) 0)) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const k Int)\n(assert (= x (- 1.0)))\n(assert (= (let ((y (log x))) k) k))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const k Int)\n(assert (= x (- 1.0)))\n(assert (not (= (let ((y (log x))) k) k)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (distinct (let ((y (log x))) 0) 0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (let ((y (log x))) 0) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (let ((y (log x))) #x00) #x00))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (= (let ((y (log x))) #x00) #x00)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (bvult (bvadd (let ((y (log x))) #x01) #x01) #x05))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int 0)\n(assert (= x (- 1.0)))\n(assert (= (f (log x)) 0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int 0)\n(assert (= x (- 1.0)))\n(assert (not (= (f (log x)) 0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int 0)\n(assert (= x (- 1.0)))\n(assert (= (f (log x)) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(define-fun p ((k Int)) Bool true)\n(assert (= x (- 1.0)))\n(assert (p (let ((y (log x))) 0)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(define-fun p ((k Int)) Bool true)\n(assert (= x (- 1.0)))\n(assert (not (p (let ((y (log x))) 0))))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (+ (let ((y (log x))) 1) 2) 3))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (< (let ((y (log x))) 0) 1))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (div (let ((y (log x))) 4) 2) 2))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert ((_ divisible 2) (let ((y (log x))) 4)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (abs (let ((y (log x))) (- 2))) 2))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const z Real)\n(assert (= x (- 1.0)))\n(assert (= z 0.0))\n(assert (= (ite (= z 1.0) (let ((y (log x))) 0) 1) 1))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const z Real)\n(assert (= x (- 1.0)))\n(assert (= z 1.0))\n(assert (= (ite (= z 1.0) (let ((y (log x))) 0) 1) 0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(declare-const a (Array Int Int))\n(assert (= x (- 1.0)))\n(assert (= (select (store a (let ((y (log x))) 0) 7) 0) 7))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (str.len (let ((y (log x))) \"ab\")) 2))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-sort U 0)\n(declare-const x Real)\n(declare-const u U)\n(declare-fun g (U) U)\n(assert (= x (- 1.0)))\n(assert (= (g (let ((y (log x))) u)) (g u)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(declare-const a Float32)\n(assert (= x (- 1.0)))\n(assert (= (let ((y (log x))) a) a))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(declare-const a Float32)\n(assert (= x (- 1.0)))\n(assert (not (= (let ((y (log x))) a) a)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(define-fun k () Int (let ((y (/ 1.0 0.0))) 0))\n(assert (= k 0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b1_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 2. V5-Blocker 2: `OMT_TRANS` & `checkTranscendentalBound` preserve unused partial `define-fun` arguments:
+    {
+        const b2_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Real 0.0)\n(assert (= x (- 1.0)))\n(assert (= (f (log x)) 0.0))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Real 0.0)\n(assert (= x (- 1.0)))\n(assert (not (= (f (log x)) 0.0)))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Real 0.0)\n(assert (= x 1.0))\n(assert (= (f (log x)) 0.0))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun p ((y Real)) Bool true)\n(assert (= x (- 1.0)))\n(assert (p (log x)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun p ((y Real)) Bool true)\n(assert (= x (- 1.0)))\n(assert (not (p (log x))))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun p ((y Real)) Bool true)\n(assert (= x (- 1.0)))\n(assert (or false (p (log x))))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // V7-Blocker 1: satisfiable assertion `{x = -1.0}` with undefined objective `(f (log x))`
+                // must return `unknown` (matching `(minimize (log x))`), NEVER false `unsat`!
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Real 0.0)\n(assert (= x (- 1.0)))\n(minimize (f (log x)))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int 0)\n(assert (= x (- 1.0)))\n(assert (= (f (log x)) 0.0))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b2_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+
+        // Repro 2b on `Solver.checkTranscendentalBound`: `(not (= (f (log x)) 0.0))` with `x = -1.0` MUST NOT falsely prove `x in [0, 1]`!
+        var s = try root.Solver.init(allocator);
+        defer s.deinit();
+        try s.assertSmtlib(
+            \\(declare-const x Real)
+            \\(define-fun f ((y Real)) Real 0.0)
+            \\(assert (= x (- 1.0)))
+            \\(assert (not (= (f (log x)) 0.0)))
+        );
+        const br = try s.checkTranscendentalBound("x", 0.0, 1.0, null, null);
+        try testing.expect(!br.proved);
+        try testing.expect(!br.enclosure.empty);
+
+        // Positive `(= (f (log x)) 0.0)` with `x = -1.0` IS genuinely infeasible:
+        var s_pos = try root.Solver.init(allocator);
+        defer s_pos.deinit();
+        try s_pos.assertSmtlib(
+            \\(declare-const x Real)
+            \\(define-fun f ((y Real)) Real 0.0)
+            \\(assert (= x (- 1.0)))
+            \\(assert (= (f (log x)) 0.0))
+        );
+        const br_pos = try s_pos.checkTranscendentalBound("x", 0.0, 1.0, null, null);
+        try testing.expect(br_pos.proved);
+        try testing.expect(br_pos.enclosure.empty);
+    }
+
+    // 3. V5-Blocker 3: Cancelled nonzero denominator `< 1e-15` (`1e-20`) is SAT; exact `0.0` cancelled denominator stays UNSAT:
+    {
+        const b3_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (/ 1.0 (- (+ x 0.00000000000000000001) x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (< (/ 1.0 (- x (+ x 0.00000000000000000001))) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (/ x (- (+ x 0.00000000000000000001) x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 2.0))\n(assert (= y 3.0))\n(assert (> (/ 1.0 (- (+ (* x y) 0.00000000000000000001) (* x y))) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (/ 1.0 (- x x)) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (not (= (/ 1.0 (- x x)) 0.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (b3_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 4. V5-Blocker 4: `check-sat-assuming` deactivates `guard_lit` cleanly on follow-up `(check-sat)` and across `push`/`pop`:
+    {
+        const b4_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
+                .exp = "unknown\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
+                .exp = "unknown\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (/ 1.0 x) 1.0)))\n(check-sat)\n",
+                .exp = "unsat\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(push 1)\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n(pop 1)\n(check-sat)\n",
+                .exp = "unknown\nsat\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(push 1)\n(check-sat-assuming ((= y 7.0)))\n(pop 1)\n(assert (= y 3.0))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 1.0))\n(check-sat-assuming ((= y 5.0)))\n(get-value (y))\n(check-sat-assuming ((= y 9.0)))\n(get-value (y))\n(check-sat)\n",
+                .exp = "sat\n((y 5.00000000))\nsat\n((y 9.00000000))\nsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (>= x 0.0))\n(minimize x)\n(check-sat-assuming ((= x (- 1.0))))\n(check-sat)\n",
+                .exp = "unsat\nsat\n",
+            },
+        };
+        for (b4_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 5. V5-Blocker 5: Strict SMT-LIB2 lexical scoping for parallel `let` and `define-fun` in both `QF_NRA_TRANS` and `OMT_TRANS`:
+    {
+        const b5_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y x)) (let ((b (= y 1.0)) (y 2.0)) b)))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y x)) (let ((b (= y 2.0)) (y 2.0)) b)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (or false (let ((y x)) (let ((b (= y 1.0)) (y 2.0)) b))))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (or false (let ((y x)) (let ((b (= y 2.0)) (y 2.0)) b))))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (not (let ((y x)) (let ((b (= y 2.0)) (y 2.0)) b))))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y x)) (let ((b1 (= y 1.0)) (y 2.0)) (let ((b2 (= y 2.0)) (y 3.0)) (and b1 b2 (= y 3.0))))))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((b (= x 1.0))) (let ((c b) (b (= x 2.0))) c)))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun f ((u Real)) Real (+ u a))\n(assert (let ((a 10.0)) (= (f 0.0) 1.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun f ((u Real)) Real (+ u a))\n(assert (let ((a 10.0)) (= (f 0.0) 10.0)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun f ((u Real)) Real (+ u a))\n(assert (let ((a 10.0)) (= (f 0.0) 1.0)))\n(minimize a)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun f ((u Real)) Real (+ u a))\n(assert (let ((a 10.0)) (= (f 0.0) 10.0)))\n(minimize a)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun g () Real a)\n(assert (let ((a 10.0)) (= g 1.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun g () Real a)\n(assert (let ((a 10.0)) (= g 1.0)))\n(minimize a)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun p () Bool (= a 1.0))\n(assert (let ((a 10.0)) p))\n(minimize a)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun g ((v Real)) Real (+ v a))\n(define-fun f ((a Real)) Real (g a))\n(assert (let ((a 100.0)) (= (f 5.0) 6.0)))\n(minimize a)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const a Real)\n(assert (= a 1.0))\n(define-fun g ((v Real)) Real (+ v a))\n(define-fun f ((a Real)) Real (g a))\n(assert (let ((a 100.0)) (= (f 5.0) 10.0)))\n(minimize a)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b5_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 6. End-to-end CLI subprocess verification on all 5 V5-Blocker headline reproducers:
+    {
+        try ensureTestScratchDir();
+        const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
+            .{
+                .path = ".zig-cache/v6_cli_b1.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (let ((y (log x))) 0) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .path = ".zig-cache/v6_cli_b2.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Real 0.0)\n(assert (= x (- 1.0)))\n(assert (= (f (log x)) 0.0))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .path = ".zig-cache/v6_cli_b3.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (/ 1.0 (- (+ x 0.00000000000000000001) x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .path = ".zig-cache/v6_cli_b4.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
+                .exp = "unknown\nsat\n",
+            },
+            .{
+                .path = ".zig-cache/v6_cli_b5.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y x)) (let ((b (= y 1.0)) (y 2.0)) b)))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (cli_cases) |cc| {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cc.path, .data = cc.body });
+            defer std.Io.Dir.cwd().deleteFile(testing.io, cc.path) catch {};
+            const rv = try std.process.run(allocator, testing.io, .{
+                .argv = &.{ "./zig-out/bin/lemma", cc.path },
+            });
+            defer allocator.free(rv.stdout);
+            defer allocator.free(rv.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+            try testing.expectEqualStrings(cc.exp, rv.stdout);
+        }
+    }
+
+    // 7. Exhaustive OOM safety (`checkAllAllocationFailures`) covering all 5 V5-Blocker fixes:
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const o1 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA_TRANS)
+                \\(declare-const x Real)
+                \\(assert (= x (- 1.0)))
+                \\(assert (= (let ((y (log x))) 0) 0.0))
+                \\(check-sat)
+            );
+            defer alloc.free(o1);
+            try testing.expectEqualStrings("unsat\n", o1);
+
+            const o2 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic OMT_TRANS)
+                \\(declare-const x Real)
+                \\(define-fun f ((y Real)) Real 0.0)
+                \\(assert (= x (- 1.0)))
+                \\(assert (= (f (log x)) 0.0))
+                \\(minimize x)
+                \\(check-sat)
+            );
+            defer alloc.free(o2);
+            try testing.expectEqualStrings("unsat\n", o2);
+
+            const o3 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA_TRANS)
+                \\(declare-const x Real)
+                \\(assert (= x 1.0))
+                \\(assert (> (/ 1.0 (- (+ x 0.00000000000000000001) x)) 0.0))
+                \\(check-sat)
+            );
+            defer alloc.free(o3);
+            try testing.expectEqualStrings("sat\n", o3);
+
+            const o4 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA_TRANS)
+                \\(declare-const x Real)
+                \\(declare-const y Real)
+                \\(assert (= x 0.0))
+                \\(check-sat-assuming ((= y 5.0)))
+                \\(check-sat)
+            );
+            defer alloc.free(o4);
+            try testing.expectEqualStrings("sat\nsat\n", o4);
+
+            const o5 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic OMT_TRANS)
+                \\(declare-const x Real)
+                \\(define-fun f ((u Real)) Real (+ u x))
+                \\(assert (= x 1.0))
+                \\(assert (let ((y x)) (let ((b (= y 1.0)) (y 2.0) (x 10.0)) (and b (= (f 0.0) 1.0)))))
+                \\(minimize x)
+                \\(check-sat)
+            );
+            defer alloc.free(o5);
+            try testing.expectEqualStrings("sat\n", o5);
+        }
+    }.run, .{});
+}
+
+test "v1.7.0 rework-v7: V6-Blockers 1..3 soundness & memory-safety regressions + exhaustive OOM" {
+    const allocator = testing.allocator;
+
+    // 1. V6-Blocker 1: `OMT_TRANS` & `checkTranscendentalBound` NEVER misclassify unsupported non-Bool `let` bindings as `.bool_s`:
+    {
+        const b1_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((y (ite (< x 0.0) (log x) 0.0))) true))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (let ((y (ite (< x 0.0) (log x) 0.0))) true)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int (div 5 2))\n(assert (= x (- 1.0)))\n(assert (let ((k (f (log x)))) true))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun f ((y Real)) Int (div 5 2))\n(assert (= x (- 1.0)))\n(assert (not (let ((k (f (log x)))) true)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((k (let ((y (log x))) #x00))) true))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (let ((k (let ((y (log x))) #x00))) true)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((b true)) (let ((k (let ((b (ite (< x 0.0) (log x) 0.0))) b))) true)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y 1.0)) (let ((y (= x 1.0))) (let ((z y)) z))))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (let ((y 1.0)) (let ((y (= x 2.0))) (let ((z y)) z))))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((b (= (log x) 0.0))) true))\n(minimize x)\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((b (= (log x) 0.0))) true))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((b (ite (< x 0.0) (= (log x) 0.0) true))) b))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b1_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+
+        // `Solver.checkTranscendentalBound` MUST fail closed (`error.UnsupportedTerm`, NEVER false `proved = true`!) on Repro 1B & 1C:
+        {
+            var s1 = try root.Solver.init(allocator);
+            defer s1.deinit();
+            try s1.assertSmtlib(
+                \\(declare-const x Real)
+                \\(assert (= x (- 1.0)))
+                \\(assert (not (let ((y (ite (< x 0.0) (log x) 0.0))) true)))
+            );
+            try testing.expectError(error.UnsupportedTerm, s1.checkTranscendentalBound("x", 0.0, 1.0, null, null));
+        }
+        {
+            var s2 = try root.Solver.init(allocator);
+            defer s2.deinit();
+            try s2.assertSmtlib(
+                \\(declare-const x Real)
+                \\(define-fun f ((y Real)) Int (div 5 2))
+                \\(assert (= x (- 1.0)))
+                \\(assert (not (let ((k (f (log x)))) true)))
+            );
+            try testing.expectError(error.UnsupportedTerm, s2.checkTranscendentalBound("x", 0.0, 1.0, null, null));
+        }
+    }
+
+    // 2. V6-Blocker 2: Binary64 underflow/overflow/rounding in `LinearReal` `*`, `/`, `+`, `-` and `QF_NRA` `NlsatSolver`/`NraSolver`:
+    {
+        const c_small = "0." ++ ("0" ** 199) ++ "1";
+        const c_big = "1" ++ ("0" ** 300) ++ ".0";
+        const c_200 = "1" ++ ("0" ** 200) ++ ".0";
+        const c_308 = "1" ++ ("0" ** 308) ++ ".0";
+        const c_1e20 = "0." ++ ("0" ** 19) ++ "1";
+
+        const b2_exact = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x " ++ c_big ++ "))\n(assert (> (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x " ++ c_big ++ "))\n(assert (> (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x " ++ c_big ++ "))\n(assert (> (/ (* " ++ c_small ++ " x) " ++ c_200 ++ ") 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (> (- (+ 1.0 " ++ c_1e20 ++ ") 1.0) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= (- (+ 1.0 " ++ c_1e20 ++ ") 1.0) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (/ x " ++ c_308 ++ ") 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (+ (* " ++ c_308 ++ " x) (* " ++ c_308 ++ " x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (* 0.00001 (* 0.00001 (* 0.00001 (* 0.00001 (* 0.00001 x))))) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b2_exact) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+
+        // Unsatisfiable underflow formulas MUST NEVER return false `sat`:
+        for ([_][]const u8{
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (/ (* " ++ c_small ++ " x) " ++ c_200 ++ ") 0.0))\n(check-sat)\n",
+        }) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expect(!std.mem.eql(u8, out, "sat\n"));
+        }
+
+        // True non-power-of-two identity `49 * (1/49) == 1` MUST NEVER return false `unsat`:
+        {
+            const out = try smtlib.SmtLibRunner.runToString(
+                allocator,
+                "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= (* 49.0 (/ 1.0 49.0)) 1.0))\n(check-sat)\n",
+            );
+            defer allocator.free(out);
+            try testing.expect(!std.mem.eql(u8, out, "unsat\n"));
+        }
+    }
+
+    // 3. V6-Blocker 3: `QeBuilderCtx.buildFormula` `"let"` error/OOM paths never double-free or leak:
+    {
+        const out_3a = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(assert (= x (- 1.0)))
+            \\(assert (exists ((k Int)) (let ((y (log x))) (= k 0))))
+            \\(check-sat)
+        );
+        defer allocator.free(out_3a);
+        try testing.expectEqualStrings("unsat\n", out_3a);
+
+        const out_3b = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(assert (= x (- 1.0)))
+            \\(assert (exists ((k Int)) (let ((a (+ k 1)) (y (log x))) (= a 1))))
+            \\(check-sat)
+        );
+        defer allocator.free(out_3b);
+        try testing.expectEqualStrings("unsat\n", out_3b);
+
+        const out_3c = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(assert (= x 1.0))
+            \\(assert (exists ((k Int)) (let ((a (+ k 1))) (= (log x) 0.0))))
+            \\(check-sat)
+        );
+        defer allocator.free(out_3c);
+        try testing.expectEqualStrings("sat\n", out_3c);
+
+        try testing.expectError(error.UnsupportedTerm, smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(assert (forall ((k Int)) (let ((a (+ k 1)) (b #x00)) (= a (+ k 1)))))
+            \\(check-sat)
+        ));
+    }
+
+    // 4. End-to-end CLI subprocess checks on all 3 V6-Blocker reproducers:
+    {
+        try ensureTestScratchDir();
+        const c_small = "0." ++ ("0" ** 199) ++ "1";
+        const c_big = "1" ++ ("0" ** 300) ++ ".0";
+        const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
+            .{
+                .path = ".zig-cache/v7_cli_b1a.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (let ((y (ite (< x 0.0) (log x) 0.0))) true))\n(minimize x)\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .path = ".zig-cache/v7_cli_b1b.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (not (let ((y (ite (< x 0.0) (log x) 0.0))) true)))\n(minimize x)\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .path = ".zig-cache/v7_cli_b2a.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x " ++ c_big ++ "))\n(assert (> (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .path = ".zig-cache/v7_cli_b2b.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .path = ".zig-cache/v7_cli_b3.smt2",
+                .body = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (exists ((k Int)) (let ((a (+ k 1)) (y (log x))) (= a 1))))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (cli_cases) |cc| {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cc.path, .data = cc.body });
+            defer std.Io.Dir.cwd().deleteFile(testing.io, cc.path) catch {};
+            const rv = try std.process.run(allocator, testing.io, .{
+                .argv = &.{ "./zig-out/bin/lemma", cc.path },
+            });
+            defer allocator.free(rv.stdout);
+            defer allocator.free(rv.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+            try testing.expectEqualStrings(cc.exp, rv.stdout);
+            try testing.expectEqualStrings("", rv.stderr);
+        }
+    }
+
+    // 5. Exhaustive OOM safety (`checkAllAllocationFailures`) covering all 3 V6-Blockers + `trySolveNraViaNlsat`:
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(alloc: Allocator) !void {
+            const c_small = "0." ++ ("0" ** 199) ++ "1";
+            const c_big = "1" ++ ("0" ** 300) ++ ".0";
+
+            const o1 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic OMT_TRANS)
+                \\(declare-const x Real)
+                \\(assert (= x (- 1.0)))
+                \\(assert (let ((y (ite (< x 0.0) (log x) 0.0))) true))
+                \\(minimize x)
+                \\(check-sat)
+            );
+            defer alloc.free(o1);
+            try testing.expectEqualStrings("unsat\n", o1);
+
+            const o2 = try smtlib.SmtLibRunner.runToString(
+                alloc,
+                "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x " ++ c_big ++ "))\n(assert (> (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
+            );
+            defer alloc.free(o2);
+            try testing.expectEqualStrings("sat\n", o2);
+
+            const o3 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic ALL)
+                \\(declare-const x Real)
+                \\(assert (= x (- 1.0)))
+                \\(assert (exists ((k Int)) (let ((a (+ k 1)) (y (log x))) (= a 1))))
+                \\(check-sat)
+            );
+            defer alloc.free(o3);
+            try testing.expectEqualStrings("unsat\n", o3);
+
+            const o4 = try smtlib.SmtLibRunner.runToString(alloc,
+                \\(set-logic QF_NRA)
+                \\(declare-const x Real)
+                \\(assert (= (* x x) 4.0))
+                \\(assert (> x 0.0))
+                \\(check-sat)
+            );
+            defer alloc.free(o4);
+            try testing.expectEqualStrings("sat\n", o4);
+        }
+    }.run, .{});
+}
+
+test "v1.7.0 rework-v8: V7-Blockers 1..3 soundness & Krawczyk witness certification regressions + exhaustive OOM" {
+    const allocator = testing.allocator;
+
+    // 1. V7-Blocker 1: `OMT_TRANS` objectives & `Solver.checkTranscendentalBound` NEVER leak target-local
+    //    `let`/`define-fun` partial definedness into global constraint feasibility (`ts.required_defined_nodes`)!
+    {
+        const b1_omt_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(minimize (let ((y (log x))) y))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(minimize (let ((y (log x))) 1.0))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun id_r ((y Real)) Real y)\n(assert (= x (- 1.0)))\n(minimize (id_r (log x)))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(define-fun z_r ((y Real)) Real 0.0)\n(assert (= x (- 1.0)))\n(minimize (z_r (log x)))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(minimize (let ((y (log x))) y))\n(maximize x)\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(minimize (let ((y (log x))) (+ x y)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (or (= x (- 1.0)) (= x 2.0)))\n(minimize (let ((y (log x))) x))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (b1_omt_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+
+        // `Solver.checkTranscendentalBound` on `{x = -1.0}` MUST return `proved = false` (NEVER false `proved = true`!):
+        {
+            var s = try root.Solver.init(allocator);
+            defer s.deinit();
+            try s.assertSmtlib(
+                \\(declare-const x Real)
+                \\(define-fun f ((y Real)) Real 1.0)
+                \\(assert (= x (- 1.0)))
+            );
+            const r1 = try s.checkTranscendentalBound("(let ((y (log x))) y)", 2.0, 3.0, null, null);
+            try testing.expect(!r1.proved);
+            const r2 = try s.checkTranscendentalBound("(let ((y (log x))) 1.0)", 2.0, 3.0, null, null);
+            try testing.expect(!r2.proved);
+            const r3 = try s.checkTranscendentalBound("(let ((y (log x))) 1.0)", 0.0, 2.0, null, null);
+            try testing.expect(!r3.proved);
+            const r4 = try s.checkTranscendentalBound("(f (log x))", 0.0, 2.0, null, null);
+            try testing.expect(!r4.proved);
+        }
+
+        // `Solver.checkTranscendentalBound` on `{x = -1.0} U {x = 0.5}` MUST NOT prune `x = -1.0`:
+        {
+            var s = try root.Solver.init(allocator);
+            defer s.deinit();
+            try s.assertSmtlib(
+                \\(declare-const x Real)
+                \\(define-fun id_r ((y Real)) Real y)
+                \\(assert (or (= x (- 1.0)) (= x 0.5)))
+            );
+            const r1 = try s.checkTranscendentalBound("(let ((y (log x))) y)", -1.0, 0.0, null, null);
+            try testing.expect(!r1.proved);
+            const r2 = try s.checkTranscendentalBound("(let ((y (log x))) x)", 0.4, 0.6, null, null);
+            try testing.expect(!r2.proved);
+            const r3 = try s.checkTranscendentalBound("(id_r (log x))", -1.0, 0.0, null, null);
+            try testing.expect(!r3.proved);
+        }
+
+        // When `{x = 0.5}` IS totally defined for `log(x)`, `let`-wrapped targets STILL prove tight bounds:
+        {
+            var s = try root.Solver.init(allocator);
+            defer s.deinit();
+            try s.assertSmtlib(
+                \\(declare-const x Real)
+                \\(assert (= x 0.5))
+            );
+            const r1 = try s.checkTranscendentalBound("(let ((y (log x))) x)", 0.4, 0.6, null, null);
+            try testing.expect(r1.proved);
+            const r2 = try s.checkTranscendentalBound("(let ((y (log x))) y)", -1.0, 0.0, null, null);
+            try testing.expect(r2.proved);
+        }
+    }
+
+    // 2. V7-Blocker 2: Exact dyadic FMA residual underflow near `floatMin(f64)`:
+    //    a = (1 + 2^-52) * 2^-511, b = (1 - 2^-52) * 2^-511, p = 2^-1022 => a * b = p - 2^-1126 < p!
+    const dyadic_a =
+        "0." ++ ("0" ** 153) ++
+        "14916681462400416798750572742163935186540080861549819893793993477285995908657889015187404665158364080669537577979426775232152925546322452394243058171336346346781096442997736487147654752393428078208187188865776114897198011004120236630513666898560258304794001744829930738635559591588670863446772235676052408390321237729984325856528094122580864553336516910612224305862400126898581476098115672357380390167236328125";
+    const dyadic_b =
+        "0." ++ ("0" ** 153) ++
+        "14916681462400410174413288519687800162965805276851807683292079855539117631622584204557294896443347132776508835043917630581497986834578758247701601147031992419143946726277389022833161544672312973557599028594479544164458858038233791849613080393452632664396253052231470122713264641757395651137242216033681798997553391576011706756751473035734466190453155940950275694137599873101418523901884327642619609832763671875";
+    const dyadic_p =
+        "0." ++ ("0" ** 307) ++
+        "2225073858507201383090232717332404064219215980462331830553327416887204434813918195854283159012511020564067339731035811005152434161553460108856012385377718821130777993532002330479610147442583636071921565046942503734208375250806650616658158948720491179968591639648500635908770118304874799780887753749949451580451605050915399856582470818645113537935804992115981085766051992433352114352390148795699609591288891602992641511063466313393663477586513029371762047325631781485664350872122828637642044846811407613911477062801689853244110024161447421618567166150540154285084716752901903161322778896729707373123334086988983175067838846926092773977972858659654941091369095406136467568702398678315290680984617210924625396728515625";
+    {
+        for ([_][]const u8{ "QF_LRA", "QF_NRA", "QF_NRA_TRANS", "ALL" }) |logic| {
+            // `a * b < p` is TRUE -> MUST NEVER return false `unsat`!
+            const scr_lt = try std.fmt.allocPrint(
+                allocator,
+                "(set-logic {s})\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (< (* {s} (* {s} x)) {s}))\n(check-sat)\n",
+                .{ logic, dyadic_a, dyadic_b, dyadic_p },
+            );
+            defer allocator.free(scr_lt);
+            const out_lt = try smtlib.SmtLibRunner.runToString(allocator, scr_lt);
+            defer allocator.free(out_lt);
+            try testing.expect(!std.mem.eql(u8, out_lt, "unsat\n"));
+
+            // `a * b == p` is FALSE -> MUST NEVER return false `sat`!
+            const scr_eq = try std.fmt.allocPrint(
+                allocator,
+                "(set-logic {s})\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (* {s} (* {s} x)) {s}))\n(check-sat)\n",
+                .{ logic, dyadic_a, dyadic_b, dyadic_p },
+            );
+            defer allocator.free(scr_eq);
+            const out_eq = try smtlib.SmtLibRunner.runToString(allocator, scr_eq);
+            defer allocator.free(out_eq);
+            try testing.expect(!std.mem.eql(u8, out_eq, "sat\n"));
+        }
+
+        // Ground constant form `(* a b) < p` and `(* a b) == p`:
+        {
+            const scr_c_lt = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (< (* " ++ dyadic_a ++ " " ++ dyadic_b ++ ") " ++ dyadic_p ++ "))\n(check-sat)\n";
+            const out_c_lt = try smtlib.SmtLibRunner.runToString(allocator, scr_c_lt);
+            defer allocator.free(out_c_lt);
+            try testing.expect(!std.mem.eql(u8, out_c_lt, "unsat\n"));
+
+            const scr_c_eq = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= (* " ++ dyadic_a ++ " " ++ dyadic_b ++ ") " ++ dyadic_p ++ "))\n(check-sat)\n";
+            const out_c_eq = try smtlib.SmtLibRunner.runToString(allocator, scr_c_eq);
+            defer allocator.free(out_c_eq);
+            try testing.expect(!std.mem.eql(u8, out_c_eq, "sat\n"));
+        }
+    }
+
+    // 3. V7-Blocker 3: Certified `.sat` witnesses in `QF_LRA` / `QF_NRA` / `ALL` (rejecting f64 rounding/cancellation
+    //    false `sat` while certifying irrational algebraic solutions via Krawczyk-Brouwer fixed-point enclosures!):
+    {
+        const b3_unsat_cases = [_][]const u8{
+            "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))\n(check-sat)\n",
+            "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))\n(check-sat)\n",
+            "(set-logic QF_LRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 524288.0))\n(assert (= y 524289.0))\n(assert (= (- y x) 1.0000000000000002220446049250313080847263336181640625))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 524288.0))\n(assert (= y 524289.0))\n(assert (= (- y x) 1.0000000000000002220446049250313080847263336181640625))\n(check-sat)\n",
+        };
+        for (b3_unsat_cases) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("unsat\n", out);
+        }
+
+        // Unsatisfiable quadratic dyadic rounding traps MUST NEVER return false `sat`:
+        for ([_][]const u8{
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
+            "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (+ (* x x) (* y y)) 1.00000001490116119384765625))\n(check-sat)\n",
+        }) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expect(!std.mem.eql(u8, out, "sat\n"));
+        }
+
+        // Genuine irrational algebraic SAT systems MUST still certify `sat` via Krawczyk-Brouwer,
+        // including after `push`/`pop` and `check-sat-assuming` with an inexact real split:
+        const b3_sat_cases = [_][]const u8{
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (+ (* x x) (* y y)) 1.0))\n(assert (= x y))\n(assert (> x 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* x x) 2.0))\n(assert (> x 0.0))\n(check-sat)\n",
+            "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (+ (* x x) (* y y)) 3.0))\n(assert (> x 0.0))\n(assert (> y 0.0))\n(check-sat)\n",
+        };
+        for (b3_sat_cases) |scr| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings("sat\n", out);
+        }
+
+        const out_scope = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(push 1)
+            \\(assert (= x 524288.0))
+            \\(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= (* x x) 2.0))
+            \\(assert (> x 0.0))
+            \\(check-sat)
+        );
+        defer allocator.free(out_scope);
+        try testing.expectEqualStrings("unsat\nsat\n", out_scope);
+    }
+
+    // 4. End-to-end CLI subprocess checks on all 3 V7-Blocker reproducers:
+    {
+        try ensureTestScratchDir();
+        const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
+            .{
+                .path = ".zig-cache/v8_cli_b1.smt2",
+                .body = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(minimize (let ((y (log x))) y))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .path = ".zig-cache/v8_cli_b2_lt.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (< (* " ++ dyadic_a ++ " (* " ++ dyadic_b ++ " x)) " ++ dyadic_p ++ "))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .path = ".zig-cache/v8_cli_b2_eq.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (* " ++ dyadic_a ++ " (* " ++ dyadic_b ++ " x)) " ++ dyadic_p ++ "))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+            .{
+                .path = ".zig-cache/v8_cli_b3a.smt2",
+                .body = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .path = ".zig-cache/v8_cli_b3b.smt2",
+                .body = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
+                .exp = "unknown\n",
+            },
+        };
+        for (cli_cases) |cc| {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cc.path, .data = cc.body });
+            defer std.Io.Dir.cwd().deleteFile(testing.io, cc.path) catch {};
+            const rv = try std.process.run(allocator, testing.io, .{
+                .argv = &.{ "./zig-out/bin/lemma", cc.path },
+            });
+            defer allocator.free(rv.stdout);
+            defer allocator.free(rv.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+            try testing.expectEqualStrings(cc.exp, rv.stdout);
+            try testing.expectEqualStrings("", rv.stderr);
+        }
+    }
+
+    // 5. Exhaustive OOM safety (`checkAllAllocationFailures`) across all 3 V7-Blockers & Krawczyk witness certification:
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic OMT_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(minimize (let ((y (log x))) 1.0))\n(check-sat)\n",
+            .exp = "unknown\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (+ (* x x) (* y y)) 1.0))\n(assert (= x y))\n(assert (> x 0.0))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
+            .exp = "unknown\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
 }

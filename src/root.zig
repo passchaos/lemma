@@ -50,8 +50,7 @@ pub const bv_prop = @import("bv_prop.zig");
 pub const poly = @import("poly.zig");
 pub const nlsat = @import("nlsat.zig");
 
-// Phase 9 Zero-Overhead C99 ABI (`liblemma.a` / `liblemma.so`)
-pub const c_abi = @import("c_abi.zig");
+pub const version = "1.7.0";
 
 // Phase 13 Sparse Column-Indexed Rational Simplex (`SparseTableau`)
 pub const simplex = @import("simplex.zig");
@@ -111,15 +110,25 @@ pub const NraSolver = nia.NraSolver;
 
 pub const DatatypeSolver = datatypes.DatatypeSolver;
 pub const OwnedProofBundle = proof_io.OwnedProofBundle;
+pub const verifyProofBuffer = proof_io.verifyProofBuffer;
 
 pub const StringSolver = strings.StringSolver;
 pub const RegexArena = strings.RegexArena;
 pub const LiaPdr = chc.LiaPdr;
 pub const PropPdr = chc.PropPdr;
 pub const ChcSolver = chc.ChcSolver;
+pub const PortfolioChc = chc.PortfolioChc;
+pub const PortfolioChcResult = chc.PortfolioChcResult;
+pub const PortfolioChcStrategy = chc.PortfolioChcStrategy;
+pub const MultiChunkMbarrierSpec = chc.MultiChunkMbarrierSpec;
+pub const verifyMultiChunkMbarrierWrapProtocol = chc.verifyMultiChunkMbarrierWrapProtocol;
 pub const TransSolver = transcendental.TransSolver;
 pub const RealInterval = transcendental.RealInterval;
 pub const TaylorModel1D = transcendental.TaylorModel1D;
+pub const TaylorModelND = transcendental.TaylorModelND;
+pub const OptDirection = transcendental.OptDirection;
+pub const OptStatus = transcendental.OptStatus;
+pub const OptTransResult = transcendental.OptTransResult;
 pub const BvSlsSolver = bv_sls.BvSlsSolver;
 pub const BvPropSolver = bv_prop.BvPropSolver;
 pub const BvAbsVal = bv_prop.BvAbsVal;

@@ -1,9 +1,11 @@
-//! `src/transcendental.zig` — Phase 16 (`v1.6.0`) Rigorous Directed-Rounding Transcendental,
-//! Degree-6 Taylor-Model, and Chebyshev / Branch-and-Prune Enclosure Solver (`QF_NRA_TRANS`).
+//! `src/transcendental.zig` — Directed-Rounding IEEE-754 `binary64` Transcendental,
+//! Univariate/Multivariate Taylor-Model, and HC4 Branch-and-Prune Enclosure & Optimization
+//! Solver (`QF_NRA_TRANS` / `OMT_TRANS`).
 //!
 //! Zero external dependencies: uses `fp.SoftFloat` IEEE-754-2008 `RTN` (`roundTowardNegative`)
-//! and `RTP` (`roundTowardPositive`) bit-exact `f64` arithmetic for 100% sound outward enclosures
-//! across `exp`, `log`, `tanh`, `sigmoid`, `silu`, `rsqrt`, `sin`, `cos`, `sqrt`, `abs`, `min`, `max`.
+//! and `RTP` (`roundTowardPositive`) directed-rounding `f64` arithmetic with partial-domain
+//! definedness guards across `exp`, `log`, `tanh`, `sigmoid`, `silu`, `rsqrt`, `sin`, `cos`,
+//! `sqrt`, `abs`, `min`, and `max` (see `docs/safety-advisory-v1.6.md` for binary64 scope & limits).
 
 const std = @import("std");
 comptime {
@@ -205,6 +207,7 @@ pub const RealInterval = struct {
 
     pub const empty_set: RealInterval = .{ .lo = 1.0, .hi = -1.0, .empty = true };
     pub const entire: RealInterval = .{ .lo = -std.math.inf(f64), .hi = std.math.inf(f64), .empty = false };
+    pub const whole_line = entire;
 
     pub fn exact(v: f64) RealInterval {
         if (std.math.isNan(v)) return empty_set;
@@ -356,6 +359,17 @@ pub const RealInterval = struct {
         return init(sqrtDown(lo_in), sqrtUp(a.hi));
     }
 
+    fn powPointInterval(x: f64, k: usize) RealInterval {
+        var res = exact(1.0);
+        var base = exact(x);
+        var e = k;
+        while (e > 0) : (e >>= 1) {
+            if ((e & 1) != 0) res = mul(res, base);
+            if (e > 1) base = mul(base, base);
+        }
+        return res;
+    }
+
     pub fn powNat(a: RealInterval, k: usize) RealInterval {
         if (a.empty) return empty_set;
         if (k == 0) return exact(1.0);
@@ -372,17 +386,76 @@ pub const RealInterval = struct {
             }
             return res;
         } else {
-            // Odd power is strictly increasing!
-            var lo_acc: f64 = 1.0;
-            var hi_acc: f64 = 1.0;
-            for (0..k) |_| {
-                const p_lo = mul(exact(lo_acc), exact(a.lo));
-                const p_hi = mul(exact(hi_acc), exact(a.hi));
-                lo_acc = p_lo.lo;
-                hi_acc = p_hi.hi;
-            }
-            return init(lo_acc, hi_acc);
+            // Odd power is strictly increasing on R; enclose endpoints via full interval multiplication
+            // so intermediate sign flips on negative inputs never round inward!
+            const lo_iv = powPointInterval(a.lo, k);
+            const hi_iv = if (a.lo == a.hi) lo_iv else powPointInterval(a.hi, k);
+            return init(lo_iv.lo, hi_iv.hi);
         }
+    }
+
+    /// Exact IEEE-754 directed-rounding `ldexp` toward `-inf` for positive `x >= 0`.
+    fn ldexpPosDown(x: f64, k: i32) f64 {
+        if (x <= 0.0) return 0.0;
+        if (std.math.isInf(x)) return std.math.inf(f64);
+        const bits: u64 = @bitCast(x);
+        const biased_e: u64 = (bits >> 52) & 0x7FF;
+        const frac: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
+        var m_norm: u64 = undefined;
+        var e_base: i64 = undefined; // exact real `x = m_norm * 2^e_base`, `m_norm in [2^52, 2^53 - 1]`
+        if (biased_e == 0) {
+            const lz: u6 = @intCast(@clz(frac) - 11);
+            m_norm = frac << lz;
+            e_base = -1074 - @as(i64, lz);
+        } else {
+            m_norm = (@as(u64, 1) << 52) | frac;
+            e_base = @as(i64, @intCast(biased_e)) - 1075;
+        }
+        const e_target: i64 = e_base + @as(i64, k);
+        if (e_target > 971) return std.math.floatMax(f64);
+        if (e_target >= -1074) {
+            const out_biased: u64 = @intCast(e_target + 1075);
+            const out_bits: u64 = (out_biased << 52) | (m_norm & 0x000F_FFFF_FFFF_FFFF);
+            return @bitCast(out_bits);
+        }
+        const shift_i64: i64 = -1074 - e_target;
+        if (shift_i64 >= 53) return 0.0;
+        const sh: u6 = @intCast(shift_i64);
+        const sub_payload: u64 = m_norm >> sh;
+        return @bitCast(sub_payload);
+    }
+
+    /// Exact IEEE-754 directed-rounding `ldexp` toward `+inf` for positive `x >= 0`.
+    fn ldexpPosUp(x: f64, k: i32) f64 {
+        if (x <= 0.0) return 0.0;
+        if (std.math.isInf(x)) return std.math.inf(f64);
+        const bits: u64 = @bitCast(x);
+        const biased_e: u64 = (bits >> 52) & 0x7FF;
+        const frac: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
+        var m_norm: u64 = undefined;
+        var e_base: i64 = undefined;
+        if (biased_e == 0) {
+            const lz: u6 = @intCast(@clz(frac) - 11);
+            m_norm = frac << lz;
+            e_base = -1074 - @as(i64, lz);
+        } else {
+            m_norm = (@as(u64, 1) << 52) | frac;
+            e_base = @as(i64, @intCast(biased_e)) - 1075;
+        }
+        const e_target: i64 = e_base + @as(i64, k);
+        if (e_target > 971) return std.math.inf(f64);
+        if (e_target >= -1074) {
+            const out_biased: u64 = @intCast(e_target + 1075);
+            const out_bits: u64 = (out_biased << 52) | (m_norm & 0x000F_FFFF_FFFF_FFFF);
+            return @bitCast(out_bits);
+        }
+        const shift_i64: i64 = -1074 - e_target;
+        if (shift_i64 >= 53) return std.math.floatTrueMin(f64);
+        const sh: u6 = @intCast(shift_i64);
+        const q: u64 = m_norm >> sh;
+        const rem_mask: u64 = (@as(u64, 1) << sh) - 1;
+        const sub_payload: u64 = if ((m_norm & rem_mask) != 0) q + 1 else q;
+        return @bitCast(sub_payload);
     }
 
     // --- Rigorous Transcendental Enclosures ---
@@ -391,8 +464,8 @@ pub const RealInterval = struct {
         if (x == 0.0) return exact(1.0);
         if (x == -std.math.inf(f64)) return exact(0.0);
         if (x == std.math.inf(f64)) return exact(std.math.inf(f64));
-        if (x > 709.782712893384) return init(std.math.floatMax(f64), std.math.inf(f64));
-        if (x < -745.1332191019412) return init(0.0, std.math.floatTrueMin(f64));
+        if (x > 710.0) return init(std.math.floatMax(f64), std.math.inf(f64));
+        if (x < -750.0) return init(0.0, std.math.floatTrueMin(f64));
 
         const kf = @round(x / LN2_LO);
         const k: i32 = @intFromFloat(kf);
@@ -434,12 +507,7 @@ pub const RealInterval = struct {
         const rem = divUp(mulUp(r14, 1.5), 87178291200.0); // 14! = 87,178,291,200
         const unscaled = init(@max(0.0, subDown(acc.lo, rem)), addUp(acc.hi, rem));
 
-        const lo_scaled = std.math.ldexp(unscaled.lo, k);
-        const hi_scaled = std.math.ldexp(unscaled.hi, k);
-        // Guard subnormal rounding of `ldexp`:
-        const lo_safe = if (lo_scaled == 0.0 and unscaled.lo > 0.0) 0.0 else lo_scaled;
-        const hi_safe = if (hi_scaled == 0.0 and unscaled.hi > 0.0) std.math.floatTrueMin(f64) else hi_scaled;
-        return init(lo_safe, hi_safe);
+        return init(ldexpPosDown(unscaled.lo, k), ldexpPosUp(unscaled.hi, k));
     }
 
     pub fn exp(a: RealInterval) RealInterval {
@@ -499,8 +567,7 @@ pub const RealInterval = struct {
     }
 
     pub fn log(a: RealInterval) RealInterval {
-        if (a.empty or a.hi < 0.0) return empty_set;
-        if (a.hi == 0.0 and a.lo == 0.0) return empty_set;
+        if (a.empty or a.hi <= 0.0) return empty_set;
         const lo_in = @max(0.0, a.lo);
         const lo_iv = if (lo_in == 0.0) RealInterval.init(-std.math.inf(f64), -std.math.inf(f64)) else logPoint(lo_in);
         const hi_iv = if (a.lo == a.hi and lo_in > 0.0) lo_iv else logPoint(a.hi);
@@ -563,7 +630,14 @@ pub const RealInterval = struct {
         if (x == 0.0) return exact(0.0);
         if (x == -std.math.inf(f64)) return exact(0.0);
         if (x == std.math.inf(f64)) return exact(std.math.inf(f64));
-        if (x < -745.0) return init(-std.math.floatTrueMin(f64), 0.0);
+        if (x < -760.0) return init(-std.math.floatTrueMin(f64), 0.0);
+        if (x <= -40.0) {
+            // Log-shifted negative tail `x / (1 + e^{-x}) = -e^{x + ln(-x)} / (1 + e^x)`
+            // avoids premature subnormal underflow on `[-760, -708]` (e.g. `silu(-746) ~= -7.7456e-322`)!
+            const num = exp(add(exact(x), log(exact(-x))));
+            const den = add(exact(1.0), expPoint(x));
+            return neg(div(num, den));
+        }
         return mul(exact(x), sigmoidPoint(x));
     }
 
@@ -1122,6 +1196,541 @@ pub const TaylorModel1D = struct {
         return mul(u, sigmoid(u));
     }
 };
+
+// ===========================================================================
+// Multivariate Quadratic `TaylorModelND` (`2D`–`6D` + Outward Bernstein Hull)
+// ===========================================================================
+
+pub const TaylorModelND = struct {
+    pub const max_dim: usize = 6;
+
+    dim: u8,
+    domain: [max_dim]RealInterval,
+    c0: f64,
+    lin: [max_dim]f64,
+    /// Upper-triangular quadratic coefficients `quad[i][j]` (`0 <= i <= j < dim`) for `z_i * z_j`.
+    quad: [max_dim][max_dim]f64,
+    /// Rigorous outward-rounded IEEE-754 interval remainder enclosing all degree >= 3 truncation & rounding errors.
+    rem: RealInterval,
+
+    pub fn zero(domains: []const RealInterval) TaylorModelND {
+        const d: usize = @min(domains.len, max_dim);
+        var dom_arr: [max_dim]RealInterval = [_]RealInterval{RealInterval.exact(0.0)} ** max_dim;
+        for (0..d) |i| dom_arr[i] = domains[i];
+        return .{
+            .dim = @intCast(d),
+            .domain = dom_arr,
+            .c0 = 0.0,
+            .lin = [_]f64{0.0} ** max_dim,
+            .quad = [_][max_dim]f64{[_]f64{0.0} ** max_dim} ** max_dim,
+            .rem = RealInterval.exact(0.0),
+        };
+    }
+
+    pub fn constant(domains: []const RealInterval, iv: RealInterval) TaylorModelND {
+        var out = zero(domains);
+        if (iv.empty or !std.math.isFinite(iv.lo) or !std.math.isFinite(iv.hi)) {
+            out.rem = iv;
+            return out;
+        }
+        const mid = iv.midpoint();
+        out.c0 = mid;
+        out.rem = RealInterval.init(subDown(iv.lo, mid), subUp(iv.hi, mid));
+        return out;
+    }
+
+    pub fn variable(domains: []const RealInterval, var_idx: usize) TaylorModelND {
+        if (var_idx >= domains.len) return constant(domains, RealInterval.entire);
+        const d: usize = @min(domains.len, max_dim);
+        // Sound interval-remainder fallback when `var_idx >= max_dim` (`>= 7` independent variables):
+        if (var_idx >= d) return constant(domains, domains[var_idx]);
+        const dom = domains[var_idx];
+        if (dom.empty or !std.math.isFinite(dom.lo) or !std.math.isFinite(dom.hi)) {
+            return constant(domains, dom);
+        }
+        var out = zero(domains);
+        const center = dom.midpoint();
+        const r_lo = subDown(dom.lo, center);
+        const r_hi = subUp(dom.hi, center);
+        const rad = @max(-r_lo, r_hi);
+        out.c0 = center;
+        out.lin[var_idx] = rad;
+        return out;
+    }
+
+    fn assignCoeffSigned(rem: *RealInterval, iv: RealInterval) f64 {
+        if (iv.empty or !std.math.isFinite(iv.lo) or !std.math.isFinite(iv.hi)) {
+            rem.* = RealInterval.whole_line;
+            return 0.0;
+        }
+        const m = iv.midpoint();
+        const err_mag = @max(subUp(m, iv.lo), subUp(iv.hi, m));
+        rem.* = RealInterval.add(rem.*, RealInterval.init(-err_mag, err_mag));
+        return m;
+    }
+
+    fn assignCoeffNonNegBasis(rem: *RealInterval, iv: RealInterval) f64 {
+        if (iv.empty or !std.math.isFinite(iv.lo) or !std.math.isFinite(iv.hi)) {
+            rem.* = RealInterval.whole_line;
+            return 0.0;
+        }
+        const m = iv.midpoint();
+        const d_lo = subDown(iv.lo, m);
+        const d_hi = subUp(iv.hi, m);
+        // Basis `z_i^2 in [0, 1]`: `[d_lo, d_hi] * [0, 1] = [min(0, d_lo), max(0, d_hi)]`.
+        rem.* = RealInterval.add(rem.*, RealInterval.init(@min(0.0, d_lo), @max(0.0, d_hi)));
+        return m;
+    }
+
+    pub fn encloseLinearPart(self: *const TaylorModelND) RealInterval {
+        const d: usize = self.dim;
+        var mag: f64 = 0.0;
+        for (0..d) |i| {
+            mag = addUp(mag, @abs(self.lin[i]));
+        }
+        return RealInterval.init(-mag, mag);
+    }
+
+    pub fn encloseQuadPart(self: *const TaylorModelND) RealInterval {
+        const d: usize = self.dim;
+        var lo: f64 = 0.0;
+        var hi: f64 = 0.0;
+        for (0..d) |i| {
+            const qii = self.quad[i][i];
+            if (qii >= 0.0) {
+                hi = addUp(hi, qii);
+            } else {
+                lo = addDown(lo, qii);
+            }
+            for ((i + 1)..d) |j| {
+                const aq = @abs(self.quad[i][j]);
+                lo = subDown(lo, aq);
+                hi = addUp(hi, aq);
+            }
+        }
+        return RealInterval.init(lo, hi);
+    }
+
+    /// Computes a tight outward-rounded enclosure of `T(z)` over `z in [-1, 1]^dim` by intersecting:
+    ///   1. Completed-square exact diagonal quadratics + off-diagonal cross bounds (`all dim <= 6`), and
+    ///   2. Exact multivariate degree-2 Bernstein control-point convex hull (`for dim <= 4`, `3^dim <= 81` points!),
+    /// then adding the outward interval remainder `self.rem`!
+    pub fn encloseRange(self: *const TaylorModelND) RealInterval {
+        if (self.rem.empty) return RealInterval.empty_set;
+        if (!std.math.isFinite(self.rem.lo) or !std.math.isFinite(self.rem.hi)) {
+            return RealInterval.whole_line;
+        }
+        const d: usize = self.dim;
+
+        // 1. Completed-square bound on each coordinate `c_i * z_i + q_{ii} * z_i^2` over `[-1, 1]` + cross terms!
+        var sq_iv = RealInterval.exact(self.c0);
+        for (0..d) |i| {
+            const ci = self.lin[i];
+            const qii = self.quad[i][i];
+            const v_m1 = RealInterval.add(RealInterval.exact(-ci), RealInterval.exact(qii));
+            const v_p1 = RealInterval.add(RealInterval.exact(ci), RealInterval.exact(qii));
+            var d_iv = RealInterval.hull(v_m1, v_p1);
+            if (qii != 0.0) {
+                const two_q = RealInterval.mul(RealInterval.exact(2.0), RealInterval.exact(qii));
+                const z_star = RealInterval.div(RealInterval.exact(-ci), two_q);
+                const in_unit = RealInterval.intersect(z_star, RealInterval.init(-1.0, 1.0));
+                if (!in_unit.empty) {
+                    const four_q = RealInterval.mul(RealInterval.exact(4.0), RealInterval.exact(qii));
+                    const v_star = RealInterval.div(RealInterval.neg(RealInterval.sqr(RealInterval.exact(ci))), four_q);
+                    d_iv = RealInterval.hull(d_iv, v_star);
+                }
+            }
+            sq_iv = RealInterval.add(sq_iv, d_iv);
+            for ((i + 1)..d) |j| {
+                const aq = @abs(self.quad[i][j]);
+                sq_iv = RealInterval.add(sq_iv, RealInterval.init(-aq, aq));
+            }
+        }
+
+        // 2. Exact tensorized degree-2 Bernstein control net on `[-1, 1]^d` (`d in 1..4`: `3^d <= 81` points)!
+        //    Every Bernstein basis weight `w_1(a) in {-1, 0, +1}` and `w_2(a) in {+1, -1, +1}` is a pure sign,
+        //    so each control point needs ZERO floating-point multiplications — only exact sign flips + `addDown`/`addUp`!
+        var poly_iv = sq_iv;
+        if (d >= 1 and d <= 4) {
+            var num_pts: usize = 1;
+            for (0..d) |_| num_pts *= 3;
+
+            var bern_lo: f64 = std.math.inf(f64);
+            var bern_hi: f64 = -std.math.inf(f64);
+
+            for (0..num_pts) |p_idx| {
+                var code = p_idx;
+                var alpha: [4]u8 = .{ 0, 0, 0, 0 };
+                for (0..d) |i| {
+                    alpha[i] = @intCast(code % 3);
+                    code /= 3;
+                }
+                var b_lo = self.c0;
+                var b_hi = self.c0;
+                for (0..d) |i| {
+                    const ai = alpha[i];
+                    // Linear weight `w_1`: `-1` (0), `0` (1), `+1` (2)
+                    if (ai == 0) {
+                        b_lo = addDown(b_lo, -self.lin[i]);
+                        b_hi = addUp(b_hi, -self.lin[i]);
+                    } else if (ai == 2) {
+                        b_lo = addDown(b_lo, self.lin[i]);
+                        b_hi = addUp(b_hi, self.lin[i]);
+                    }
+                    // Diagonal quadratic weight `w_2`: `+1` (0), `-1` (1), `+1` (2)
+                    const q_diag = if (ai == 1) -self.quad[i][i] else self.quad[i][i];
+                    b_lo = addDown(b_lo, q_diag);
+                    b_hi = addUp(b_hi, q_diag);
+
+                    // Cross quadratic weight `w_1(ai) * w_1(aj)` (`non-zero iff both != 1`)
+                    if (ai != 1) {
+                        const si: f64 = if (ai == 0) -1.0 else 1.0;
+                        for ((i + 1)..d) |j| {
+                            const aj = alpha[j];
+                            if (aj != 1) {
+                                const sj: f64 = if (aj == 0) -1.0 else 1.0;
+                                const term = (si * sj) * self.quad[i][j];
+                                b_lo = addDown(b_lo, term);
+                                b_hi = addUp(b_hi, term);
+                            }
+                        }
+                    }
+                }
+                if (b_lo < bern_lo) bern_lo = b_lo;
+                if (b_hi > bern_hi) bern_hi = b_hi;
+            }
+            poly_iv = RealInterval.intersect(poly_iv, RealInterval.init(bern_lo, bern_hi));
+        }
+
+        return RealInterval.add(poly_iv, self.rem);
+    }
+
+    pub fn neg(a: TaylorModelND) TaylorModelND {
+        var out = a;
+        out.c0 = -a.c0;
+        for (0..a.dim) |i| {
+            out.lin[i] = -a.lin[i];
+            for (i..a.dim) |j| out.quad[i][j] = -a.quad[i][j];
+        }
+        out.rem = RealInterval.neg(a.rem);
+        return out;
+    }
+
+    pub fn add(a: TaylorModelND, b: TaylorModelND) TaylorModelND {
+        const d: usize = a.dim;
+        var out = zero(a.domain[0..d]);
+        out.rem = RealInterval.add(a.rem, b.rem);
+        const c0_iv = RealInterval.add(RealInterval.exact(a.c0), RealInterval.exact(b.c0));
+        out.c0 = c0_iv.midpoint();
+        out.rem = RealInterval.add(out.rem, RealInterval.init(subDown(c0_iv.lo, out.c0), subUp(c0_iv.hi, out.c0)));
+
+        for (0..d) |i| {
+            const l_iv = RealInterval.add(RealInterval.exact(a.lin[i]), RealInterval.exact(b.lin[i]));
+            out.lin[i] = assignCoeffSigned(&out.rem, l_iv);
+            const qd_iv = RealInterval.add(RealInterval.exact(a.quad[i][i]), RealInterval.exact(b.quad[i][i]));
+            out.quad[i][i] = assignCoeffNonNegBasis(&out.rem, qd_iv);
+            for ((i + 1)..d) |j| {
+                const qc_iv = RealInterval.add(RealInterval.exact(a.quad[i][j]), RealInterval.exact(b.quad[i][j]));
+                out.quad[i][j] = assignCoeffSigned(&out.rem, qc_iv);
+            }
+        }
+        return out;
+    }
+
+    pub fn sub(a: TaylorModelND, b: TaylorModelND) TaylorModelND {
+        return add(a, neg(b));
+    }
+
+    pub fn scaleIv(a: TaylorModelND, sc: RealInterval) TaylorModelND {
+        const d: usize = a.dim;
+        if (sc.empty or !std.math.isFinite(sc.lo) or !std.math.isFinite(sc.hi)) {
+            return constant(a.domain[0..d], RealInterval.mul(a.encloseRange(), sc));
+        }
+        var out = zero(a.domain[0..d]);
+        out.rem = RealInterval.mul(a.rem, sc);
+        const c0_iv = RealInterval.mul(RealInterval.exact(a.c0), sc);
+        out.c0 = c0_iv.midpoint();
+        out.rem = RealInterval.add(out.rem, RealInterval.init(subDown(c0_iv.lo, out.c0), subUp(c0_iv.hi, out.c0)));
+
+        for (0..d) |i| {
+            out.lin[i] = assignCoeffSigned(&out.rem, RealInterval.mul(RealInterval.exact(a.lin[i]), sc));
+            out.quad[i][i] = assignCoeffNonNegBasis(&out.rem, RealInterval.mul(RealInterval.exact(a.quad[i][i]), sc));
+            for ((i + 1)..d) |j| {
+                out.quad[i][j] = assignCoeffSigned(&out.rem, RealInterval.mul(RealInterval.exact(a.quad[i][j]), sc));
+            }
+        }
+        return out;
+    }
+
+    pub fn mul(a: TaylorModelND, b: TaylorModelND) TaylorModelND {
+        const d: usize = a.dim;
+        const ra = a.encloseRange();
+        const rb = b.encloseRange();
+        if (!std.math.isFinite(ra.lo) or !std.math.isFinite(ra.hi) or !std.math.isFinite(rb.lo) or !std.math.isFinite(rb.hi)) {
+            return constant(a.domain[0..d], RealInterval.mul(ra, rb));
+        }
+
+        var out = zero(a.domain[0..d]);
+        const ca = RealInterval.exact(a.c0);
+        const cb = RealInterval.exact(b.c0);
+
+        const c0_iv = RealInterval.mul(ca, cb);
+        out.c0 = c0_iv.midpoint();
+        out.rem = RealInterval.init(subDown(c0_iv.lo, out.c0), subUp(c0_iv.hi, out.c0));
+
+        for (0..d) |i| {
+            const ai = RealInterval.exact(a.lin[i]);
+            const bi = RealInterval.exact(b.lin[i]);
+            const l_iv = RealInterval.add(RealInterval.mul(ca, bi), RealInterval.mul(cb, ai));
+            out.lin[i] = assignCoeffSigned(&out.rem, l_iv);
+
+            const qd_iv = RealInterval.add(
+                RealInterval.add(RealInterval.mul(ca, RealInterval.exact(b.quad[i][i])), RealInterval.mul(cb, RealInterval.exact(a.quad[i][i]))),
+                RealInterval.mul(ai, bi),
+            );
+            out.quad[i][i] = assignCoeffNonNegBasis(&out.rem, qd_iv);
+
+            for ((i + 1)..d) |j| {
+                const aj = RealInterval.exact(a.lin[j]);
+                const bj = RealInterval.exact(b.lin[j]);
+                const cross_lin = RealInterval.add(RealInterval.mul(ai, bj), RealInterval.mul(aj, bi));
+                const cross_q = RealInterval.add(
+                    RealInterval.mul(ca, RealInterval.exact(b.quad[i][j])),
+                    RealInterval.mul(cb, RealInterval.exact(a.quad[i][j])),
+                );
+                out.quad[i][j] = assignCoeffSigned(&out.rem, RealInterval.add(cross_q, cross_lin));
+            }
+        }
+
+        // Enclose cubic (`L_A * Q_B + Q_A * L_B`), quartic (`Q_A * Q_B`), and interval remainder cross-terms!
+        const la = a.encloseLinearPart();
+        const qa = a.encloseQuadPart();
+        const lb = b.encloseLinearPart();
+        const qb = b.encloseQuadPart();
+
+        var pa_only = a;
+        pa_only.rem = RealInterval.exact(0.0);
+        const pa_range = pa_only.encloseRange();
+
+        const deg34 = RealInterval.add(
+            RealInterval.add(RealInterval.mul(la, qb), RealInterval.mul(qa, lb)),
+            RealInterval.mul(qa, qb),
+        );
+        const rem_cross = RealInterval.add(RealInterval.mul(pa_range, b.rem), RealInterval.mul(a.rem, rb));
+        out.rem = RealInterval.add(out.rem, RealInterval.add(deg34, rem_cross));
+        return out;
+    }
+
+    pub fn composeSeries2(
+        u: TaylorModelND,
+        d0: RealInterval,
+        d1: RealInterval,
+        d2: RealInterval,
+        lagrange3: RealInterval,
+    ) TaylorModelND {
+        const d: usize = u.dim;
+        var delta = u;
+        delta.c0 = 0.0;
+        const delta_sq = mul(delta, delta);
+        const t0 = constant(u.domain[0..d], d0);
+        const t1 = scaleIv(delta, d1);
+        const t2 = scaleIv(delta_sq, d2);
+        var out = add(t0, add(t1, t2));
+        out.rem = RealInterval.add(out.rem, lagrange3);
+        return out;
+    }
+
+    pub fn reciprocal(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or u_range.contains(0.0) or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi)) {
+            return constant(u.domain[0..d], RealInterval.div(RealInterval.exact(1.0), u_range));
+        }
+        if (u.c0 == 0.0) return constant(u.domain[0..d], RealInterval.div(RealInterval.exact(1.0), u_range));
+        const inv0 = RealInterval.div(RealInterval.exact(1.0), RealInterval.exact(u.c0));
+        const d1 = RealInterval.neg(RealInterval.sqr(inv0));
+        const d2 = inv0.powNat(3);
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        if (xi.contains(0.0)) return constant(u.domain[0..d], RealInterval.div(RealInterval.exact(1.0), u_range));
+        // `g'''(xi) / 6 = -1 / xi^4`
+        const lag3 = RealInterval.neg(RealInterval.div(d_iv.powNat(3), xi.powNat(4)));
+        return composeSeries2(u, inv0, d1, d2, lag3);
+    }
+
+    pub fn div(a: TaylorModelND, b: TaylorModelND) TaylorModelND {
+        const b_range = b.encloseRange();
+        if (b_range.empty or b_range.contains(0.0)) {
+            return constant(a.domain[0..a.dim], RealInterval.div(a.encloseRange(), b_range));
+        }
+        return mul(a, reciprocal(b));
+    }
+
+    pub fn exp(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi) or u_range.hi > 600.0) {
+            return constant(u.domain[0..d], RealInterval.exp(u_range));
+        }
+        const e0 = RealInterval.exp(RealInterval.exact(u.c0));
+        const half = RealInterval.exact(0.5);
+        const f6_iv = RealInterval.init(nextDown(1.0 / 6.0), nextUp(1.0 / 6.0));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const lag3 = RealInterval.mul(RealInterval.mul(RealInterval.exp(xi), f6_iv), d_iv.powNat(3));
+        return composeSeries2(u, e0, e0, RealInterval.mul(e0, half), lag3);
+    }
+
+    pub fn log(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or u_range.lo <= 0.0 or !std.math.isFinite(u_range.hi) or u.c0 <= 0.0) {
+            return constant(u.domain[0..d], RealInterval.log(u_range));
+        }
+        const l0 = RealInterval.log(RealInterval.exact(u.c0));
+        const inv0 = RealInterval.div(RealInterval.exact(1.0), RealInterval.exact(u.c0));
+        const d2 = RealInterval.mul(RealInterval.exact(-0.5), RealInterval.sqr(inv0));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const f3_iv = RealInterval.init(nextDown(1.0 / 3.0), nextUp(1.0 / 3.0));
+        const lag3 = RealInterval.mul(f3_iv, RealInterval.div(d_iv.powNat(3), xi.powNat(3)));
+        return composeSeries2(u, l0, inv0, d2, lag3);
+    }
+
+    pub fn sin(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi)) {
+            return constant(u.domain[0..d], RealInterval.sin(u_range));
+        }
+        const s0 = RealInterval.sin(RealInterval.exact(u.c0));
+        const c0 = RealInterval.cos(RealInterval.exact(u.c0));
+        const d2 = RealInterval.mul(RealInterval.exact(-0.5), s0);
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const f6_iv = RealInterval.init(nextDown(1.0 / 6.0), nextUp(1.0 / 6.0));
+        const lag3 = RealInterval.mul(RealInterval.neg(RealInterval.cos(xi)), RealInterval.mul(f6_iv, d_iv.powNat(3)));
+        return composeSeries2(u, s0, c0, d2, lag3);
+    }
+
+    pub fn cos(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi)) {
+            return constant(u.domain[0..d], RealInterval.cos(u_range));
+        }
+        const s0 = RealInterval.sin(RealInterval.exact(u.c0));
+        const c0 = RealInterval.cos(RealInterval.exact(u.c0));
+        const d1 = RealInterval.neg(s0);
+        const d2 = RealInterval.mul(RealInterval.exact(-0.5), c0);
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const f6_iv = RealInterval.init(nextDown(1.0 / 6.0), nextUp(1.0 / 6.0));
+        const lag3 = RealInterval.mul(RealInterval.sin(xi), RealInterval.mul(f6_iv, d_iv.powNat(3)));
+        return composeSeries2(u, c0, d1, d2, lag3);
+    }
+
+    pub fn sqrt(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or u_range.lo <= 0.0 or !std.math.isFinite(u_range.hi) or u.c0 <= 0.0) {
+            return constant(u.domain[0..d], RealInterval.sqrt(u_range));
+        }
+        const s0 = RealInterval.sqrt(RealInterval.exact(u.c0));
+        const d1 = RealInterval.div(RealInterval.exact(0.5), s0);
+        const d2 = RealInterval.div(RealInterval.exact(-0.125), RealInterval.mul(RealInterval.exact(u.c0), s0));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        // `g'''(xi) / 6 = (3/8 * xi^{-5/2}) / 6 = (1/16) / (xi^2 * sqrt(xi))`
+        const denom = RealInterval.mul(xi.powNat(2), RealInterval.sqrt(xi));
+        const lag3 = RealInterval.mul(RealInterval.exact(0.0625), RealInterval.div(d_iv.powNat(3), denom));
+        return composeSeries2(u, s0, d1, d2, lag3);
+    }
+
+    pub fn rsqrt(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or u_range.lo <= 0.0 or !std.math.isFinite(u_range.hi) or u.c0 <= 0.0) {
+            return constant(u.domain[0..d], RealInterval.rsqrt(u_range));
+        }
+        const r0 = RealInterval.rsqrt(RealInterval.exact(u.c0));
+        const d1 = RealInterval.mul(RealInterval.exact(-0.5), r0.powNat(3));
+        const d2 = RealInterval.mul(RealInterval.exact(0.375), r0.powNat(5));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const r_xi = RealInterval.rsqrt(xi);
+        // `g'''(xi) / 6 = (-15/8 * xi^{-7/2}) / 6 = -5/16 * rsqrt(xi)^7`
+        const lag3 = RealInterval.mul(RealInterval.exact(-0.3125), RealInterval.mul(r_xi.powNat(7), d_iv.powNat(3)));
+        return composeSeries2(u, r0, d1, d2, lag3);
+    }
+
+    pub fn sigmoid(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi)) {
+            return constant(u.domain[0..d], RealInterval.sigmoid(u_range));
+        }
+        const s0 = RealInterval.sigmoid(RealInterval.exact(u.c0));
+        const one = RealInterval.exact(1.0);
+        const d1 = RealInterval.mul(s0, RealInterval.sub(one, s0));
+        const d2 = RealInterval.mul(RealInterval.exact(0.5), RealInterval.mul(d1, RealInterval.sub(one, RealInterval.mul(RealInterval.exact(2.0), s0))));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const s_xi = RealInterval.sigmoid(xi);
+        const sp_xi = RealInterval.mul(s_xi, RealInterval.sub(one, s_xi));
+        const poly_s = RealInterval.add(
+            RealInterval.sub(one, RealInterval.mul(RealInterval.exact(6.0), s_xi)),
+            RealInterval.mul(RealInterval.exact(6.0), RealInterval.sqr(s_xi)),
+        );
+        const f6_iv = RealInterval.init(nextDown(1.0 / 6.0), nextUp(1.0 / 6.0));
+        const lag3 = RealInterval.mul(f6_iv, RealInterval.mul(RealInterval.mul(sp_xi, poly_s), d_iv.powNat(3)));
+        return composeSeries2(u, s0, d1, d2, lag3);
+    }
+
+    pub fn tanh(u: TaylorModelND) TaylorModelND {
+        const d: usize = u.dim;
+        const u_range = u.encloseRange();
+        if (u_range.empty or !std.math.isFinite(u_range.lo) or !std.math.isFinite(u_range.hi)) {
+            return constant(u.domain[0..d], RealInterval.tanh(u_range));
+        }
+        const t0 = RealInterval.tanh(RealInterval.exact(u.c0));
+        const one = RealInterval.exact(1.0);
+        const sech2_0 = RealInterval.sub(one, RealInterval.sqr(t0));
+        const d1 = sech2_0;
+        const d2 = RealInterval.neg(RealInterval.mul(t0, sech2_0));
+        var delta = u;
+        delta.c0 = 0.0;
+        const d_iv = delta.encloseRange();
+        const xi = RealInterval.hull(RealInterval.exact(u.c0), u_range);
+        const t_xi = RealInterval.tanh(xi);
+        const sech2_xi = RealInterval.sub(one, RealInterval.sqr(t_xi));
+        const factor = RealInterval.sub(RealInterval.mul(RealInterval.exact(3.0), RealInterval.sqr(t_xi)), one);
+        const f3_iv = RealInterval.init(nextDown(1.0 / 3.0), nextUp(1.0 / 3.0));
+        // `tanh'''(xi) / 6 = -2 * sech^2 * (1 - 3*t^2) / 6 = (1/3) * sech^2 * (3*t^2 - 1)`
+        const lag3 = RealInterval.mul(f3_iv, RealInterval.mul(RealInterval.mul(sech2_xi, factor), d_iv.powNat(3)));
+        return composeSeries2(u, t0, d1, d2, lag3);
+    }
+
+    pub fn silu(u: TaylorModelND) TaylorModelND {
+        return mul(u, sigmoid(u));
+    }
+};
 // ===========================================================================
 // Symbolic `QF_NRA_TRANS` DAG, Exact Derivative/MVT Contractor, & Adaptive Solver
 // ===========================================================================
@@ -1180,6 +1789,7 @@ pub const CmpKind = enum(u8) {
 pub const TransAtom = struct {
     expr: TransNodeId,
     kind: CmpKind,
+    req_node: ?TransNodeId = null,
 };
 
 /// Exact derivative enclosure `f'(I)` for Mean-Value / Lipschitz difference tightening!
@@ -1216,7 +1826,7 @@ pub fn evalUnaryDeriv(op: UnaryOp, arg_iv: RealInterval) RealInterval {
             break :blk RealInterval.init(@max(0.0, raw.lo), @min(0.25, raw.hi));
         },
         .silu => blk: {
-            // `silu'(x) = s + x * s * (1 - s)`:
+            // `silu'(x) = s(x) + x * s(x) * s(-x)`:
             // Unique global extrema at `+-x_c` (`x_c = 2.3993572805...`) with `silu'(+-x_c) in [-0.09983933, +1.09983933]`!
             const XC_LO: f64 = 2.399357280;
             const XC_HI: f64 = 2.399357282;
@@ -1226,11 +1836,34 @@ pub fn evalUnaryDeriv(op: UnaryOp, arg_iv: RealInterval) RealInterval {
                 fn at(x: f64) RealInterval {
                     if (x == -std.math.inf(f64)) return RealInterval.exact(0.0);
                     if (x == std.math.inf(f64)) return RealInterval.exact(1.0);
-                    if (x > 40.0) return RealInterval.init(1.0, nextUp(1.0));
-                    if (x < -40.0) return RealInterval.init(nextDown(0.0), 0.0);
-                    const s = RealInterval.sigmoid(RealInterval.exact(x));
-                    const s1ms = RealInterval.sub(RealInterval.exact(0.25), RealInterval.sqr(RealInterval.sub(s, RealInterval.exact(0.5))));
-                    return RealInterval.add(s, RealInterval.mul(RealInterval.exact(x), s1ms));
+                    if (x == 0.0) return RealInterval.exact(0.5);
+                    if (x < -760.0) return RealInterval.init(-std.math.floatTrueMin(f64), 0.0);
+                    if (x > 760.0) return RealInterval.init(1.0, nextUp(1.0));
+                    if (x < -40.0) {
+                        // Exact log-shifted negative tail `silu'(x) = (e^{2x} - e^{x + ln(-1 - x)}) / (1 + e^x)^2`!
+                        const m1mx = RealInterval.sub(RealInterval.exact(-1.0), RealInterval.exact(x));
+                        const e_neg_term = RealInterval.exp(RealInterval.add(RealInterval.exact(x), RealInterval.log(m1mx)));
+                        const ex = RealInterval.exp(RealInterval.exact(x));
+                        const e2x = RealInterval.sqr(ex);
+                        const denom = RealInterval.sqr(RealInterval.add(RealInterval.exact(1.0), ex));
+                        return RealInterval.div(RealInterval.sub(e2x, e_neg_term), denom);
+                    }
+                    const s_pos = RealInterval.sigmoid(RealInterval.exact(x));
+                    const s_neg = RealInterval.sigmoid(RealInterval.exact(-x));
+                    if (x < 0.0) {
+                        return RealInterval.mul(
+                            s_pos,
+                            RealInterval.add(RealInterval.exact(1.0), RealInterval.mul(RealInterval.exact(x), s_neg)),
+                        );
+                    }
+                    // Cancellation-free positive form: `1 + (x * s(x) - 1) * s(-x)`!
+                    return RealInterval.add(
+                        RealInterval.exact(1.0),
+                        RealInterval.mul(
+                            RealInterval.sub(RealInterval.mul(RealInterval.exact(x), s_pos), RealInterval.exact(1.0)),
+                            s_neg,
+                        ),
+                    );
                 }
             }.at;
             var res = RealInterval.hull(evalPt(arg_iv.lo), evalPt(arg_iv.hi));
@@ -1259,6 +1892,40 @@ pub const BoundCheckResult = struct {
     enclosure: RealInterval,
 };
 
+pub const OptDirection = enum(u8) {
+    minimize,
+    maximize,
+};
+
+pub const OptStatus = enum(u8) {
+    /// At least one concrete witness point was proved to satisfy all constraints; `opt_bounds` soundly brackets `f*`.
+    sat,
+    /// Every region of the search domain was proved to violate at least one constraint (`empty feasible set`).
+    unsat,
+    /// Neither proved feasible nor proved infeasible within subdivision budget / interval precision.
+    unknown,
+};
+
+pub const OptTransResult = struct {
+    status: OptStatus = .unknown,
+    /// True iff `status == .sat` (a verified feasible witness point exists).
+    feasible: bool = false,
+    /// True iff unsplit/budget-limited regions remained or `opt_bounds.width() > tol`.
+    incomplete: bool = false,
+    /// When `status == .sat`, rigorous outward bracket `[lo, hi]` guaranteed to contain `f*`.
+    /// When `status == .unsat`, `RealInterval.empty_set`.
+    /// When `status == .unknown`, outward hull over unrefuted regions (unverified conditional range, NOT a certified optimum).
+    opt_bounds: RealInterval,
+    /// Best verified feasible witness point (`caller frees if witness.len > 0`).
+    witness: []f64 = &.{},
+    boxes_explored: usize = 0,
+
+    pub fn deinit(self: *OptTransResult, allocator: Allocator) void {
+        if (self.witness.len > 0) allocator.free(self.witness);
+        self.witness = &.{};
+    }
+};
+
 pub const TransResult = union(enum) {
     sat: []f64,
     unsat,
@@ -1279,6 +1946,9 @@ pub const TransSolver = struct {
     nodes: std.ArrayList(TransNode) = .empty,
     /// Conjunction of DNF clauses (each clause is a disjunction of `TransAtom`s; unit clauses are pure conjunctions!).
     clauses: std.ArrayList([]TransAtom) = .empty,
+    /// Partial/transcendental nodes bound inside active assertions (e.g. `let`-bound `(log x)` or `(/ 1 x)`
+    /// that algebraically cancel in `y - y`), which MUST remain defined on every feasible box and witness!
+    required_defined_nodes: std.ArrayList(TransNodeId) = .empty,
     max_boxes: usize = 4096,
 
     pub fn init(allocator: Allocator) TransSolver {
@@ -1292,6 +1962,14 @@ pub const TransSolver = struct {
         self.nodes.deinit(self.allocator);
         for (self.clauses.items) |cl| if (cl.len > 0) self.allocator.free(cl);
         self.clauses.deinit(self.allocator);
+        self.required_defined_nodes.deinit(self.allocator);
+    }
+
+    pub fn addRequiredDefinedNode(self: *TransSolver, nid: TransNodeId) Allocator.Error!void {
+        for (self.required_defined_nodes.items) |existing| {
+            if (existing == nid) return;
+        }
+        try self.required_defined_nodes.append(self.allocator, nid);
     }
 
     pub fn addVar(self: *TransSolver, name: []const u8, domain: RealInterval) Allocator.Error!u32 {
@@ -1395,7 +2073,7 @@ pub const TransSolver = struct {
             return self.mkConstInterval(folded);
         }
 
-        // Exact algebraic canonicalizations (sound on finite reals):
+        // Exact algebraic canonicalizations (only applied when cancelled subterms are total & finite everywhere on R^n!):
         switch (op) {
             .add => {
                 if (nl == .constant and nl.constant.lo == 0.0 and nl.constant.hi == 0.0) return rhs;
@@ -1405,8 +2083,25 @@ pub const TransSolver = struct {
                     return self.mkBinary(.mul, two, lhs);
                 }
                 // `a + (-a) -> 0`
-                if (nl == .unary and nl.unary.op == .neg and nl.unary.arg == rhs) return self.mkConst(0.0);
-                if (nr == .unary and nr.unary.op == .neg and nr.unary.arg == lhs) return self.mkConst(0.0);
+                if (nl == .unary and nl.unary.op == .neg and nl.unary.arg == rhs and self.isTotalEverywhere(rhs)) return self.mkConst(0.0);
+                if (nr == .unary and nr.unary.op == .neg and nr.unary.arg == lhs and self.isTotalEverywhere(lhs)) return self.mkConst(0.0);
+
+                // Telescoping difference cancellation `(A - B) + B -> A`, `(A - B) + (B - C) -> A - C`
+                // (preserving total-domain preconditions on cancelled subterms!):
+                if (nl == .binary and nl.binary.op == .sub) {
+                    if (nl.binary.rhs == rhs and self.isTotalEverywhere(rhs)) return nl.binary.lhs;
+                    if (nr == .binary and nr.binary.op == .sub) {
+                        if (nl.binary.rhs == nr.binary.lhs and self.isTotalEverywhere(nl.binary.rhs)) {
+                            return self.mkBinary(.sub, nl.binary.lhs, nr.binary.rhs);
+                        }
+                        if (nl.binary.lhs == nr.binary.rhs and self.isTotalEverywhere(nl.binary.lhs)) {
+                            return self.mkBinary(.sub, nr.binary.lhs, nl.binary.rhs);
+                        }
+                    }
+                }
+                if (nr == .binary and nr.binary.op == .sub and nr.binary.rhs == lhs and self.isTotalEverywhere(lhs)) {
+                    return nr.binary.lhs;
+                }
 
                 // Common-denominator fraction fusion `(A / D) + (B / D) -> (A + B) / D`!
                 if (nl == .binary and nl.binary.op == .div and nr == .binary and nr.binary.op == .div and nl.binary.rhs == nr.binary.rhs) {
@@ -1417,7 +2112,7 @@ pub const TransSolver = struct {
                 // Pythagorean identity `sin(u)^2 + cos(u)^2 -> 1`!
                 if (self.matchTrigSq(lhs)) |tl| {
                     if (self.matchTrigSq(rhs)) |tr| {
-                        if (tl.arg == tr.arg and tl.is_cos != tr.is_cos) {
+                        if (tl.arg == tr.arg and tl.is_cos != tr.is_cos and self.isTotalEverywhere(tl.arg)) {
                             return self.mkConst(1.0);
                         }
                     }
@@ -1428,9 +2123,14 @@ pub const TransSolver = struct {
                 }
             },
             .sub => {
-                if (lhs == rhs) return self.mkConst(0.0);
+                if (lhs == rhs and self.isTotalEverywhere(lhs)) return self.mkConst(0.0);
                 if (nr == .constant and nr.constant.lo == 0.0 and nr.constant.hi == 0.0) return lhs;
                 if (nl == .constant and nl.constant.lo == 0.0 and nl.constant.hi == 0.0) return self.mkUnary(.neg, rhs);
+                // `(A + B) - B -> A`, `(A + B) - A -> B`
+                if (nl == .binary and nl.binary.op == .add) {
+                    if (nl.binary.lhs == rhs and self.isTotalEverywhere(rhs)) return nl.binary.rhs;
+                    if (nl.binary.rhs == rhs and self.isTotalEverywhere(rhs)) return nl.binary.lhs;
+                }
                 if (nl == .binary and nl.binary.op == .div and nr == .binary and nr.binary.op == .div and nl.binary.rhs == nr.binary.rhs) {
                     const num_diff = try self.mkBinary(.sub, nl.binary.lhs, nr.binary.lhs);
                     return self.mkBinary(.div, num_diff, nl.binary.rhs);
@@ -1441,6 +2141,26 @@ pub const TransSolver = struct {
                 if (nr == .constant and nr.constant.lo == 1.0 and nr.constant.hi == 1.0) return lhs;
                 if (nl == .constant and nl.constant.lo == -1.0 and nl.constant.hi == -1.0) return self.mkUnary(.neg, rhs);
                 if (nr == .constant and nr.constant.lo == -1.0 and nr.constant.hi == -1.0) return self.mkUnary(.neg, lhs);
+                // Exact exponential product law `exp(A) * exp(B) -> exp(A + B)`!
+                if (nl == .unary and nl.unary.op == .exp and nr == .unary and nr.unary.op == .exp) {
+                    const arg_sum = try self.mkBinary(.add, nl.unary.arg, nr.unary.arg);
+                    return self.mkUnary(.exp, arg_sum);
+                }
+                // Distribute `exp(C) * (A + B)` when `A, B` are `exp`-sums (`(exp(x0 - m1) + exp(x1 - m1)) * exp(m1 - m2)`)!
+                if (nl == .unary and nl.unary.op == .exp and nr == .binary and nr.binary.op == .add and
+                    self.isExpSumNode(nr.binary.lhs) and self.isExpSumNode(nr.binary.rhs))
+                {
+                    const p1 = try self.mkBinary(.mul, lhs, nr.binary.lhs);
+                    const p2 = try self.mkBinary(.mul, lhs, nr.binary.rhs);
+                    return self.mkBinary(.add, p1, p2);
+                }
+                if (nr == .unary and nr.unary.op == .exp and nl == .binary and nl.binary.op == .add and
+                    self.isExpSumNode(nl.binary.lhs) and self.isExpSumNode(nl.binary.rhs))
+                {
+                    const p1 = try self.mkBinary(.mul, nl.binary.lhs, rhs);
+                    const p2 = try self.mkBinary(.mul, nl.binary.rhs, rhs);
+                    return self.mkBinary(.add, p1, p2);
+                }
                 // Canonicalize `u * sigmoid(u) -> silu(u)` so SiLU extremum & derivative theorems apply automatically!
                 if (nr == .unary and nr.unary.op == .sigmoid and nr.unary.arg == lhs) {
                     return self.mkUnary(.silu, lhs);
@@ -1451,6 +2171,13 @@ pub const TransSolver = struct {
             },
             .div => {
                 if (nr == .constant and nr.constant.lo == 1.0 and nr.constant.hi == 1.0) return lhs;
+                // Strictly positive `D / D -> 1` when `D` is a finite sum of `exp(...)`!
+                if (lhs == rhs and self.isExpSumNode(lhs) and self.isTotalEverywhere(lhs)) return self.mkConst(1.0);
+                // Exact exponential quotient `exp(A) / exp(B) -> exp(A - B)`!
+                if (nl == .unary and nl.unary.op == .exp and nr == .unary and nr.unary.op == .exp) {
+                    const arg_diff = try self.mkBinary(.sub, nl.unary.arg, nr.unary.arg);
+                    return self.mkUnary(.exp, arg_diff);
+                }
                 // Canonicalize `1.0 / sqrt(u) -> rsqrt(u)`!
                 if (nl == .constant and nl.constant.lo == 1.0 and nl.constant.hi == 1.0 and nr == .unary and nr.unary.op == .sqrt) {
                     return self.mkUnary(.rsqrt, nr.unary.arg);
@@ -1476,6 +2203,39 @@ pub const TransSolver = struct {
         const id: TransNodeId = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
         return id;
+    }
+
+    /// Returns true iff `nid` is defined and finite for every finite real assignment to all variables
+    /// (excluding partial operations `log`, `sqrt`, `rsqrt`, and divisions whose denominator may touch 0).
+    pub fn isTotalEverywhere(self: *const TransSolver, nid: TransNodeId) bool {
+        return switch (self.nodes.items[nid]) {
+            .constant => |c| !c.empty and std.math.isFinite(c.lo) and std.math.isFinite(c.hi),
+            .variable => true,
+            .unary => |u| switch (u.op) {
+                .log, .sqrt, .rsqrt => false,
+                .neg, .abs, .exp, .tanh, .sigmoid, .silu, .sin, .cos => self.isTotalEverywhere(u.arg),
+            },
+            .binary => |b| switch (b.op) {
+                .add, .sub, .mul, .min, .max => self.isTotalEverywhere(b.lhs) and self.isTotalEverywhere(b.rhs),
+                .div => blk: {
+                    if (!self.isTotalEverywhere(b.lhs) or !self.isTotalEverywhere(b.rhs)) break :blk false;
+                    const rn = self.nodes.items[b.rhs];
+                    if (rn == .constant and !rn.constant.empty and (rn.constant.lo > 0.0 or rn.constant.hi < 0.0)) break :blk true;
+                    if (self.isExpSumNode(b.rhs)) break :blk true;
+                    if (self.matchOnePlusExpNeg(b.rhs) != null) break :blk true;
+                    break :blk false;
+                },
+            },
+        };
+    }
+
+    fn isExpSumNode(self: *const TransSolver, nid: TransNodeId) bool {
+        const nd = self.nodes.items[nid];
+        if (nd == .unary and nd.unary.op == .exp) return true;
+        if (nd == .binary and nd.binary.op == .add) {
+            return self.isExpSumNode(nd.binary.lhs) and self.isExpSumNode(nd.binary.rhs);
+        }
+        return false;
     }
 
     fn matchTrigSq(self: *const TransSolver, nid: TransNodeId) ?struct { arg: TransNodeId, is_cos: bool } {
@@ -1527,8 +2287,9 @@ pub const TransSolver = struct {
                         const b_id = p2.factor;
                         const theta = p1.theta;
                         // Check `s_nd` is `a*sin(theta) + b*cos(theta)` (in either order)
-                        if (self.matchAddRotPair(s_nd.binary.lhs, s_nd.binary.rhs, a_id, b_id, theta) or
-                            self.matchAddRotPair(s_nd.binary.rhs, s_nd.binary.lhs, a_id, b_id, theta))
+                        if ((self.matchAddRotPair(s_nd.binary.lhs, s_nd.binary.rhs, a_id, b_id, theta) or
+                            self.matchAddRotPair(s_nd.binary.rhs, s_nd.binary.lhs, a_id, b_id, theta)) and
+                            self.isTotalEverywhere(a_id) and self.isTotalEverywhere(b_id) and self.isTotalEverywhere(theta))
                         {
                             const a2 = try self.mkBinary(.mul, a_id, a_id);
                             const b2 = try self.mkBinary(.mul, b_id, b_id);
@@ -1649,17 +2410,22 @@ pub const TransSolver = struct {
                         .max => RealInterval.max(lv, rv),
                     };
 
-                    // Mean-Value Theorem tightening on `f(u) - f(v)`:
-                    // `f(u) - f(v) in f'(hull(U, V)) * (u - v)`!
+                    // Mean-Value Theorem tightening on `f(u) - f(v)` (when `f` is continuous on `hull(U, V)`):
                     if (b.op == .sub) {
                         const nl = self.nodes.items[b.lhs];
                         const nr = self.nodes.items[b.rhs];
                         if (nl == .unary and nr == .unary and nl.unary.op == nr.unary.op) {
                             const u_iv = vals_out[nl.unary.arg];
                             const v_iv = vals_out[nr.unary.arg];
-                            if (!u_iv.empty and !v_iv.empty) {
+                            const op_u = nl.unary.op;
+                            const domain_ok = !u_iv.empty and !v_iv.empty and switch (op_u) {
+                                .log, .rsqrt => u_iv.lo > 0.0 and v_iv.lo > 0.0,
+                                .sqrt => u_iv.lo >= 0.0 and v_iv.lo >= 0.0,
+                                else => true,
+                            };
+                            if (domain_ok) {
                                 const diff_uv = self.encloseLinearDiff(nl.unary.arg, nr.unary.arg, box, vals_out);
-                                const d_iv = evalUnaryDeriv(nl.unary.op, RealInterval.hull(u_iv, v_iv));
+                                const d_iv = evalUnaryDeriv(op_u, RealInterval.hull(u_iv, v_iv));
                                 const mvt = RealInterval.mul(d_iv, diff_uv);
                                 raw = RealInterval.intersect(raw, mvt);
                             }
@@ -1770,7 +2536,7 @@ pub const TransSolver = struct {
         box: []const RealInterval,
         vals: []const RealInterval,
     ) RealInterval {
-        if (a_id == b_id) return RealInterval.exact(0.0);
+        if (a_id == b_id and self.isTotalEverywhere(a_id) and !vals[a_id].empty) return RealInterval.exact(0.0);
         // Check if `a_id` and `b_id` share a single variable (`TaylorModel1D` cancels correlated difference)!
         if (self.singleVarOfSubtree(a_id, b_id)) |vid| {
             const dom = box[vid];
@@ -1874,7 +2640,96 @@ pub const TransSolver = struct {
         }
     }
 
-    /// Evaluates tightest enclosure of `nid` on `box` combining `evalAllOnBox` + `TaylorModel1D` (when 1D & bounded)!
+    fn collectActiveVarsND(
+        self: *const TransSolver,
+        nid: TransNodeId,
+        vars_out: *[TaylorModelND.max_dim]u32,
+        count: *usize,
+    ) bool {
+        switch (self.nodes.items[nid]) {
+            .constant => return true,
+            .variable => |v| {
+                for (vars_out[0..count.*]) |ev| {
+                    if (ev == v) return true;
+                }
+                if (count.* >= TaylorModelND.max_dim) return false;
+                vars_out[count.*] = v;
+                count.* += 1;
+                return true;
+            },
+            .unary => |u| return self.collectActiveVarsND(u.arg, vars_out, count),
+            .binary => |b| {
+                if (!self.collectActiveVarsND(b.lhs, vars_out, count)) return false;
+                if (b.lhs == b.rhs) return true;
+                return self.collectActiveVarsND(b.rhs, vars_out, count);
+            },
+        }
+    }
+
+    pub fn evalTaylorND(
+        self: *const TransSolver,
+        nid: TransNodeId,
+        active_vars: []const u32,
+        sub_domains: []const RealInterval,
+        full_box: []const RealInterval,
+    ) TaylorModelND {
+        switch (self.nodes.items[nid]) {
+            .constant => |c| return TaylorModelND.constant(sub_domains, c),
+            .variable => |v| {
+                for (active_vars, 0..) |av, idx| {
+                    if (av == v) return TaylorModelND.variable(sub_domains, idx);
+                }
+                return TaylorModelND.constant(sub_domains, full_box[v]);
+            },
+            .unary => |u| {
+                const sub_tm = self.evalTaylorND(u.arg, active_vars, sub_domains, full_box);
+                return switch (u.op) {
+                    .neg => TaylorModelND.neg(sub_tm),
+                    .abs => blk: {
+                        const r = sub_tm.encloseRange();
+                        if (r.lo >= 0.0) break :blk sub_tm;
+                        if (r.hi <= 0.0) break :blk TaylorModelND.neg(sub_tm);
+                        break :blk TaylorModelND.constant(sub_domains, RealInterval.abs(r));
+                    },
+                    .sqrt => TaylorModelND.sqrt(sub_tm),
+                    .exp => TaylorModelND.exp(sub_tm),
+                    .log => TaylorModelND.log(sub_tm),
+                    .tanh => TaylorModelND.tanh(sub_tm),
+                    .sigmoid => TaylorModelND.sigmoid(sub_tm),
+                    .silu => TaylorModelND.silu(sub_tm),
+                    .rsqrt => TaylorModelND.rsqrt(sub_tm),
+                    .sin => TaylorModelND.sin(sub_tm),
+                    .cos => TaylorModelND.cos(sub_tm),
+                };
+            },
+            .binary => |b| {
+                const lt = self.evalTaylorND(b.lhs, active_vars, sub_domains, full_box);
+                const rt = if (b.lhs == b.rhs) lt else self.evalTaylorND(b.rhs, active_vars, sub_domains, full_box);
+                return switch (b.op) {
+                    .add => TaylorModelND.add(lt, rt),
+                    .sub => TaylorModelND.sub(lt, rt),
+                    .mul => TaylorModelND.mul(lt, rt),
+                    .div => TaylorModelND.div(lt, rt),
+                    .min => blk: {
+                        const lr = lt.encloseRange();
+                        const rr = rt.encloseRange();
+                        if (lr.hi <= rr.lo) break :blk lt;
+                        if (rr.hi <= lr.lo) break :blk rt;
+                        break :blk TaylorModelND.constant(sub_domains, RealInterval.min(lr, rr));
+                    },
+                    .max => blk: {
+                        const lr = lt.encloseRange();
+                        const rr = rt.encloseRange();
+                        if (lr.lo >= rr.hi) break :blk lt;
+                        if (rr.lo >= lr.hi) break :blk rt;
+                        break :blk TaylorModelND.constant(sub_domains, RealInterval.max(lr, rr));
+                    },
+                };
+            },
+        }
+    }
+
+    /// Evaluates tightest enclosure of `nid` on `box` combining `evalAllOnBox` + `TaylorModel1D` (1D) + `TaylorModelND` (2D–6D)!
     pub fn encloseNodeOnBox(
         self: *const TransSolver,
         nid: TransNodeId,
@@ -1890,8 +2745,95 @@ pub const TransSolver = struct {
                 const tm = self.evalTaylor1D(nid, vid, dom);
                 iv = RealInterval.intersect(iv, tm.encloseRange());
             }
+            return iv;
+        }
+
+        var active_vars: [TaylorModelND.max_dim]u32 = undefined;
+        var active_cnt: usize = 0;
+        if (self.collectActiveVarsND(nid, &active_vars, &active_cnt) and active_cnt >= 2 and active_cnt <= TaylorModelND.max_dim) {
+            var sub_doms: [TaylorModelND.max_dim]RealInterval = undefined;
+            var all_bounded = true;
+            for (0..active_cnt) |k| {
+                const dom = box[active_vars[k]];
+                if (dom.empty or !std.math.isFinite(dom.lo) or !std.math.isFinite(dom.hi) or subUp(dom.hi, dom.lo) > 12.0) {
+                    all_bounded = false;
+                    break;
+                }
+                sub_doms[k] = dom;
+            }
+            if (all_bounded) {
+                const tm_nd = self.evalTaylorND(nid, active_vars[0..active_cnt], sub_doms[0..active_cnt], box);
+                const nd_iv = tm_nd.encloseRange();
+                if (!nd_iv.empty) {
+                    iv = RealInterval.intersect(iv, nd_iv);
+                }
+
+                // Mean-Value `TaylorModelND` contraction for `g(u) - g(v)` (`cancels shared linear/quadratic terms in u - v!`):
+                const top_nd = self.nodes.items[nid];
+                if (top_nd == .binary and top_nd.binary.op == .sub) {
+                    const nl = self.nodes.items[top_nd.binary.lhs];
+                    const nr = self.nodes.items[top_nd.binary.rhs];
+                    if (nl == .unary and nr == .unary and nl.unary.op == nr.unary.op) {
+                        const u_iv = vals_scratch[nl.unary.arg];
+                        const v_iv = vals_scratch[nr.unary.arg];
+                        const hull_uv = RealInterval.hull(u_iv, v_iv);
+                        if (!hull_uv.empty) {
+                            if (encloseUnaryDeriv(nl.unary.op, hull_uv)) |deriv_iv| {
+                                const tm_u = self.evalTaylorND(nl.unary.arg, active_vars[0..active_cnt], sub_doms[0..active_cnt], box);
+                                const tm_v = self.evalTaylorND(nr.unary.arg, active_vars[0..active_cnt], sub_doms[0..active_cnt], box);
+                                const diff_iv = TaylorModelND.sub(tm_u, tm_v).encloseRange();
+                                const mvt_iv = RealInterval.mul(deriv_iv, diff_iv);
+                                if (!mvt_iv.empty) {
+                                    iv = RealInterval.intersect(iv, mvt_iv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return iv;
+    }
+
+    fn encloseUnaryDeriv(op: UnaryOp, h: RealInterval) ?RealInterval {
+        if (h.empty) return null;
+        return switch (op) {
+            .neg => RealInterval.exact(-1.0),
+            .abs => RealInterval.init(-1.0, 1.0),
+            .exp => RealInterval.exp(h),
+            .log => if (h.lo > 0.0) RealInterval.div(RealInterval.exact(1.0), h) else null,
+            .sin => RealInterval.cos(h),
+            .cos => RealInterval.neg(RealInterval.sin(h)),
+            .sqrt => if (h.lo > 0.0) RealInterval.div(RealInterval.exact(0.5), RealInterval.sqrt(h)) else null,
+            .rsqrt => if (h.lo > 0.0) RealInterval.mul(RealInterval.exact(-0.5), RealInterval.rsqrt(h).powNat(3)) else null,
+            .sigmoid => blk: {
+                const s = RealInterval.sigmoid(h);
+                var d_iv = RealInterval.hull(
+                    RealInterval.mul(RealInterval.exact(s.lo), RealInterval.sub(RealInterval.exact(1.0), RealInterval.exact(s.lo))),
+                    RealInterval.mul(RealInterval.exact(s.hi), RealInterval.sub(RealInterval.exact(1.0), RealInterval.exact(s.hi))),
+                );
+                if (s.contains(0.5)) d_iv = RealInterval.hull(d_iv, RealInterval.exact(0.25));
+                break :blk RealInterval.intersect(d_iv, RealInterval.init(0.0, 0.25));
+            },
+            .tanh => blk: {
+                const t = RealInterval.tanh(h);
+                break :blk RealInterval.intersect(
+                    RealInterval.sub(RealInterval.exact(1.0), RealInterval.sqr(t)),
+                    RealInterval.init(0.0, 1.0),
+                );
+            },
+            .silu => evalUnaryDeriv(.silu, h),
+        };
+    }
+
+    fn isSplittableInterval(b: RealInterval) bool {
+        if (b.empty) return false;
+        if (!std.math.isFinite(b.lo) or !std.math.isFinite(b.hi)) return b.lo < b.hi;
+        if (b.lo >= b.hi) return false;
+        const mid = b.midpoint();
+        if (mid <= b.lo or mid >= b.hi) return false;
+        const scale = @max(std.math.floatTrueMin(f64), @max(@abs(b.lo), @abs(b.hi)) * std.math.floatEps(f64));
+        return subUp(b.hi, b.lo) > 4.0 * scale;
     }
 
     // --- HC4 Forward-Backward Monotone Contractor ---
@@ -2059,10 +3001,20 @@ pub const TransSolver = struct {
     fn contractBoxHC4(self: *const TransSolver, box: []RealInterval, vals: []RealInterval) bool {
         for (0..3) |_| {
             for (box) |b| if (b.empty) return false;
+            for (self.required_defined_nodes.items) |req_nid| {
+                const req_iv = self.encloseNodeOnBox(req_nid, box, vals);
+                if (req_iv.empty) return false;
+                if (!self.contractBackward(req_nid, RealInterval.entire, box, vals)) return false;
+            }
             for (self.clauses.items) |cl| {
                 if (cl.len == 0) return false;
                 if (cl.len == 1) {
                     const a = cl[0];
+                    if (a.req_node) |rn| {
+                        const rn_iv = self.encloseNodeOnBox(rn, box, vals);
+                        if (rn_iv.empty) return false;
+                        if (!self.contractBackward(rn, RealInterval.entire, box, vals)) return false;
+                    }
                     const iv = self.encloseNodeOnBox(a.expr, box, vals);
                     if (evalAtomInterval(iv, a.kind) == .definitely_false) return false;
                     const tgt: ?RealInterval = switch (a.kind) {
@@ -2079,6 +3031,16 @@ pub const TransSolver = struct {
                     var last_active: TransAtom = undefined;
                     var satisfied = false;
                     for (cl) |a| {
+                        if (a.req_node) |rn| {
+                            if (vals[rn].empty) continue;
+                            if (!self.isSubtreeTotallyDefinedOnBox(rn, vals)) {
+                                if (evalAtomInterval(vals[a.expr], a.kind) != .definitely_false) {
+                                    active_count += 1;
+                                    last_active = a;
+                                }
+                                continue;
+                            }
+                        }
                         const st = evalAtomInterval(vals[a.expr], a.kind);
                         if (st == .definitely_true) {
                             satisfied = true;
@@ -2092,6 +3054,9 @@ pub const TransSolver = struct {
                     if (!satisfied) {
                         if (active_count == 0) return false;
                         if (active_count == 1) {
+                            if (last_active.req_node) |rn| {
+                                if (!self.contractBackward(rn, RealInterval.entire, box, vals)) return false;
+                            }
                             const tgt: ?RealInterval = switch (last_active.kind) {
                                 .le, .lt => RealInterval.init(-std.math.inf(f64), 0.0),
                                 .eq => RealInterval.exact(0.0),
@@ -2108,6 +3073,46 @@ pub const TransSolver = struct {
         return true;
     }
 
+    pub fn isSubtreeTotallyDefinedOnBox(self: *const TransSolver, nid: TransNodeId, vals: []const RealInterval) bool {
+        if (vals[nid].empty) return false;
+        return switch (self.nodes.items[nid]) {
+            .constant, .variable => true,
+            .unary => |u| switch (u.op) {
+                .log, .rsqrt => !vals[u.arg].empty and vals[u.arg].lo > 0.0 and self.isSubtreeTotallyDefinedOnBox(u.arg, vals),
+                .sqrt => !vals[u.arg].empty and vals[u.arg].lo >= 0.0 and self.isSubtreeTotallyDefinedOnBox(u.arg, vals),
+                else => self.isSubtreeTotallyDefinedOnBox(u.arg, vals),
+            },
+            .binary => |b| switch (b.op) {
+                .div => !vals[b.rhs].empty and !(vals[b.rhs].lo <= 0.0 and vals[b.rhs].hi >= 0.0) and
+                    self.isSubtreeTotallyDefinedOnBox(b.lhs, vals) and self.isSubtreeTotallyDefinedOnBox(b.rhs, vals),
+                else => self.isSubtreeTotallyDefinedOnBox(b.lhs, vals) and self.isSubtreeTotallyDefinedOnBox(b.rhs, vals),
+            },
+        };
+    }
+
+    const isSubtreeDefinedAtPoint = isSubtreeTotallyDefinedOnBox;
+
+    fn isAtomTotallyDefinedOnBox(self: *const TransSolver, a: TransAtom, vals: []const RealInterval) bool {
+        if (a.req_node) |rn| {
+            if (!self.isSubtreeTotallyDefinedOnBox(rn, vals)) return false;
+        }
+        return self.isSubtreeTotallyDefinedOnBox(a.expr, vals);
+    }
+
+    fn isAtomEmptyOnBox(a: TransAtom, vals: []const RealInterval) bool {
+        if (a.req_node) |rn| {
+            if (vals[rn].empty) return true;
+        }
+        return vals[a.expr].empty;
+    }
+
+    fn areRequiredNodesTotallyDefinedOnBox(self: *const TransSolver, vals: []const RealInterval) bool {
+        for (self.required_defined_nodes.items) |req_nid| {
+            if (!self.isSubtreeTotallyDefinedOnBox(req_nid, vals)) return false;
+        }
+        return true;
+    }
+
     fn checkConcretePoint(
         self: *const TransSolver,
         pt: []const f64,
@@ -2119,10 +3124,13 @@ pub const TransSolver = struct {
             pt_box_scratch[i] = RealInterval.exact(v);
         }
         self.evalAllOnBox(pt_box_scratch, vals_scratch);
+        if (!self.areRequiredNodesTotallyDefinedOnBox(vals_scratch)) return false;
         for (self.clauses.items) |cl| {
             var clause_ok = false;
             for (cl) |a| {
-                if (evalAtomInterval(vals_scratch[a.expr], a.kind) == .definitely_true) {
+                if (self.isAtomTotallyDefinedOnBox(a, vals_scratch) and
+                    evalAtomInterval(vals_scratch[a.expr], a.kind) == .definitely_true)
+                {
                     clause_ok = true;
                     break;
                 }
@@ -2140,11 +3148,19 @@ pub const TransSolver = struct {
 
         if (n == 0) {
             self.evalAllOnBox(&.{}, vals_scratch);
+            for (self.required_defined_nodes.items) |req_nid| {
+                if (vals_scratch[req_nid].empty) return .unsat;
+                if (!self.isSubtreeDefinedAtPoint(req_nid, vals_scratch)) return .unknown;
+            }
             var any_indet = false;
             for (self.clauses.items) |cl| {
                 var sat_c = false;
                 var indet_c = false;
                 for (cl) |a| {
+                    if (!self.isAtomTotallyDefinedOnBox(a, vals_scratch)) {
+                        if (!isAtomEmptyOnBox(a, vals_scratch)) indet_c = true;
+                        continue;
+                    }
                     switch (evalAtomInterval(vals_scratch[a.expr], a.kind)) {
                         .definitely_true => {
                             sat_c = true;
@@ -2202,13 +3218,22 @@ pub const TransSolver = struct {
                 continue; // Certified UNSAT on this sub-box!
             }
 
-            // Check if the ENTIRE contracted sub-box already satisfies all clauses, or if its midpoint is a concrete witness!
+            // Check clause enclosures on the contracted sub-box, then require concrete point verification!
             var all_clauses_true = true;
             var box_refuted = false;
             for (self.clauses.items) |cl| {
                 var c_true = false;
                 var c_any_possible = false;
                 for (cl) |a| {
+                    if (a.req_node) |rn| {
+                        const rn_iv = self.encloseNodeOnBox(rn, box, vals_scratch);
+                        if (rn_iv.empty) continue;
+                        if (!self.isSubtreeTotallyDefinedOnBox(rn, vals_scratch)) {
+                            const iv0 = self.encloseNodeOnBox(a.expr, box, vals_scratch);
+                            if (evalAtomInterval(iv0, a.kind) != .definitely_false) c_any_possible = true;
+                            continue;
+                        }
+                    }
                     const iv = self.encloseNodeOnBox(a.expr, box, vals_scratch);
                     switch (evalAtomInterval(iv, a.kind)) {
                         .definitely_true => {
@@ -2228,15 +3253,16 @@ pub const TransSolver = struct {
             }
             if (box_refuted) continue;
 
+            // Every returned witness MUST pass `checkConcretePoint` (total definedness + point satisfaction)!
             for (0..n) |i| pt_cand[i] = box[i].midpoint();
-            if (all_clauses_true or self.checkConcretePoint(pt_cand, pt_box, vals_scratch)) {
+            if (self.checkConcretePoint(pt_cand, pt_box, vals_scratch)) {
                 const witness = try self.allocator.dupe(f64, pt_cand);
                 return .{ .sat = witness };
             }
 
-            // Also probe clipped `0.0` / `1.0` / `-1.0` / box corners on early iterations to catch exact integer/origin solutions!
-            if (explored <= 16) {
-                for ([_]f64{ 0.0, 1.0, -1.0 }) |probe_v| {
+            // Probe interior/unit/boundary candidates on early iterations or when `all_clauses_true` hit an isolated pole (e.g. `x = 0.0` in `[-1, 1]`)!
+            if (explored <= 16 or all_clauses_true) {
+                for ([_]f64{ 0.0, 1.0, -1.0, 0.5, -0.5 }) |probe_v| {
                     for (0..n) |i| {
                         pt_cand[i] = if (box[i].contains(probe_v)) probe_v else box[i].midpoint();
                     }
@@ -2245,13 +3271,24 @@ pub const TransSolver = struct {
                         return .{ .sat = witness };
                     }
                 }
+                for ([_]bool{ false, true }) |use_hi| {
+                    for (0..n) |i| {
+                        const ep = if (use_hi) box[i].hi else box[i].lo;
+                        pt_cand[i] = if (std.math.isFinite(ep)) ep else box[i].midpoint();
+                    }
+                    if (self.checkConcretePoint(pt_cand, pt_box, vals_scratch)) {
+                        const witness = try self.allocator.dupe(f64, pt_cand);
+                        return .{ .sat = witness };
+                    }
+                }
             }
 
-            // Select variable to split (preferring infinite intervals first, then widest span > 1e-11)!
+            // Select variable to split (preferring infinite intervals first, then widest splittable span)!
             var split_v: ?usize = null;
-            var best_w: f64 = 1.0e-11;
+            var best_w: f64 = 0.0;
             for (0..n) |i| {
                 const b = box[i];
+                if (!isSplittableInterval(b)) continue;
                 if (!std.math.isFinite(b.lo) or !std.math.isFinite(b.hi)) {
                     split_v = i;
                     best_w = std.math.inf(f64);
@@ -2312,6 +3349,12 @@ pub const TransSolver = struct {
     /// AND formally verifies whether `expr_id in [lo_bound, hi_bound]`!
     pub const encloseBound = verifyAndEncloseBound;
 
+    const AdaptiveEnclosure = struct {
+        infeasible_domain: bool,
+        has_undefined: bool,
+        hull: RealInterval,
+    };
+
     pub fn verifyAndEncloseBound(
         self: *TransSolver,
         expr_id: TransNodeId,
@@ -2320,16 +3363,28 @@ pub const TransSolver = struct {
         subdiv_budget: usize,
     ) TransError!BoundCheckResult {
         // 0. Fast O(1) root-box HC4 + TaylorModel1D check before subdividing!
-        const enc_root = try self.computeAdaptiveEnclosure(expr_id, 1);
-        if (enc_root.empty or (enc_root.lo >= lo_bound and enc_root.hi <= hi_bound)) {
-            return .{ .proved = true, .enclosure = enc_root };
+        const ae_root = try self.computeAdaptiveEnclosure(expr_id, 1);
+        if (ae_root.infeasible_domain) {
+            return .{ .proved = true, .enclosure = RealInterval.empty_set };
+        }
+        if (!ae_root.has_undefined and !ae_root.hull.empty and ae_root.hull.lo >= lo_bound and ae_root.hull.hi <= hi_bound) {
+            return .{ .proved = true, .enclosure = ae_root.hull };
         }
         // 1. Compute tight outward range hull across up to `subdiv_budget` adaptive sub-boxes:
-        const enc = if (subdiv_budget > 1) try self.computeAdaptiveEnclosure(expr_id, subdiv_budget) else enc_root;
-        if (enc.empty) {
-            // Infeasible domain => vacuously within `[lo_bound, hi_bound]`!
-            return .{ .proved = true, .enclosure = enc };
+        const ae = if (subdiv_budget > 1) try self.computeAdaptiveEnclosure(expr_id, subdiv_budget) else ae_root;
+        if (ae.infeasible_domain) {
+            return .{ .proved = true, .enclosure = RealInterval.empty_set };
         }
+        if (ae.has_undefined or ae.hull.empty) {
+            // Distinguish genuinely infeasible constraints from an undefined expression on a feasible box!
+            var feas = try self.solve();
+            defer feas.deinit(self.allocator);
+            if (feas == .unsat) {
+                return .{ .proved = true, .enclosure = RealInterval.empty_set };
+            }
+            return .{ .proved = false, .enclosure = ae.hull };
+        }
+        const enc = ae.hull;
         if (enc.lo >= lo_bound and enc.hi <= hi_bound) {
             return .{ .proved = true, .enclosure = enc };
         }
@@ -2398,16 +3453,40 @@ pub const TransSolver = struct {
         }
     }
 
-    fn computeAdaptiveEnclosure(self: *const TransSolver, expr_id: TransNodeId, budget: usize) TransError!RealInterval {
+    fn computeAdaptiveEnclosure(self: *const TransSolver, expr_id: TransNodeId, budget: usize) TransError!AdaptiveEnclosure {
         const n = self.var_domains.items.len;
         const vals_scratch = try self.allocator.alloc(RealInterval, self.nodes.items.len);
         defer if (vals_scratch.len > 0) self.allocator.free(vals_scratch);
 
         if (n == 0) {
             self.evalAllOnBox(&.{}, vals_scratch);
-            return vals_scratch[expr_id];
+            for (self.required_defined_nodes.items) |req_nid| {
+                if (vals_scratch[req_nid].empty) {
+                    return .{ .infeasible_domain = true, .has_undefined = false, .hull = RealInterval.empty_set };
+                }
+                if (!self.isSubtreeTotallyDefinedOnBox(req_nid, vals_scratch)) {
+                    return .{ .infeasible_domain = false, .has_undefined = true, .hull = vals_scratch[expr_id] };
+                }
+            }
+            for (self.clauses.items) |cl| {
+                var any_possible = false;
+                for (cl) |a| {
+                    if (!isAtomEmptyOnBox(a, vals_scratch) and evalAtomInterval(vals_scratch[a.expr], a.kind) != .definitely_false) {
+                        any_possible = true;
+                        break;
+                    }
+                }
+                if (!any_possible) {
+                    return .{ .infeasible_domain = true, .has_undefined = false, .hull = RealInterval.empty_set };
+                }
+            }
+            const v_iv = vals_scratch[expr_id];
+            const undef = v_iv.empty or !self.isSubtreeTotallyDefinedOnBox(expr_id, vals_scratch);
+            return .{ .infeasible_domain = false, .has_undefined = undef, .hull = v_iv };
         }
-        for (self.var_domains.items) |d| if (d.empty) return RealInterval.empty_set;
+        for (self.var_domains.items) |d| {
+            if (d.empty) return .{ .infeasible_domain = true, .has_undefined = false, .hull = RealInterval.empty_set };
+        }
 
         // Track variables directly referenced by `expr_id` (plus coupled constraint variables) so
         // unrelated variables in scope (`e.g. y, vx, vy, th`) are NEVER needlessly subdivided!
@@ -2415,12 +3494,16 @@ pub const TransSolver = struct {
         defer self.allocator.free(rel_vars);
         @memset(rel_vars, false);
         self.markNodeVars(expr_id, rel_vars);
+        for (self.required_defined_nodes.items) |req_nid| self.markNodeVars(req_nid, rel_vars);
         const cl_vars = try self.allocator.alloc(bool, n);
         defer self.allocator.free(cl_vars);
         for (0..2) |_| {
             for (self.clauses.items) |cl| {
                 @memset(cl_vars, false);
-                for (cl) |a| self.markNodeVars(a.expr, cl_vars);
+                for (cl) |a| {
+                    self.markNodeVars(a.expr, cl_vars);
+                    if (a.req_node) |rn| self.markNodeVars(rn, cl_vars);
+                }
                 var touches = false;
                 var cnt: usize = 0;
                 for (0..n) |vi| {
@@ -2440,6 +3523,7 @@ pub const TransSolver = struct {
         const QItem = struct {
             box: []RealInterval,
             enc: RealInterval,
+            has_undef: bool,
         };
         var queue: std.ArrayList(QItem) = .empty;
         defer {
@@ -2450,22 +3534,24 @@ pub const TransSolver = struct {
         const root = try self.allocator.dupe(RealInterval, self.var_domains.items);
         if (!self.contractBoxHC4(root, vals_scratch)) {
             self.allocator.free(root);
-            return RealInterval.empty_set;
+            return .{ .infeasible_domain = true, .has_undefined = false, .hull = RealInterval.empty_set };
         }
         const root_enc = self.encloseNodeOnBox(expr_id, root, vals_scratch);
+        const root_undef = root_enc.empty or !self.isSubtreeTotallyDefinedOnBox(expr_id, vals_scratch) or !self.areRequiredNodesTotallyDefinedOnBox(vals_scratch);
         {
             errdefer self.allocator.free(root);
-            try queue.append(self.allocator, .{ .box = root, .enc = root_enc });
+            try queue.append(self.allocator, .{ .box = root, .enc = root_enc, .has_undef = root_undef });
         }
 
         var splits: usize = 0;
         var settled_hull = RealInterval.empty_set;
+        var has_undefined = false;
 
         while (splits < budget and queue.items.len > 0) {
             var worst_i: usize = 0;
             var worst_w: f64 = -1.0;
             for (queue.items, 0..) |it, qi| {
-                const w = it.enc.width();
+                const w = if (it.enc.empty or it.has_undef) std.math.inf(f64) else it.enc.width();
                 if (w > worst_w) {
                     worst_w = w;
                     worst_i = qi;
@@ -2477,9 +3563,14 @@ pub const TransSolver = struct {
             defer self.allocator.free(cur.box);
 
             var split_v: ?usize = null;
-            var best_bw: f64 = 1.0e-12;
+            var best_bw: f64 = 0.0;
             for (0..n) |i| {
                 if (!rel_vars[i]) continue;
+                if (!isSplittableInterval(cur.box[i])) continue;
+                if (!std.math.isFinite(cur.box[i].lo) or !std.math.isFinite(cur.box[i].hi)) {
+                    split_v = i;
+                    break;
+                }
                 const bw = cur.box[i].width();
                 if (bw > best_bw) {
                     best_bw = bw;
@@ -2487,6 +3578,7 @@ pub const TransSolver = struct {
                 }
             }
             const sv = split_v orelse {
+                if (cur.enc.empty or cur.has_undef) has_undefined = true;
                 settled_hull = RealInterval.hull(settled_hull, cur.enc);
                 continue;
             };
@@ -2502,6 +3594,7 @@ pub const TransSolver = struct {
                 cb.midpoint();
 
             if (mid <= cb.lo or mid >= cb.hi) {
+                if (cur.enc.empty or cur.has_undef) has_undefined = true;
                 settled_hull = RealInterval.hull(settled_hull, cur.enc);
                 continue;
             }
@@ -2510,8 +3603,9 @@ pub const TransSolver = struct {
             lb[sv] = RealInterval.init(cb.lo, mid);
             if (self.contractBoxHC4(lb, vals_scratch)) {
                 const l_enc = self.encloseNodeOnBox(expr_id, lb, vals_scratch);
+                const l_undef = l_enc.empty or !self.isSubtreeTotallyDefinedOnBox(expr_id, vals_scratch) or !self.areRequiredNodesTotallyDefinedOnBox(vals_scratch);
                 errdefer self.allocator.free(lb);
-                try queue.append(self.allocator, .{ .box = lb, .enc = l_enc });
+                try queue.append(self.allocator, .{ .box = lb, .enc = l_enc, .has_undef = l_undef });
             } else {
                 self.allocator.free(lb);
             }
@@ -2520,8 +3614,9 @@ pub const TransSolver = struct {
             rb[sv] = RealInterval.init(mid, cb.hi);
             if (self.contractBoxHC4(rb, vals_scratch)) {
                 const r_enc = self.encloseNodeOnBox(expr_id, rb, vals_scratch);
+                const r_undef = r_enc.empty or !self.isSubtreeTotallyDefinedOnBox(expr_id, vals_scratch) or !self.areRequiredNodesTotallyDefinedOnBox(vals_scratch);
                 errdefer self.allocator.free(rb);
-                try queue.append(self.allocator, .{ .box = rb, .enc = r_enc });
+                try queue.append(self.allocator, .{ .box = rb, .enc = r_enc, .has_undef = r_undef });
             } else {
                 self.allocator.free(rb);
             }
@@ -2529,8 +3624,464 @@ pub const TransSolver = struct {
         }
 
         for (queue.items) |it| {
+            if (it.enc.empty or it.has_undef) has_undefined = true;
             settled_hull = RealInterval.hull(settled_hull, it.enc);
         }
-        return settled_hull;
+        return .{
+            .infeasible_domain = (settled_hull.empty and !has_undefined),
+            .has_undefined = has_undefined,
+            .hull = settled_hull,
+        };
+    }
+
+    /// Global Transcendental Optimization (`OMT_TRANS`) with rigorous tri-state status (`sat` / `unsat` / `unknown`):
+    /// - `status == .sat` (`feasible == true`) ONLY when at least one concrete witness point is proved to satisfy all
+    ///   clauses AND evaluate to a non-empty objective interval; `opt_bounds` then soundly brackets the global optimum `f*`.
+    /// - `status == .unsat` ONLY when every branch of the search domain is rigorously refuted by constraint propagation.
+    /// - `status == .unknown` whenever neither a feasible witness nor a complete refutation is established.
+    pub fn optimize(
+        self: *const TransSolver,
+        expr_id: TransNodeId,
+        direction: OptDirection,
+        subdiv_budget: usize,
+        tol_in: f64,
+    ) TransError!OptTransResult {
+        const tol = @max(tol_in, 1.0e-12);
+        const n = self.var_domains.items.len;
+        const vals_scratch = try self.allocator.alloc(RealInterval, self.nodes.items.len);
+        defer if (vals_scratch.len > 0) self.allocator.free(vals_scratch);
+
+        if (n == 0) {
+            self.evalAllOnBox(&.{}, vals_scratch);
+            var any_indet = false;
+            for (self.required_defined_nodes.items) |req_nid| {
+                if (vals_scratch[req_nid].empty) {
+                    return .{
+                        .status = .unsat,
+                        .feasible = false,
+                        .incomplete = false,
+                        .opt_bounds = RealInterval.empty_set,
+                        .boxes_explored = 1,
+                    };
+                }
+                if (!self.isSubtreeDefinedAtPoint(req_nid, vals_scratch)) {
+                    any_indet = true;
+                }
+            }
+            for (self.clauses.items) |cl| {
+                var sat_c = false;
+                var indet_c = false;
+                for (cl) |a| {
+                    if (!self.isAtomTotallyDefinedOnBox(a, vals_scratch)) {
+                        if (!isAtomEmptyOnBox(a, vals_scratch)) indet_c = true;
+                        continue;
+                    }
+                    switch (evalAtomInterval(vals_scratch[a.expr], a.kind)) {
+                        .definitely_true => {
+                            sat_c = true;
+                            break;
+                        },
+                        .indeterminate => indet_c = true,
+                        .definitely_false => {},
+                    }
+                }
+                if (!sat_c) {
+                    if (!indet_c) {
+                        return .{
+                            .status = .unsat,
+                            .feasible = false,
+                            .incomplete = false,
+                            .opt_bounds = RealInterval.empty_set,
+                            .boxes_explored = 1,
+                        };
+                    }
+                    any_indet = true;
+                }
+            }
+            const obj_iv = vals_scratch[expr_id];
+            if (obj_iv.empty or !self.isSubtreeDefinedAtPoint(expr_id, vals_scratch)) {
+                return .{
+                    .status = .unknown,
+                    .feasible = false,
+                    .incomplete = true,
+                    .opt_bounds = RealInterval.empty_set,
+                    .boxes_explored = 1,
+                };
+            }
+            if (any_indet) {
+                return .{
+                    .status = .unknown,
+                    .feasible = false,
+                    .incomplete = true,
+                    .opt_bounds = obj_iv,
+                    .boxes_explored = 1,
+                };
+            }
+            const width_exceeded = !std.math.isFinite(obj_iv.lo) or !std.math.isFinite(obj_iv.hi) or obj_iv.width() > tol;
+            return .{
+                .status = .sat,
+                .feasible = true,
+                .incomplete = width_exceeded,
+                .opt_bounds = obj_iv,
+                .witness = &.{},
+                .boxes_explored = 1,
+            };
+        }
+
+        for (self.var_domains.items) |d| {
+            if (d.empty) return .{ .status = .unsat, .feasible = false, .opt_bounds = RealInterval.empty_set };
+        }
+
+        const rel_vars = try self.allocator.alloc(bool, n);
+        defer self.allocator.free(rel_vars);
+        @memset(rel_vars, false);
+        self.markNodeVars(expr_id, rel_vars);
+        for (self.required_defined_nodes.items) |req_nid| self.markNodeVars(req_nid, rel_vars);
+        for (self.clauses.items) |cl| {
+            for (cl) |a| {
+                self.markNodeVars(a.expr, rel_vars);
+                if (a.req_node) |rn| self.markNodeVars(rn, rel_vars);
+            }
+        }
+
+        const pt_cand = try self.allocator.alloc(f64, n);
+        defer self.allocator.free(pt_cand);
+        const pt_box = try self.allocator.alloc(RealInterval, n);
+        defer self.allocator.free(pt_box);
+
+        var best_witness: ?[]f64 = null;
+        errdefer if (best_witness) |bw| if (bw.len > 0) self.allocator.free(bw);
+        var has_witness = false;
+        // For `.minimize`: any verified feasible point `x` gives certified upper bound `f* <= eval(x).hi`!
+        // For `.maximize`: any verified feasible point `x` gives certified lower bound `f* >= eval(x).lo`!
+        var incumbent_hi: f64 = std.math.inf(f64);
+        var incumbent_lo: f64 = -std.math.inf(f64);
+
+        const tryUpdateIncumbent = struct {
+            fn probe(
+                solver: *const TransSolver,
+                eid: TransNodeId,
+                dir: OptDirection,
+                cand: []const f64,
+                pbox: []RealInterval,
+                vscratch: []RealInterval,
+                inc_lo: *f64,
+                inc_hi: *f64,
+                best_w: *?[]f64,
+                found_w: *bool,
+            ) Allocator.Error!void {
+                if (!solver.checkConcretePoint(cand, pbox, vscratch)) return;
+                if (!solver.isSubtreeDefinedAtPoint(eid, vscratch)) return;
+                const f_iv = vscratch[eid];
+                if (f_iv.empty) return;
+                const first = !found_w.*;
+                if (dir == .minimize) {
+                    if (first or f_iv.hi < inc_hi.*) {
+                        inc_hi.* = f_iv.hi;
+                        if (best_w.*) |bw| {
+                            @memcpy(bw, cand);
+                        } else {
+                            best_w.* = try solver.allocator.dupe(f64, cand);
+                        }
+                        found_w.* = true;
+                    }
+                } else {
+                    if (first or f_iv.lo > inc_lo.*) {
+                        inc_lo.* = f_iv.lo;
+                        if (best_w.*) |bw| {
+                            @memcpy(bw, cand);
+                        } else {
+                            best_w.* = try solver.allocator.dupe(f64, cand);
+                        }
+                        found_w.* = true;
+                    }
+                }
+            }
+        }.probe;
+
+        const OptBox = struct {
+            box: []RealInterval,
+            enc: RealInterval,
+        };
+        var queue: std.ArrayList(OptBox) = .empty;
+        defer {
+            for (queue.items) |it| self.allocator.free(it.box);
+            queue.deinit(self.allocator);
+        }
+
+        const root = try self.allocator.dupe(RealInterval, self.var_domains.items);
+        if (!self.contractBoxHC4(root, vals_scratch)) {
+            self.allocator.free(root);
+            return .{ .status = .unsat, .feasible = false, .opt_bounds = RealInterval.empty_set, .boxes_explored = 1 };
+        }
+        const root_enc = self.encloseNodeOnBox(expr_id, root, vals_scratch);
+        if (root_enc.empty) {
+            self.allocator.free(root);
+            // Constraints did not refute `root`, only the objective domain is empty here -> `unknown`!
+            return .{
+                .status = .unknown,
+                .feasible = false,
+                .incomplete = true,
+                .opt_bounds = RealInterval.empty_set,
+                .boxes_explored = 1,
+            };
+        }
+        {
+            errdefer self.allocator.free(root);
+            try queue.append(self.allocator, .{ .box = root, .enc = root_enc });
+        }
+
+        // Probe root midpoint + origin/unit points first!
+        for (0..n) |i| pt_cand[i] = root[i].midpoint();
+        try tryUpdateIncumbent(self, expr_id, direction, pt_cand, pt_box, vals_scratch, &incumbent_lo, &incumbent_hi, &best_witness, &has_witness);
+        for ([_]f64{ 0.0, 1.0, -1.0 }) |pv| {
+            for (0..n) |i| pt_cand[i] = if (root[i].contains(pv)) pv else root[i].midpoint();
+            try tryUpdateIncumbent(self, expr_id, direction, pt_cand, pt_box, vals_scratch, &incumbent_lo, &incumbent_hi, &best_witness, &has_witness);
+        }
+
+        var settled_dual_lo: f64 = std.math.inf(f64);
+        var settled_dual_hi: f64 = -std.math.inf(f64);
+        var any_unrefuted = false;
+        var hit_unsplittable_or_empty_obj = false;
+        var explored: usize = 0;
+
+        while (explored < subdiv_budget and queue.items.len > 0) {
+            // Select box with best optimistic bound (`min enc.lo` for `.minimize`, `max enc.hi` for `.maximize`)!
+            var best_qi: usize = 0;
+            for (queue.items, 0..) |it, qi| {
+                const better = if (direction == .minimize)
+                    (it.enc.lo < queue.items[best_qi].enc.lo)
+                else
+                    (it.enc.hi > queue.items[best_qi].enc.hi);
+                if (better) best_qi = qi;
+            }
+
+            const cur_best = queue.items[best_qi].enc;
+            if (has_witness) {
+                if (direction == .minimize) {
+                    const glb = @min(settled_dual_lo, cur_best.lo);
+                    if (std.math.isFinite(incumbent_hi) and std.math.isFinite(glb) and subUp(incumbent_hi, glb) <= tol) break;
+                } else {
+                    const gub = @max(settled_dual_hi, cur_best.hi);
+                    if (std.math.isFinite(incumbent_lo) and std.math.isFinite(gub) and subUp(gub, incumbent_lo) <= tol) break;
+                }
+            }
+
+            const cur = queue.swapRemove(best_qi);
+            defer self.allocator.free(cur.box);
+            explored += 1;
+
+            // Verify clause status directly on `cur.box` too so refuted boxes are pruned immediately!
+            var box_refuted = false;
+            for (self.clauses.items) |cl| {
+                var c_any_possible = false;
+                for (cl) |a| {
+                    if (a.req_node) |rn| {
+                        const rn_iv = self.encloseNodeOnBox(rn, cur.box, vals_scratch);
+                        if (rn_iv.empty) continue;
+                    }
+                    const iv = self.encloseNodeOnBox(a.expr, cur.box, vals_scratch);
+                    if (evalAtomInterval(iv, a.kind) != .definitely_false) {
+                        c_any_possible = true;
+                        break;
+                    }
+                }
+                if (!c_any_possible) {
+                    box_refuted = true;
+                    break;
+                }
+            }
+            if (box_refuted) continue;
+
+            // Fathom dominated sub-boxes ONLY when a verified feasible incumbent exists!
+            if (has_witness and direction == .minimize and cur.enc.lo > incumbent_hi) continue;
+            if (has_witness and direction == .maximize and cur.enc.hi < incumbent_lo) continue;
+
+            // Probe box midpoint + `TaylorModelND` quadratic/gradient step!
+            for (0..n) |i| pt_cand[i] = cur.box[i].midpoint();
+            try tryUpdateIncumbent(self, expr_id, direction, pt_cand, pt_box, vals_scratch, &incumbent_lo, &incumbent_hi, &best_witness, &has_witness);
+
+            var active_vars: [TaylorModelND.max_dim]u32 = undefined;
+            var active_cnt: usize = 0;
+            var split_v: ?usize = null;
+            if (self.collectActiveVarsND(expr_id, &active_vars, &active_cnt) and active_cnt >= 1 and active_cnt <= TaylorModelND.max_dim) {
+                var sub_doms: [TaylorModelND.max_dim]RealInterval = undefined;
+                var ok_nd = true;
+                for (0..active_cnt) |k| {
+                    const dom = cur.box[active_vars[k]];
+                    if (dom.empty or !std.math.isFinite(dom.lo) or !std.math.isFinite(dom.hi) or subUp(dom.hi, dom.lo) > 16.0) {
+                        ok_nd = false;
+                        break;
+                    }
+                    sub_doms[k] = dom;
+                }
+                if (ok_nd) {
+                    const tm_nd = self.evalTaylorND(expr_id, active_vars[0..active_cnt], sub_doms[0..active_cnt], cur.box);
+                    // Probe quadratic/gradient step in normalized coordinates `z_k in [-1, 1]`!
+                    for (0..n) |i| pt_cand[i] = cur.box[i].midpoint();
+                    for (0..active_cnt) |k| {
+                        const vid = active_vars[k];
+                        const dom = cur.box[vid];
+                        const mid_k = dom.midpoint();
+                        const rad_k = 0.5 * (dom.hi - dom.lo);
+                        const ck = tm_nd.lin[k];
+                        const qkk = tm_nd.quad[k][k];
+                        var z_step: f64 = if (direction == .minimize)
+                            (if (ck > 0.0) -0.9 else if (ck < 0.0) 0.9 else 0.0)
+                        else
+                            (if (ck > 0.0) 0.9 else if (ck < 0.0) -0.9 else 0.0);
+                        if ((direction == .minimize and qkk > 1.0e-12) or (direction == .maximize and qkk < -1.0e-12)) {
+                            const z_v = -ck / (2.0 * qkk);
+                            z_step = std.math.clamp(z_v, -1.0, 1.0);
+                        }
+                        pt_cand[vid] = std.math.clamp(mid_k + rad_k * z_step, dom.lo, dom.hi);
+                    }
+                    try tryUpdateIncumbent(self, expr_id, direction, pt_cand, pt_box, vals_scratch, &incumbent_lo, &incumbent_hi, &best_witness, &has_witness);
+
+                    // Sensitivity-guided variable selection: pick splittable `vid` with largest `|lin[k]| + sum_j |quad[k][j]|`!
+                    var best_sens: f64 = 0.0;
+                    for (0..active_cnt) |k| {
+                        const vid = active_vars[k];
+                        if (!isSplittableInterval(cur.box[vid])) continue;
+                        const rad_k = 0.5 * subUp(cur.box[vid].hi, cur.box[vid].lo);
+                        var sens = @abs(tm_nd.lin[k]) + @abs(tm_nd.quad[k][k]);
+                        for (0..active_cnt) |j| {
+                            if (j < k) sens += 0.5 * @abs(tm_nd.quad[j][k]);
+                            if (j > k) sens += 0.5 * @abs(tm_nd.quad[k][j]);
+                        }
+                        // Weight by relative box span so flat objectives (`0` gradient) still split wide constraint variables!
+                        const score = sens + 1.0e-18 * rad_k;
+                        if (score > best_sens) {
+                            best_sens = score;
+                            split_v = vid;
+                        }
+                    }
+                }
+            }
+
+            if (split_v == null) {
+                var best_bw: f64 = 0.0;
+                for (0..n) |i| {
+                    if (!rel_vars[i]) continue;
+                    if (!isSplittableInterval(cur.box[i])) continue;
+                    if (!std.math.isFinite(cur.box[i].lo) or !std.math.isFinite(cur.box[i].hi)) {
+                        split_v = i;
+                        break;
+                    }
+                    const bw = cur.box[i].width();
+                    if (bw > best_bw) {
+                        best_bw = bw;
+                        split_v = i;
+                    }
+                }
+            }
+
+            const sv = split_v orelse {
+                any_unrefuted = true;
+                hit_unsplittable_or_empty_obj = true;
+                settled_dual_lo = @min(settled_dual_lo, cur.enc.lo);
+                settled_dual_hi = @max(settled_dual_hi, cur.enc.hi);
+                continue;
+            };
+
+            const cb = cur.box[sv];
+            const mid = if (!std.math.isFinite(cb.lo) and !std.math.isFinite(cb.hi))
+                0.0
+            else if (!std.math.isFinite(cb.lo))
+                (if (cb.hi > 0.0) 0.0 else cb.hi - 4.0)
+            else if (!std.math.isFinite(cb.hi))
+                (if (cb.lo < 0.0) 0.0 else cb.lo + 4.0)
+            else
+                cb.midpoint();
+
+            if (mid <= cb.lo or mid >= cb.hi) {
+                any_unrefuted = true;
+                hit_unsplittable_or_empty_obj = true;
+                settled_dual_lo = @min(settled_dual_lo, cur.enc.lo);
+                settled_dual_hi = @max(settled_dual_hi, cur.enc.hi);
+                continue;
+            }
+
+            for ([_]RealInterval{ RealInterval.init(cb.lo, mid), RealInterval.init(mid, cb.hi) }) |half_iv| {
+                const ch_box = try self.allocator.dupe(RealInterval, cur.box);
+                ch_box[sv] = half_iv;
+                if (self.contractBoxHC4(ch_box, vals_scratch)) {
+                    const ch_enc = self.encloseNodeOnBox(expr_id, ch_box, vals_scratch);
+                    if (ch_enc.empty) {
+                        any_unrefuted = true;
+                        hit_unsplittable_or_empty_obj = true;
+                    } else if (!(has_witness and direction == .minimize and ch_enc.lo > incumbent_hi) and
+                        !(has_witness and direction == .maximize and ch_enc.hi < incumbent_lo))
+                    {
+                        for (0..n) |i| pt_cand[i] = ch_box[i].midpoint();
+                        try tryUpdateIncumbent(self, expr_id, direction, pt_cand, pt_box, vals_scratch, &incumbent_lo, &incumbent_hi, &best_witness, &has_witness);
+                        errdefer self.allocator.free(ch_box);
+                        try queue.append(self.allocator, .{ .box = ch_box, .enc = ch_enc });
+                        continue;
+                    }
+                }
+                self.allocator.free(ch_box);
+            }
+        }
+
+        var global_lo = settled_dual_lo;
+        var global_hi = settled_dual_hi;
+        for (queue.items) |it| {
+            global_lo = @min(global_lo, it.enc.lo);
+            global_hi = @max(global_hi, it.enc.hi);
+            any_unrefuted = true;
+        }
+
+        if (has_witness) {
+            const bw: []f64 = best_witness orelse &[_]f64{};
+            if (direction == .minimize) {
+                const lo_cert = @min(global_lo, incumbent_hi);
+                const bounds = RealInterval.init(lo_cert, incumbent_hi);
+                const inc = hit_unsplittable_or_empty_obj or !std.math.isFinite(bounds.lo) or !std.math.isFinite(bounds.hi) or subUp(bounds.hi, bounds.lo) > tol;
+                return .{
+                    .status = .sat,
+                    .feasible = true,
+                    .incomplete = inc,
+                    .opt_bounds = bounds,
+                    .witness = bw,
+                    .boxes_explored = explored,
+                };
+            } else {
+                const hi_cert = @max(global_hi, incumbent_lo);
+                const bounds = RealInterval.init(incumbent_lo, hi_cert);
+                const inc = hit_unsplittable_or_empty_obj or !std.math.isFinite(bounds.lo) or !std.math.isFinite(bounds.hi) or subUp(bounds.hi, bounds.lo) > tol;
+                return .{
+                    .status = .sat,
+                    .feasible = true,
+                    .incomplete = inc,
+                    .opt_bounds = bounds,
+                    .witness = bw,
+                    .boxes_explored = explored,
+                };
+            }
+        }
+
+        if (best_witness) |bw| {
+            if (bw.len > 0) self.allocator.free(bw);
+        }
+
+        if (!any_unrefuted) {
+            return .{
+                .status = .unsat,
+                .feasible = false,
+                .incomplete = false,
+                .opt_bounds = RealInterval.empty_set,
+                .boxes_explored = explored,
+            };
+        }
+        const unref_bounds = if (global_lo <= global_hi) RealInterval.init(global_lo, global_hi) else RealInterval.empty_set;
+        return .{
+            .status = .unknown,
+            .feasible = false,
+            .incomplete = true,
+            .opt_bounds = unref_bounds,
+            .witness = &.{},
+            .boxes_explored = explored,
+        };
     }
 };

@@ -89,6 +89,8 @@ pub const LiaPdr = struct {
     bad_cubes: std.ArrayList(std.ArrayList(LinearIneq)) = .empty,
     /// SPACER Model-Based Projection (`QeArena.projectLiaCube`) predecessor cube generalization.
     enable_mbp: bool = true,
+    /// Cooperative cancellation flag for parallel `PortfolioChc` workers.
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(allocator: Allocator, num_state_vars: u32, num_input_vars: u32) LiaPdr {
         return .{
@@ -295,9 +297,20 @@ pub const LiaPdr = struct {
 
         var depth: usize = 1;
         while (depth <= max_frames) : (depth += 1) {
+            if (self.cancel_flag) |cf| {
+                if (cf.load(.acquire)) return .unknown;
+            }
 
             // Block all bad states reachable in `frames[depth]`!
             while (try self.findBadInFrame(frames.items[depth].items)) |bad_hit| {
+                if (self.cancel_flag) |cf| {
+                    if (cf.load(.acquire)) {
+                        if (bad_hit.state.len > 0) self.allocator.free(bad_hit.state);
+                        for (bad_hit.cube) |c| c.deinit(self.allocator);
+                        if (bad_hit.cube.len > 0) self.allocator.free(bad_hit.cube);
+                        return .unknown;
+                    }
+                }
                 var queue: std.ArrayList(Obligation) = .empty;
                 defer {
                     for (queue.items) |ob| freeObligation(self.allocator, ob);
@@ -338,6 +351,9 @@ pub const LiaPdr = struct {
                 var ob_steps: usize = 0;
                 while (queue.items.len > 0) : (ob_steps += 1) {
                     if (ob_steps > 2_000) return .unknown;
+                    if (self.cancel_flag) |cf| {
+                        if (cf.load(.acquire)) return .unknown;
+                    }
 
                     // Pick obligation with smallest `level`
                     var min_i: usize = 0;
@@ -442,6 +458,7 @@ pub const LiaPdr = struct {
             while (j <= depth) : (j += 1) {
                 var pushed_all = true;
                 for (frames.items[j].items) |hs| {
+                    if (self.cancel_flag) |cf| if (cf.load(.acquire)) return .unknown;
                     if (containsHalfspace(frames.items[j + 1].items, hs)) continue;
                     if (try self.isRelativeInductive(j, frames.items, hs)) {
                         const cloned = try hs.clone(self.allocator);
@@ -2396,9 +2413,55 @@ pub fn verifyTcgen05PipelineProtocol(allocator: Allocator, spec: Tcgen05Pipeline
 // First-Class Multi-Predicate `SPACER`-Style `ChcSolver` + SMT-LIB2 `HORN`
 // ---------------------------------------------------------------------------
 
-pub const ChcSort = enum(u8) {
+pub const ChcSort = union(enum) {
     int,
     bool_,
+    /// Unsigned/modular fixed-width bit-vector `(_ BitVec w)` (`1 <= w <= 64`).
+    bv: u8,
+    /// Array sort `(Array IdxSort ElemSort)`.
+    array: struct {
+        idx_width: u8,
+        elem_width: u8,
+        idx_is_bool: bool = false,
+        elem_is_bool: bool = false,
+    },
+
+    pub fn finiteSlotCount(self: ChcSort) ?u32 {
+        return switch (self) {
+            .array => |ar| {
+                if (ar.idx_is_bool) return 2;
+                if (ar.idx_width >= 1 and ar.idx_width <= 4) return @as(u32, 1) << @intCast(ar.idx_width);
+                return null;
+            },
+            else => null,
+        };
+    }
+
+    pub fn arrayElemSort(self: ChcSort) ChcSort {
+        return switch (self) {
+            .array => |ar| if (ar.elem_is_bool) .bool_ else if (ar.elem_width > 0) .{ .bv = ar.elem_width } else .int,
+            else => .int,
+        };
+    }
+};
+
+/// Exact Presburger modular congruence clause `divisor | (sum(terms) + constant)`.
+pub const DivHalfspace = struct {
+    terms: []proof.Term,
+    constant: i128,
+    divisor: i128,
+
+    pub fn deinit(self: DivHalfspace, allocator: Allocator) void {
+        if (self.terms.len > 0) allocator.free(self.terms);
+    }
+
+    pub fn clone(self: DivHalfspace, allocator: Allocator) Allocator.Error!DivHalfspace {
+        return .{
+            .terms = if (self.terms.len > 0) try allocator.dupe(proof.Term, self.terms) else &.{},
+            .constant = self.constant,
+            .divisor = self.divisor,
+        };
+    }
 };
 
 pub const RelId = u32;
@@ -2440,15 +2503,22 @@ pub const ChcRule = struct {
 pub const PredInterpretation = struct {
     rel: RelId,
     name: []u8,
+    /// Scalarized argument sorts corresponding to internal variables `0 .. arg_sorts.len - 1`.
     arg_sorts: []ChcSort,
+    /// Original source SMT-LIB argument sorts (preserving finite `Array` parameters before scalarization).
+    logical_arg_sorts: []ChcSort = &.{},
     is_unreachable: bool = false,
     clauses: []LinearHalfspace,
+    div_clauses: []DivHalfspace = &.{},
 
     pub fn deinit(self: *PredInterpretation, allocator: Allocator) void {
         if (self.name.len > 0) allocator.free(self.name);
         if (self.arg_sorts.len > 0) allocator.free(self.arg_sorts);
+        if (self.logical_arg_sorts.len > 0) allocator.free(self.logical_arg_sorts);
         for (self.clauses) |c| c.deinit(allocator);
         if (self.clauses.len > 0) allocator.free(self.clauses);
+        for (self.div_clauses) |dc| dc.deinit(allocator);
+        if (self.div_clauses.len > 0) allocator.free(self.div_clauses);
     }
 };
 
@@ -2487,36 +2557,68 @@ pub const ChcInvariantModel = struct {
         const w = ChcBufWriter{ .allocator = allocator, .list = &out };
         try w.writeAll("(model\n");
         for (self.predicates) |p| {
+            const sig_sorts = if (p.logical_arg_sorts.len > 0) p.logical_arg_sorts else p.arg_sorts;
             try w.print("  (define-fun {s} (", .{p.name});
-            for (p.arg_sorts, 0..) |st, i| {
+            for (sig_sorts, 0..) |st, i| {
                 if (i > 0) try w.writeAll(" ");
-                const sname = switch (st) {
-                    .int => "Int",
-                    .bool_ => "Bool",
-                };
-                try w.print("(x{d} {s})", .{ i, sname });
+                try w.print("(x{d} ", .{i});
+                try writeChcSortSmtLib(w, st);
+                try w.writeAll(")");
             }
             try w.writeAll(") Bool ");
             if (p.is_unreachable) {
                 try w.writeAll("false)\n");
                 continue;
             }
-            if (p.clauses.len == 0) {
+            const total_cls = p.clauses.len + p.div_clauses.len;
+            if (total_cls == 0) {
                 try w.writeAll("true)\n");
                 continue;
             }
-            if (p.clauses.len > 1) try w.writeAll("(and ");
-            for (p.clauses, 0..) |hs, ci| {
-                if (ci > 0) try w.writeAll(" ");
-                try writeHalfspaceSmtLib(w, hs, p.arg_sorts);
+            if (total_cls > 1) try w.writeAll("(and ");
+            var emitted: usize = 0;
+            for (p.clauses) |hs| {
+                if (emitted > 0) try w.writeAll(" ");
+                try writeHalfspaceSmtLib(w, hs, sig_sorts);
+                emitted += 1;
             }
-            if (p.clauses.len > 1) try w.writeAll(")");
+            for (p.div_clauses) |dc| {
+                if (emitted > 0) try w.writeAll(" ");
+                try writeDivHalfspaceSmtLib(w, dc, sig_sorts);
+                emitted += 1;
+            }
+            if (total_cls > 1) try w.writeAll(")");
             try w.writeAll(")\n");
         }
         try w.writeAll(")\n");
         return out.toOwnedSlice(allocator);
     }
 };
+
+fn writeChcSortSmtLib(w: anytype, st: ChcSort) Allocator.Error!void {
+    switch (st) {
+        .int => try w.writeAll("Int"),
+        .bool_ => try w.writeAll("Bool"),
+        .bv => |bw| try w.print("(_ BitVec {d})", .{bw}),
+        .array => |ar| {
+            try w.writeAll("(Array ");
+            if (ar.idx_is_bool) {
+                try w.writeAll("Bool ");
+            } else if (ar.idx_width > 0) {
+                try w.print("(_ BitVec {d}) ", .{ar.idx_width});
+            } else {
+                try w.writeAll("Int ");
+            }
+            if (ar.elem_is_bool) {
+                try w.writeAll("Bool)");
+            } else if (ar.elem_width > 0) {
+                try w.print("(_ BitVec {d}))", .{ar.elem_width});
+            } else {
+                try w.writeAll("Int)");
+            }
+        },
+    }
+}
 
 fn writeSignedI128SmtLib(w: anytype, val: i128) Allocator.Error!void {
     if (val < 0) {
@@ -2525,6 +2627,47 @@ fn writeSignedI128SmtLib(w: anytype, val: i128) Allocator.Error!void {
     } else {
         try w.print("{d}", .{val});
     }
+}
+
+fn writeVarAsIntSmtLib(w: anytype, var_id: u32, logical_sorts: []const ChcSort) Allocator.Error!void {
+    var flat_off: usize = 0;
+    for (logical_sorts, 0..) |st, log_i| {
+        if (st.finiteSlotCount()) |cnt| {
+            if (var_id >= flat_off and var_id < flat_off + cnt) {
+                const slot = var_id - flat_off;
+                const ar = st.array;
+                const elem_s = st.arrayElemSort();
+                switch (elem_s) {
+                    .bool_ => try w.writeAll("(ite "),
+                    .bv => try w.writeAll("(bv2nat "),
+                    else => {},
+                }
+                if (ar.idx_is_bool) {
+                    try w.print("(select x{d} {s})", .{ log_i, if (slot == 0) "false" else "true" });
+                } else {
+                    try w.print("(select x{d} (_ bv{d} {d}))", .{ log_i, slot, ar.idx_width });
+                }
+                switch (elem_s) {
+                    .bool_ => try w.writeAll(" 1 0)"),
+                    .bv => try w.writeAll(")"),
+                    else => {},
+                }
+                return;
+            }
+            flat_off += cnt;
+        } else {
+            if (var_id == flat_off) {
+                switch (st) {
+                    .bool_ => try w.print("(ite x{d} 1 0)", .{log_i}),
+                    .bv => try w.print("(bv2nat x{d})", .{log_i}),
+                    else => try w.print("x{d}", .{log_i}),
+                }
+                return;
+            }
+            flat_off += 1;
+        }
+    }
+    try w.print("x{d}", .{var_id});
 }
 
 fn writeHalfspaceSmtLib(w: anytype, hs: LinearHalfspace, arg_sorts: []const ChcSort) Allocator.Error!void {
@@ -2536,27 +2679,51 @@ fn writeHalfspaceSmtLib(w: anytype, hs: LinearHalfspace, arg_sorts: []const ChcS
     if (hs.terms.len > 1) try w.writeAll("(+ ");
     for (hs.terms, 0..) |t, i| {
         if (i > 0) try w.writeAll(" ");
-        const is_bool = t.var_id < arg_sorts.len and arg_sorts[t.var_id] == .bool_;
         if (t.coeff == 1) {
-            if (is_bool) {
-                try w.print("(ite x{d} 1 0)", .{t.var_id});
-            } else {
-                try w.print("x{d}", .{t.var_id});
-            }
+            try writeVarAsIntSmtLib(w, t.var_id, arg_sorts);
         } else {
             try w.writeAll("(* ");
             try writeSignedI128SmtLib(w, t.coeff);
-            if (is_bool) {
-                try w.print(" (ite x{d} 1 0))", .{t.var_id});
-            } else {
-                try w.print(" x{d})", .{t.var_id});
-            }
+            try w.writeAll(" ");
+            try writeVarAsIntSmtLib(w, t.var_id, arg_sorts);
+            try w.writeAll(")");
         }
     }
     if (hs.terms.len > 1) try w.writeAll(")");
     try w.writeAll(" ");
     try writeSignedI128SmtLib(w, hs.rhs);
     try w.writeAll(")");
+}
+
+fn writeDivHalfspaceSmtLib(w: anytype, dc: DivHalfspace, arg_sorts: []const ChcSort) Allocator.Error!void {
+    try w.writeAll("(= (mod ");
+    const has_const = dc.constant != 0;
+    const total_items = dc.terms.len + @as(usize, if (has_const) 1 else 0);
+    if (total_items == 0) {
+        try w.writeAll("0");
+    } else {
+        if (total_items > 1) try w.writeAll("(+ ");
+        for (dc.terms, 0..) |t, i| {
+            if (i > 0) try w.writeAll(" ");
+            if (t.coeff == 1) {
+                try writeVarAsIntSmtLib(w, t.var_id, arg_sorts);
+            } else {
+                try w.writeAll("(* ");
+                try writeSignedI128SmtLib(w, t.coeff);
+                try w.writeAll(" ");
+                try writeVarAsIntSmtLib(w, t.var_id, arg_sorts);
+                try w.writeAll(")");
+            }
+        }
+        if (has_const) {
+            if (dc.terms.len > 0) try w.writeAll(" ");
+            try writeSignedI128SmtLib(w, dc.constant);
+        }
+        if (total_items > 1) try w.writeAll(")");
+    }
+    try w.writeAll(" ");
+    try writeSignedI128SmtLib(w, dc.divisor);
+    try w.writeAll(") 0)");
 }
 
 pub const ChcStepWitness = struct {
@@ -2618,14 +2785,24 @@ pub const ChcDialect = enum(u8) {
     spacer_fixedpoint,
 };
 
+pub const PortfolioChcStrategy = enum(u8) {
+    mbp_spacer,
+    bmc_kind,
+    dual_farkas_modular,
+    interp_spacer,
+};
+
 pub const ChcSolver = struct {
     allocator: Allocator,
     preds: std.ArrayList(PredSig) = .empty,
+    logical_preds: std.ArrayList(PredSig) = .empty,
     pred_by_name: std.StringHashMapUnmanaged(RelId) = .empty,
     rules: std.ArrayList(ChcRule) = .empty,
     dialect: ChcDialect = .smtlib_horn,
     has_query_cmd: bool = false,
     enable_mbp: bool = true,
+    strategy: PortfolioChcStrategy = .mbp_spacer,
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(allocator: Allocator) ChcSolver {
         return .{ .allocator = allocator };
@@ -2635,28 +2812,101 @@ pub const ChcSolver = struct {
         self.pred_by_name.deinit(self.allocator);
         for (self.preds.items) |*p| p.deinit(self.allocator);
         self.preds.deinit(self.allocator);
+        for (self.logical_preds.items) |*lp| lp.deinit(self.allocator);
+        self.logical_preds.deinit(self.allocator);
         for (self.rules.items) |*r| r.deinit(self.allocator);
         self.rules.deinit(self.allocator);
+    }
+
+    inline fn isCancelled(self: *const ChcSolver) bool {
+        if (self.cancel_flag) |cf| return cf.load(.acquire);
+        return false;
+    }
+
+    pub fn cloneTemplate(self: *const ChcSolver, allocator: Allocator) Allocator.Error!ChcSolver {
+        var copy = ChcSolver.init(allocator);
+        errdefer copy.deinit();
+        copy.dialect = self.dialect;
+        copy.has_query_cmd = self.has_query_cmd;
+        copy.enable_mbp = self.enable_mbp;
+        for (self.logical_preds.items, 0..) |lp, pid| {
+            _ = try copy.declareRel(lp.name, lp.arg_sorts);
+            _ = pid;
+        }
+        if (copy.preds.items.len < self.preds.items.len) {
+            for (copy.preds.items.len..self.preds.items.len) |pid| {
+                const sp = self.preds.items[pid];
+                _ = try copy.declareRel(sp.name, sp.arg_sorts);
+            }
+        }
+        for (self.rules.items) |r| {
+            copy.addRule(r.num_vars, r.body_apps, r.head_app, r.constraints) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+        }
+        return copy;
     }
 
     pub fn declareRel(self: *ChcSolver, name: []const u8, arg_sorts: []const ChcSort) Allocator.Error!RelId {
         if (self.pred_by_name.get(name)) |existing| return existing;
         const id: RelId = @intCast(self.preds.items.len);
+
+        // Build scalarized internal `arg_sorts` (expanding finite-index arrays of <= 16 elements into scalar slots).
+        var flat_sorts: std.ArrayList(ChcSort) = .empty;
+        var owns_flat = true;
+        errdefer if (owns_flat) flat_sorts.deinit(self.allocator);
+        for (arg_sorts) |st| {
+            if (st.finiteSlotCount()) |cnt| {
+                const elem_s = st.arrayElemSort();
+                for (0..cnt) |_| try flat_sorts.append(self.allocator, elem_s);
+            } else {
+                try flat_sorts.append(self.allocator, st);
+            }
+        }
+        const flat_slice: []ChcSort = if (flat_sorts.items.len > 0) blk: {
+            const sl = try flat_sorts.toOwnedSlice(self.allocator);
+            owns_flat = false;
+            break :blk sl;
+        } else blk: {
+            flat_sorts.deinit(self.allocator);
+            owns_flat = false;
+            break :blk &.{};
+        };
+        var owns_flat_slice = true;
+        errdefer if (owns_flat_slice and flat_slice.len > 0) self.allocator.free(flat_slice);
+
         const name_copy = try self.allocator.dupe(u8, name);
-        var owns_sub = true;
-        errdefer if (owns_sub and name_copy.len > 0) self.allocator.free(name_copy);
-        const sorts_copy: []ChcSort = if (arg_sorts.len > 0) try self.allocator.dupe(ChcSort, arg_sorts) else &.{};
-        errdefer if (owns_sub and sorts_copy.len > 0) self.allocator.free(sorts_copy);
+        var owns_name = true;
+        errdefer if (owns_name and name_copy.len > 0) self.allocator.free(name_copy);
+
+        const log_name = try self.allocator.dupe(u8, name);
+        var owns_log_sub = true;
+        errdefer if (owns_log_sub and log_name.len > 0) self.allocator.free(log_name);
+        const log_sorts: []ChcSort = if (arg_sorts.len > 0) try self.allocator.dupe(ChcSort, arg_sorts) else &.{};
+        errdefer if (owns_log_sub and log_sorts.len > 0) self.allocator.free(log_sorts);
 
         try self.preds.append(self.allocator, .{
             .name = name_copy,
-            .arg_sorts = sorts_copy,
+            .arg_sorts = flat_slice,
         });
-        owns_sub = false;
+        owns_name = false;
+        owns_flat_slice = false;
         errdefer {
             var popped = self.preds.pop().?;
             popped.deinit(self.allocator);
         }
+
+        try self.logical_preds.append(self.allocator, .{
+            .name = log_name,
+            .arg_sorts = log_sorts,
+        });
+        owns_log_sub = false;
+        errdefer {
+            var lpop = self.logical_preds.pop().?;
+            lpop.deinit(self.allocator);
+        }
+
         try self.pred_by_name.put(self.allocator, name_copy, id);
         return id;
     }
@@ -2711,13 +2961,13 @@ pub const ChcSolver = struct {
         for (b_copy) |ba| {
             const sig = self.preds.items[ba.rel];
             for (sig.arg_sorts, 0..) |st, ai| {
-                if (st == .bool_) try appendBoolBounds(self.allocator, &c_list, ba.args[ai]);
+                try appendSortBounds(self.allocator, &c_list, ba.args[ai], st);
             }
         }
         if (h_copy) |ha| {
             const sig = self.preds.items[ha.rel];
             for (sig.arg_sorts, 0..) |st, ai| {
-                if (st == .bool_) try appendBoolBounds(self.allocator, &c_list, ha.args[ai]);
+                try appendSortBounds(self.allocator, &c_list, ha.args[ai], st);
             }
         }
 
@@ -2753,16 +3003,31 @@ pub const ChcSolver = struct {
         });
     }
 
+    fn appendDupeIneq(allocator: Allocator, list: *std.ArrayList(LinearIneq), terms: []const proof.Term, rhs: i128) Allocator.Error!void {
+        const td = try allocator.dupe(proof.Term, terms);
+        errdefer allocator.free(td);
+        try list.append(allocator, .{ .terms = td, .rhs = rhs });
+    }
+
     fn appendBoolBounds(allocator: Allocator, list: *std.ArrayList(LinearIneq), vid: u32) Allocator.Error!void {
-        const lo_t = try allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = -1 }});
-        errdefer allocator.free(lo_t);
-        try list.append(allocator, .{ .terms = lo_t, .rhs = 0 });
-        const hi_t = try allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = 1 }});
-        errdefer allocator.free(hi_t);
-        try list.append(allocator, .{ .terms = hi_t, .rhs = 1 });
+        try appendDupeIneq(allocator, list, &.{.{ .var_id = vid, .coeff = -1 }}, 0);
+        try appendDupeIneq(allocator, list, &.{.{ .var_id = vid, .coeff = 1 }}, 1);
+    }
+
+    fn appendSortBounds(allocator: Allocator, list: *std.ArrayList(LinearIneq), vid: u32, st: ChcSort) Allocator.Error!void {
+        switch (st) {
+            .bool_ => try appendBoolBounds(allocator, list, vid),
+            .bv => |w| {
+                const max_val: i128 = if (w == 0) 0 else if (w >= 126) std.math.maxInt(i128) else (@as(i128, 1) << @intCast(w)) - 1;
+                try appendDupeIneq(allocator, list, &.{.{ .var_id = vid, .coeff = -1 }}, 0);
+                try appendDupeIneq(allocator, list, &.{.{ .var_id = vid, .coeff = 1 }}, max_val);
+            },
+            .int, .array => {},
+        }
     }
 
     pub fn solve(self: *ChcSolver, max_frames: usize) ChcError!ChcResult {
+        if (self.isCancelled()) return .unknown;
         for (self.rules.items, 0..) |r, r_idx| {
             if (r.head_app == null and r.body_apps.len == 0) {
                 var s = lia.LiaSolver.init(self.allocator);
@@ -2791,10 +3056,41 @@ pub const ChcSolver = struct {
             return .{ .safe = try self.buildVerifiedChcModel(null, null, 0) };
         }
 
-        if (try self.trySolveSinglePredViaLiaPdr(max_frames)) |fast_res| {
-            return fast_res;
+        var raw_res: ChcResult = switch (self.strategy) {
+            .bmc_kind => try self.solveBmcAndKInduction(max_frames),
+            .dual_farkas_modular => blk: {
+                if (try self.solveModularAndOctagonTier(max_frames)) |mod_res| break :blk mod_res;
+                if (self.isCancelled() or self.cancel_flag != null) break :blk .unknown;
+                break :blk try self.solveSpacerMultiRel(max_frames);
+            },
+            .interp_spacer => blk: {
+                self.enable_mbp = false;
+                const sp_res = try self.solveSpacerMultiRel(max_frames);
+                if (sp_res != .unknown or self.isCancelled()) break :blk sp_res;
+                if (try self.solveModularAndOctagonTier(max_frames)) |mod_res| break :blk mod_res;
+                break :blk .unknown;
+            },
+            .mbp_spacer => blk: {
+                if (try self.trySolveSinglePredViaLiaPdr(max_frames)) |fast_res| {
+                    if (fast_res != .unknown) break :blk fast_res;
+                }
+                if (self.isCancelled()) break :blk .unknown;
+                if (self.cancel_flag == null) {
+                    if (try self.solveModularAndOctagonTier(max_frames)) |mod_res| {
+                        break :blk mod_res;
+                    }
+                }
+                if (self.isCancelled()) break :blk .unknown;
+                const sp_res = try self.solveSpacerMultiRel(max_frames);
+                if (sp_res != .unknown or self.isCancelled() or self.cancel_flag != null) break :blk sp_res;
+                break :blk try self.solveBmcAndKInduction(@min(max_frames, 16));
+            },
+        };
+        if (raw_res == .safe and !raw_res.safe.proof_checked) {
+            raw_res.deinit();
+            return .unknown;
         }
-        return self.solveSpacerMultiRel(max_frames);
+        return raw_res;
     }
 
     fn trySolveSinglePredViaLiaPdr(self: *ChcSolver, max_frames: usize) ChcError!?ChcResult {
@@ -2869,6 +3165,7 @@ pub const ChcSolver = struct {
 
         var pdr = LiaPdr.init(self.allocator, n, max_aux);
         pdr.enable_mbp = self.enable_mbp;
+        pdr.cancel_flag = self.cancel_flag;
         defer pdr.deinit();
 
         {
@@ -3029,6 +3326,14 @@ pub const ChcSolver = struct {
             if (reach.len > 0) self.allocator.free(reach);
         }
 
+        var reach_epochs = try self.allocator.alloc(std.ArrayList(usize), num_preds);
+        for (0..num_preds) |pi| reach_epochs[pi] = .empty;
+        defer {
+            for (reach_epochs) |*el| el.deinit(self.allocator);
+            if (reach_epochs.len > 0) self.allocator.free(reach_epochs);
+        }
+        var next_reach_epoch: usize = 0;
+
         for (self.rules.items) |r| {
             if (r.body_apps.len == 0 and r.head_app != null) {
                 const ha = r.head_app.?;
@@ -3039,12 +3344,15 @@ pub const ChcSolver = struct {
                         for (summary) |c| c.deinit(self.allocator);
                         if (summary.len > 0) self.allocator.free(summary);
                     }
+                    try reach_epochs[ha.rel].ensureUnusedCapacity(self.allocator, 1);
                     try reach[ha.rel].append(self.allocator, summary);
+                    reach_epochs[ha.rel].appendAssumeCapacity(next_reach_epoch);
+                    next_reach_epoch += 1;
                 }
             }
         }
 
-        if (try self.checkQueriesUnderReach(reach)) |cex0| {
+        if (try self.checkQueriesUnderReach(reach, reach_epochs)) |cex0| {
             return .{ .unsafe = cex0 };
         }
 
@@ -3075,8 +3383,19 @@ pub const ChcSolver = struct {
 
         var depth: usize = 1;
         while (depth <= max_frames) : (depth += 1) {
+            if (self.isCancelled()) return .unknown;
             var outer_steps: usize = 0;
-            while (try self.findViolatedQueryInFrame(depth, frames.items, reach)) |q_hit| {
+            while (try self.findViolatedQueryInFrame(depth, frames.items, reach, reach_epochs)) |q_hit| {
+                if (self.isCancelled()) {
+                    switch (q_hit) {
+                        .confirmed_unsafe => |cex_v| {
+                            var cx = cex_v;
+                            cx.deinit();
+                        },
+                        .obligation => |ob_v| freeSpacerOb(self.allocator, ob_v),
+                    }
+                    return .unknown;
+                }
                 outer_steps += 1;
                 if (outer_steps > 512) return .unknown;
 
@@ -3095,7 +3414,7 @@ pub const ChcSolver = struct {
 
                         var ob_iters: usize = 0;
                         while (queue.items.len > 0) : (ob_iters += 1) {
-                            if (ob_iters > 2_000) return .unknown;
+                            if (ob_iters > 2_000 or self.isCancelled()) return .unknown;
 
                             var min_i: usize = 0;
                             for (queue.items, 0..) |ob, qi| {
@@ -3106,7 +3425,7 @@ pub const ChcSolver = struct {
                             if (try self.cubeIntersectsReach(cur.rel, cur.cube, reach)) {
                                 const popped = queue.orderedRemove(min_i);
                                 freeSpacerOb(self.allocator, popped);
-                                if (try self.checkQueriesUnderReach(reach)) |cex| return .{ .unsafe = cex };
+                                if (try self.checkQueriesUnderReach(reach, reach_epochs)) |cex| return .{ .unsafe = cex };
                                 continue;
                             }
 
@@ -3121,7 +3440,10 @@ pub const ChcSolver = struct {
                                                 for (sum_c) |c| c.deinit(self.allocator);
                                                 if (sum_c.len > 0) self.allocator.free(sum_c);
                                             }
+                                            try reach_epochs[cur.rel].ensureUnusedCapacity(self.allocator, 1);
                                             try reach[cur.rel].append(self.allocator, sum_c);
+                                            reach_epochs[cur.rel].appendAssumeCapacity(next_reach_epoch);
+                                            next_reach_epoch += 1;
                                             base_sat = true;
                                             break;
                                         }
@@ -3130,17 +3452,17 @@ pub const ChcSolver = struct {
                                 const popped = queue.orderedRemove(min_i);
                                 freeSpacerOb(self.allocator, popped);
                                 if (base_sat) {
-                                    if (try self.checkQueriesUnderReach(reach)) |cex| return .{ .unsafe = cex };
+                                    if (try self.checkQueriesUnderReach(reach, reach_epochs)) |cex| return .{ .unsafe = cex };
                                 }
                                 continue;
                             }
 
-                            if (try self.stepRulePredecessor(cur.level - 1, frames.items, reach, cur.rel, cur.cube)) |step_act| {
+                            if (try self.stepRulePredecessor(cur.level - 1, frames.items, reach, reach_epochs, &next_reach_epoch, cur.rel, cur.cube)) |step_act| {
                                 switch (step_act) {
                                     .added_reach => {
                                         const popped = queue.orderedRemove(min_i);
                                         freeSpacerOb(self.allocator, popped);
-                                        if (try self.checkQueriesUnderReach(reach)) |cex| return .{ .unsafe = cex };
+                                        if (try self.checkQueriesUnderReach(reach, reach_epochs)) |cex| return .{ .unsafe = cex };
                                     },
                                     .child_ob => |ch_ob| {
                                         errdefer freeSpacerOb(self.allocator, ch_ob);
@@ -3186,6 +3508,8 @@ pub const ChcSolver = struct {
                 for (0..num_preds) |pid_u| {
                     const pid: RelId = @intCast(pid_u);
                     for (frames.items[j][pid].items) |hs| {
+                        if (self.isCancelled()) return .unknown;
+                        if (self.isCancelled()) return .unknown;
                         if (containsHalfspace(frames.items[j + 1][pid].items, hs)) continue;
                         if (try self.isSpacerClauseRelInductive(j, frames.items, pid, hs)) {
                             try addUniqueHalfspace(self.allocator, &frames.items[j + 1][pid], try hs.clone(self.allocator));
@@ -3311,7 +3635,7 @@ pub const ChcSolver = struct {
         }
 
         var combos: usize = 0;
-        while (combos < 64) : (combos += 1) {
+        while (combos < 256) : (combos += 1) {
             var s = lia.LiaSolver.init(self.allocator);
             defer s.deinit();
             for (rule.body_apps, 0..) |ba, bi| {
@@ -3345,32 +3669,132 @@ pub const ChcSolver = struct {
         return null;
     }
 
+    fn tupleMatchesCube(vals: []const i128, cube: []const LinearIneq) bool {
+        for (cube) |iq| {
+            var sum: i128 = 0;
+            for (iq.terms) |t| {
+                if (t.var_id >= vals.len) return false;
+                const prod = expr.checkedMul(t.coeff, vals[t.var_id]) orelse return false;
+                sum = expr.checkedAdd(sum, prod) orelse return false;
+            }
+            if (sum > iq.rhs) return false;
+        }
+        return true;
+    }
+
+    fn isFactTuple(self: *const ChcSolver, rel: RelId, vals: []const i128) lia.Error!bool {
+        for (self.rules.items) |r| {
+            const ha = r.head_app orelse continue;
+            if (ha.rel != rel or r.body_apps.len != 0) continue;
+            var s = lia.LiaSolver.init(self.allocator);
+            defer s.deinit();
+            for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+            for (ha.args, 0..) |av, k| {
+                try s.addLe(&.{.{ .var_id = av, .coeff = 1 }}, vals[k]);
+                try s.addLe(&.{.{ .var_id = av, .coeff = -1 }}, -vals[k]);
+            }
+            var res = try s.solve();
+            defer res.deinit(self.allocator);
+            if (res == .sat) return true;
+        }
+        return false;
+    }
+
+    fn appendReachDerivation(
+        self: *const ChcSolver,
+        reach: []const std.ArrayList([]LinearIneq),
+        reach_epochs: []const std.ArrayList(usize),
+        rel: RelId,
+        vals: []const i128,
+        max_epoch_limit: ?usize,
+        steps_out: *std.ArrayList(ChcStepWitness),
+        depth: usize,
+    ) lia.Error!void {
+        if (depth < 256 and !(try self.isFactTuple(rel, vals))) {
+            const max_ep = max_epoch_limit orelse std.math.maxInt(usize);
+            var target_epoch_opt: ?usize = null;
+            for (reach[rel].items, 0..) |cube, ci| {
+                const ep = reach_epochs[rel].items[ci];
+                if (ep >= max_ep) break;
+                if (tupleMatchesCube(vals, cube)) {
+                    target_epoch_opt = ep;
+                    break;
+                }
+            }
+            if (target_epoch_opt == null and max_epoch_limit == null) {
+                var sup_ep: usize = 0;
+                for (reach_epochs) |el| {
+                    if (el.items.len > 0) sup_ep = @max(sup_ep, el.items[el.items.len - 1] + 1);
+                }
+                target_epoch_opt = sup_ep;
+            }
+            if (target_epoch_opt) |target_ep| {
+                if (target_ep > 0) {
+                    var capped_reach = try self.allocator.alloc(std.ArrayList([]LinearIneq), reach.len);
+                    defer self.allocator.free(capped_reach);
+                    for (reach, 0..) |rl, pid| {
+                        var cap_len: usize = 0;
+                        for (reach_epochs[pid].items) |ep| {
+                            if (ep >= target_ep) break;
+                            cap_len += 1;
+                        }
+                        var view = rl;
+                        view.items = rl.items[0..@min(cap_len, rl.items.len)];
+                        capped_reach[pid] = view;
+                    }
+                    const head_cube = try buildPointCubeStatic(self.allocator, vals);
+                    defer {
+                        for (head_cube) |hc| hc.deinit(self.allocator);
+                        if (head_cube.len > 0) self.allocator.free(head_cube);
+                    }
+                    for (self.rules.items) |r| {
+                        const ha = r.head_app orelse continue;
+                        if (ha.rel != rel or r.body_apps.len == 0) continue;
+                        if (try self.solveRuleWithReachAndCube(r, capped_reach, head_cube)) |mv| {
+                            defer if (mv.len > 0) self.allocator.free(mv);
+                            for (r.body_apps) |ba| {
+                                const pvals = try self.allocator.alloc(i128, ba.args.len);
+                                defer if (pvals.len > 0) self.allocator.free(pvals);
+                                for (ba.args, 0..) |av, k| pvals[k] = mv[av];
+                                try self.appendReachDerivation(reach, reach_epochs, ba.rel, pvals, target_ep, steps_out, depth + 1);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        const nm = try self.allocator.dupe(u8, self.preds.items[rel].name);
+        errdefer if (nm.len > 0) self.allocator.free(nm);
+        const vcopy: []i128 = if (vals.len > 0) try self.allocator.dupe(i128, vals) else &.{};
+        errdefer if (vcopy.len > 0) self.allocator.free(vcopy);
+        try steps_out.append(self.allocator, .{ .rel_name = nm, .values = vcopy });
+    }
+
     fn checkQueriesUnderReach(
         self: *const ChcSolver,
         reach: []const std.ArrayList([]LinearIneq),
+        reach_epochs: []const std.ArrayList(usize),
     ) lia.Error!?ChcCounterexample {
         for (self.rules.items, 0..) |r, ri| {
             if (r.head_app != null) continue;
             if (try self.solveRuleWithReachAndCube(r, reach, null)) |mv| {
                 defer if (mv.len > 0) self.allocator.free(mv);
-                const steps = try self.allocator.alloc(ChcStepWitness, r.body_apps.len);
-                var built: usize = 0;
+                var steps_list: std.ArrayList(ChcStepWitness) = .empty;
                 errdefer {
-                    for (steps[0..built]) |*sw| sw.deinit(self.allocator);
-                    if (steps.len > 0) self.allocator.free(steps);
+                    for (steps_list.items) |*sw| sw.deinit(self.allocator);
+                    steps_list.deinit(self.allocator);
                 }
-                for (r.body_apps, 0..) |ba, bi| {
-                    const nm = try self.allocator.dupe(u8, self.preds.items[ba.rel].name);
-                    errdefer if (nm.len > 0) self.allocator.free(nm);
+                for (r.body_apps) |ba| {
                     const vals = try self.allocator.alloc(i128, ba.args.len);
+                    defer if (vals.len > 0) self.allocator.free(vals);
                     for (ba.args, 0..) |av, k| vals[k] = mv[av];
-                    steps[bi] = .{ .rel_name = nm, .values = vals };
-                    built = bi + 1;
+                    try self.appendReachDerivation(reach, reach_epochs, ba.rel, vals, null, &steps_list, 0);
                 }
                 return .{
                     .allocator = self.allocator,
                     .violated_rule_idx = ri,
-                    .steps = steps,
+                    .steps = try steps_list.toOwnedSlice(self.allocator),
                 };
             }
         }
@@ -3520,8 +3944,9 @@ pub const ChcSolver = struct {
         frame_lvl: usize,
         frames: []const []std.ArrayList(LinearHalfspace),
         reach: []const std.ArrayList([]LinearIneq),
+        reach_epochs: []const std.ArrayList(usize),
     ) ChcError!?QueryHit {
-        if (try self.checkQueriesUnderReach(reach)) |cex| {
+        if (try self.checkQueriesUnderReach(reach, reach_epochs)) |cex| {
             return .{ .confirmed_unsafe = cex };
         }
         for (self.rules.items) |r| {
@@ -3590,10 +4015,13 @@ pub const ChcSolver = struct {
         pred_lvl: usize,
         frames: []const []std.ArrayList(LinearHalfspace),
         reach: []std.ArrayList([]LinearIneq),
+        reach_epochs: []std.ArrayList(usize),
+        next_reach_epoch: *usize,
         target_rel: RelId,
         target_cube: []const LinearIneq,
     ) ChcError!?StepPreAction {
         for (self.rules.items) |r| {
+            if (self.isCancelled()) return null;
             const ha = r.head_app orelse continue;
             if (ha.rel != target_rel) continue;
 
@@ -3631,7 +4059,10 @@ pub const ChcSolver = struct {
                     for (summary) |c| c.deinit(self.allocator);
                     if (summary.len > 0) self.allocator.free(summary);
                 }
+                try reach_epochs[target_rel].ensureUnusedCapacity(self.allocator, 1);
                 try reach[target_rel].append(self.allocator, summary);
+                reach_epochs[target_rel].appendAssumeCapacity(next_reach_epoch.*);
+                next_reach_epoch.* += 1;
                 return .added_reach;
             }
 
@@ -3728,6 +4159,7 @@ pub const ChcSolver = struct {
 
         var learned_any = false;
         for (self.rules.items) |r| {
+            if (self.isCancelled()) return false;
             const ha = r.head_app orelse continue;
             if (ha.rel != rel) continue;
             if (try self.interpolateSpacerRule(pred_lvl, frames, reach, r, succ_cube, succ_state)) |hs| {
@@ -4193,9 +4625,992 @@ pub const ChcSolver = struct {
         try s.addLe(tmp, -plus1);
     }
 
+    fn addSubstitutedDivHalfspaces(
+        allocator: Allocator,
+        s: *lia.LiaSolver,
+        divs: []const DivHalfspace,
+        arg_map: []const u32,
+    ) lia.Error!void {
+        for (divs) |dc| {
+            const tmp = try allocator.alloc(proof.Term, dc.terms.len);
+            defer if (tmp.len > 0) allocator.free(tmp);
+            for (dc.terms, 0..) |t, i| {
+                tmp[i] = .{ .var_id = arg_map[t.var_id], .coeff = t.coeff };
+            }
+            try s.addDivisible(tmp, dc.constant, dc.divisor);
+        }
+    }
+
+    fn addNegatedSubstitutedDivHalfspace(
+        allocator: Allocator,
+        s: *lia.LiaSolver,
+        dc: DivHalfspace,
+        arg_map: []const u32,
+        fresh_base: u32,
+    ) lia.Error!void {
+        if (dc.divisor <= 1) {
+            try s.addLe(&.{}, -1);
+            return;
+        }
+        const q_var = fresh_base;
+        const r_var = fresh_base + 1;
+        try s.addLe(&.{.{ .var_id = r_var, .coeff = -1 }}, -1);
+        try s.addLe(&.{.{ .var_id = r_var, .coeff = 1 }}, dc.divisor - 1);
+
+        const pos = try allocator.alloc(proof.Term, dc.terms.len + 2);
+        defer allocator.free(pos);
+        for (dc.terms, 0..) |t, i| {
+            pos[i] = .{ .var_id = arg_map[t.var_id], .coeff = t.coeff };
+        }
+        pos[dc.terms.len] = .{ .var_id = q_var, .coeff = -dc.divisor };
+        pos[dc.terms.len + 1] = .{ .var_id = r_var, .coeff = -1 };
+        try s.addLe(pos, -dc.constant);
+
+        const neg = try allocator.alloc(proof.Term, dc.terms.len + 2);
+        defer allocator.free(neg);
+        for (dc.terms, 0..) |t, i| {
+            neg[i] = .{ .var_id = arg_map[t.var_id], .coeff = -t.coeff };
+        }
+        neg[dc.terms.len] = .{ .var_id = q_var, .coeff = dc.divisor };
+        neg[dc.terms.len + 1] = .{ .var_id = r_var, .coeff = 1 };
+        try s.addLe(neg, dc.constant);
+    }
+
+    fn solveModularAndOctagonTier(self: *ChcSolver, max_frames: usize) ChcError!?ChcResult {
+        _ = max_frames;
+        const include_modular = true;
+        const np = self.preds.items.len;
+        if (np == 0) return null;
+
+        var unreach = try self.allocator.alloc(bool, np);
+        defer self.allocator.free(unreach);
+        @memset(unreach, true);
+
+        // Forward mark syntactically reachable predicates from fact rules.
+        var changed_r = true;
+        while (changed_r) {
+            changed_r = false;
+            for (self.rules.items) |r| {
+                const ha = r.head_app orelse continue;
+                if (!unreach[ha.rel]) continue;
+                var all_body_reach = true;
+                for (r.body_apps) |ba| {
+                    if (unreach[ba.rel]) {
+                        all_body_reach = false;
+                        break;
+                    }
+                }
+                if (all_body_reach) {
+                    unreach[ha.rel] = false;
+                    changed_r = true;
+                }
+            }
+        }
+
+        var cand_lin = try self.allocator.alloc(std.ArrayList(LinearHalfspace), np);
+        for (0..np) |i| cand_lin[i] = .empty;
+        defer {
+            for (cand_lin) |*cl| {
+                for (cl.items) |hs| hs.deinit(self.allocator);
+                cl.deinit(self.allocator);
+            }
+            self.allocator.free(cand_lin);
+        }
+
+        var cand_div = try self.allocator.alloc(std.ArrayList(DivHalfspace), np);
+        for (0..np) |i| cand_div[i] = .empty;
+        defer {
+            for (cand_div) |*cd| {
+                for (cd.items) |dc| dc.deinit(self.allocator);
+                cd.deinit(self.allocator);
+            }
+            self.allocator.free(cand_div);
+        }
+
+        // Seed candidate linear & modular congruence invariants per reachable predicate.
+        for (self.preds.items, 0..) |sig, pid| {
+            if (unreach[pid]) continue;
+            if (self.isCancelled()) return null;
+            const arity = sig.arg_sorts.len;
+            if (arity == 0 or arity > 16) continue;
+
+            // 1. Sort bounds (`Bool` -> [0, 1], `BitVec w` -> [0, 2^w - 1]).
+            for (sig.arg_sorts, 0..) |st, k| {
+                const vid: u32 = @intCast(k);
+                switch (st) {
+                    .bool_ => {
+                        const lo_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = -1 }});
+                        try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = lo_t, .rhs = 0 });
+                        const hi_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = 1 }});
+                        try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = hi_t, .rhs = 1 });
+                    },
+                    .bv => |bw| {
+                        const max_v: i128 = if (bw == 0) 0 else if (bw >= 126) std.math.maxInt(i128) else (@as(i128, 1) << @intCast(bw)) - 1;
+                        const lo_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = -1 }});
+                        try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = lo_t, .rhs = 0 });
+                        const hi_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = 1 }});
+                        try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = hi_t, .rhs = max_v });
+                    },
+                    else => {},
+                }
+            }
+
+            // 2. Collect threshold constants & moduli appearing in rules touching `pid`,
+            //    plus negated single-inequality queries over `pid`.
+            var stage_caps: std.ArrayList(i128) = .empty;
+            defer stage_caps.deinit(self.allocator);
+            var moduli: std.ArrayList(i128) = .empty;
+            defer moduli.deinit(self.allocator);
+            try moduli.append(self.allocator, 2);
+
+            const addUniqueI128 = struct {
+                fn push(alloc: Allocator, list: *std.ArrayList(i128), v: i128) Allocator.Error!void {
+                    for (list.items) |x| if (x == v) return;
+                    if (list.items.len < 24) try list.append(alloc, v);
+                }
+            }.push;
+
+            for (self.rules.items) |r| {
+                var touches = false;
+                for (r.body_apps) |ba| if (ba.rel == pid) {
+                    touches = true;
+                };
+                if (r.head_app) |ha| if (ha.rel == pid) {
+                    touches = true;
+                };
+                if (!touches) continue;
+
+                for (r.constraints) |c| {
+                    if (c.rhs >= 0 and c.rhs <= 128) {
+                        try addUniqueI128(self.allocator, &stage_caps, c.rhs);
+                        if (c.rhs + 1 >= 2 and c.rhs + 1 <= 128) {
+                            try addUniqueI128(self.allocator, &moduli, c.rhs + 1);
+                            try addUniqueI128(self.allocator, &moduli, 2 * (c.rhs + 1));
+                        }
+                    }
+                    for (c.terms) |t| {
+                        const ac: i128 = if (t.coeff < 0) -t.coeff else t.coeff;
+                        if (ac >= 2 and ac <= 128) {
+                            try addUniqueI128(self.allocator, &moduli, ac);
+                            if (ac <= 64) try addUniqueI128(self.allocator, &moduli, 2 * ac);
+                            try addUniqueI128(self.allocator, &stage_caps, ac - 1);
+                        }
+                    }
+                }
+
+                // Negated single-inequality bad query `P(args) /\ c <= rhs => false` -> `-c <= -(rhs + 1)`.
+                if (r.head_app == null and r.body_apps.len == 1 and r.body_apps[0].rel == pid) {
+                    const b_args = r.body_apps[0].args;
+                    var non_sort_idx: ?usize = null;
+                    var non_sort_cnt: usize = 0;
+                    for (r.constraints, 0..) |c, ci| {
+                        var all_in_args = true;
+                        for (c.terms) |t| {
+                            var found_a = false;
+                            for (b_args) |b_arg| if (b_arg == t.var_id) {
+                                found_a = true;
+                                break;
+                            };
+                            if (!found_a) {
+                                all_in_args = false;
+                                break;
+                            }
+                        }
+                        if (!all_in_args) {
+                            non_sort_cnt = 99;
+                            break;
+                        }
+                        // Skip sort bounds `0 <= v <= max` added automatically.
+                        var is_auto_sort = false;
+                        if (c.terms.len == 1) {
+                            for (b_args, 0..) |b_arg, ak| {
+                                if (b_arg == c.terms[0].var_id) {
+                                    if (sig.arg_sorts[ak] == .bool_ or sig.arg_sorts[ak] == .bv) {
+                                        if (c.terms[0].coeff == -1 and c.rhs == 0) is_auto_sort = true;
+                                        if (sig.arg_sorts[ak] == .bool_ and c.terms[0].coeff == 1 and c.rhs == 1) is_auto_sort = true;
+                                        if (sig.arg_sorts[ak] == .bv and c.terms[0].coeff == 1) {
+                                            const bw = sig.arg_sorts[ak].bv;
+                                            const mv: i128 = if (bw == 0) 0 else if (bw >= 126) std.math.maxInt(i128) else (@as(i128, 1) << @intCast(bw)) - 1;
+                                            if (c.rhs == mv) is_auto_sort = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!is_auto_sort) {
+                            non_sort_idx = ci;
+                            non_sort_cnt += 1;
+                        }
+                    }
+                    if (non_sort_cnt == 1) {
+                        const qc = r.constraints[non_sort_idx.?];
+                        if (expr.checkedAdd(qc.rhs, 1)) |p1| {
+                            const nt = try self.allocator.alloc(proof.Term, qc.terms.len);
+                            for (qc.terms, 0..) |t, ti| {
+                                var pk: u32 = 0;
+                                for (b_args, 0..) |b_arg, ak| if (b_arg == t.var_id) {
+                                    pk = @intCast(ak);
+                                    break;
+                                };
+                                nt[ti] = .{ .var_id = pk, .coeff = -t.coeff };
+                            }
+                            try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = nt, .rhs = -p1 });
+                        }
+                    }
+                }
+            }
+
+            // 3. Sample a concrete witness from a fact rule for `pid` (if one exists) to seed exact equalities, bounds & congruences!
+            var init_sample: ?[]i128 = null;
+            defer if (init_sample) |is| if (is.len > 0) self.allocator.free(is);
+            for (self.rules.items) |r| {
+                if (r.body_apps.len == 0 and r.head_app != null and r.head_app.?.rel == pid) {
+                    var s = lia.LiaSolver.init(self.allocator);
+                    defer s.deinit();
+                    for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                    var res = try s.solve();
+                    defer res.deinit(self.allocator);
+                    if (res == .sat) {
+                        const vec = try self.allocator.alloc(i128, arity);
+                        for (r.head_app.?.args, 0..) |hv, ak| {
+                            vec[ak] = res.sat.get(hv);
+                        }
+                        init_sample = vec;
+                        break;
+                    }
+                }
+            }
+
+            if (init_sample) |v0| {
+                // Seed non-negativity `-x_k <= 0` and cap bounds `x_k <= cap`.
+                for (0..arity) |k| {
+                    const vid: u32 = @intCast(k);
+                    if (v0[k] >= 0) {
+                        const lo_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = -1 }});
+                        try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = lo_t, .rhs = 0 });
+                    }
+                    const v0_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = 1 }});
+                    try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = v0_t, .rhs = v0[k] });
+                    const nv0_t = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = -1 }});
+                    try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = nv0_t, .rhs = -v0[k] });
+
+                    for (stage_caps.items) |cap| {
+                        if (v0[k] <= cap) {
+                            const ct = try self.allocator.dupe(proof.Term, &.{.{ .var_id = vid, .coeff = 1 }});
+                            try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = ct, .rhs = cap });
+                        }
+                    }
+                }
+
+                // Seed relational difference/sum octagons `x_i - x_j <= v0[i] - v0[j]` and `x_i + x_j <= v0[i] + v0[j]`.
+                if (arity <= 10) {
+                    for (0..arity) |i| {
+                        for ((i + 1)..arity) |j| {
+                            if (expr.checkedSub(v0[i], v0[j])) |dij| {
+                                const t1 = try self.allocator.dupe(proof.Term, &.{
+                                    .{ .var_id = @intCast(i), .coeff = 1 },
+                                    .{ .var_id = @intCast(j), .coeff = -1 },
+                                });
+                                try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = t1, .rhs = dij });
+                                const t2 = try self.allocator.dupe(proof.Term, &.{
+                                    .{ .var_id = @intCast(i), .coeff = -1 },
+                                    .{ .var_id = @intCast(j), .coeff = 1 },
+                                });
+                                try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = t2, .rhs = -dij });
+                            }
+                            if (expr.checkedAdd(v0[i], v0[j])) |sij| {
+                                if (sij >= 0 and sij <= 1024) {
+                                    const ts = try self.allocator.dupe(proof.Term, &.{
+                                        .{ .var_id = @intCast(i), .coeff = 1 },
+                                        .{ .var_id = @intCast(j), .coeff = 1 },
+                                    });
+                                    try addUniqueHalfspace(self.allocator, &cand_lin[pid], .{ .terms = ts, .rhs = sij });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Seed modular wraparound & `(phase ^ 1)` parity congruences!
+                // 1) `S | (x_k - x_stage - c0)` and `2*S | (x_k - S * x_phase - x_stage - c0)`!
+                if (include_modular and arity <= 10 and moduli.items.len > 0) {
+                    for (moduli.items) |m_val| {
+                        if (m_val < 2 or m_val > 256) continue;
+                        // Single-var alignment `m | (x_i - v0[i])`
+                        for (0..arity) |i| {
+                            const t1 = try self.allocator.dupe(proof.Term, &.{.{ .var_id = @intCast(i), .coeff = 1 }});
+                            errdefer self.allocator.free(t1);
+                            try cand_div[pid].append(self.allocator, .{
+                                .terms = t1,
+                                .constant = -v0[i],
+                                .divisor = m_val,
+                            });
+                        }
+                        // Pairwise congruence `m | (x_i - x_j - (v0[i] - v0[j]))`
+                        for (0..arity) |i| {
+                            for ((i + 1)..arity) |j| {
+                                const d0 = expr.checkedSub(v0[i], v0[j]) orelse continue;
+                                const tp = try self.allocator.dupe(proof.Term, &.{
+                                    .{ .var_id = @intCast(i), .coeff = 1 },
+                                    .{ .var_id = @intCast(j), .coeff = -1 },
+                                });
+                                errdefer self.allocator.free(tp);
+                                try cand_div[pid].append(self.allocator, .{
+                                    .terms = tp,
+                                    .constant = -d0,
+                                    .divisor = m_val,
+                                });
+                            }
+                        }
+                        // Triple TMA stage + 1-bit `mbarrier` `(phase ^ 1)` parity congruence:
+                        // `2*S | (x_counter - S * x_phase - x_stage - c0)`!
+                        if (@rem(m_val, 2) == 0 and m_val >= 4) {
+                            const s_half = @divExact(m_val, 2);
+                            for (0..arity) |p_idx| {
+                                // Only consider binary-like phase candidates (`bool_` or `bv(1)` or `v0[p] in [0,1]`).
+                                const ps = sig.arg_sorts[p_idx];
+                                const may_be_phase = (ps == .bool_) or (ps == .bv and ps.bv == 1) or (v0[p_idx] == 0 or v0[p_idx] == 1);
+                                if (!may_be_phase) continue;
+                                for (0..arity) |s_idx| {
+                                    if (s_idx == p_idx) continue;
+                                    if (v0[s_idx] < 0 or v0[s_idx] >= s_half) continue;
+                                    for (0..arity) |k_idx| {
+                                        if (k_idx == p_idx or k_idx == s_idx) continue;
+                                        const c_sp = expr.checkedAdd(expr.checkedMul(s_half, v0[p_idx]) orelse continue, v0[s_idx]) orelse continue;
+                                        const c0 = expr.checkedSub(v0[k_idx], c_sp) orelse continue;
+                                        const tt = try self.allocator.dupe(proof.Term, &.{
+                                            .{ .var_id = @intCast(k_idx), .coeff = 1 },
+                                            .{ .var_id = @intCast(p_idx), .coeff = -s_half },
+                                            .{ .var_id = @intCast(s_idx), .coeff = -1 },
+                                        });
+                                        errdefer self.allocator.free(tt);
+                                        try cand_div[pid].append(self.allocator, .{
+                                            .terms = tt,
+                                            .constant = -c0,
+                                            .divisor = m_val,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Houdini greatest-fixpoint pruning across ALL Horn rules (`fact` + `inductive`)!
+        var fp_round: usize = 0;
+        var pruned_any = true;
+        while (pruned_any and fp_round < 32) : (fp_round += 1) {
+            pruned_any = false;
+            if (self.isCancelled()) return null;
+
+            for (self.rules.items) |r| {
+                const ha = r.head_app orelse continue;
+                if (unreach[ha.rel]) continue;
+                var body_unreach = false;
+                for (r.body_apps) |ba| {
+                    if (unreach[ba.rel]) {
+                        body_unreach = true;
+                        break;
+                    }
+                }
+                if (body_unreach) continue;
+
+                // Filter `cand_lin[ha.rel]`
+                var li: usize = 0;
+                while (li < cand_lin[ha.rel].items.len) {
+                    if (self.isCancelled()) return null;
+                    const hs = cand_lin[ha.rel].items[li];
+                    var s = lia.LiaSolver.init(self.allocator);
+                    defer s.deinit();
+                    for (r.body_apps) |ba| {
+                        try addSubstitutedHalfspaces(self.allocator, &s, cand_lin[ba.rel].items, ba.args);
+                        try addSubstitutedDivHalfspaces(self.allocator, &s, cand_div[ba.rel].items, ba.args);
+                    }
+                    for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                    try addNegatedSubstitutedHalfspace(self.allocator, &s, &hs, ha.args);
+                    var res = try s.solve();
+                    defer res.deinit(self.allocator);
+                    if (res == .unsat) {
+                        li += 1;
+                    } else {
+                        const dropped = cand_lin[ha.rel].orderedRemove(li);
+                        dropped.deinit(self.allocator);
+                        pruned_any = true;
+                        // Batch-prune all remaining `cand_lin` and `cand_div` falsified by `res.sat` in O(N)!
+                        var lj: usize = li;
+                        while (lj < cand_lin[ha.rel].items.len) {
+                            const hs2 = cand_lin[ha.rel].items[lj];
+                            var acc: i128 = 0;
+                            var skip = false;
+                            for (hs2.terms) |tm| {
+                                const h_var = ha.args[tm.var_id];
+                                const xv = res.sat.values.get(h_var) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                const prd = expr.checkedMul(tm.coeff, xv) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                acc = expr.checkedAdd(acc, prd) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                            }
+                            if (!skip and acc > hs2.rhs) {
+                                const dr2 = cand_lin[ha.rel].orderedRemove(lj);
+                                dr2.deinit(self.allocator);
+                            } else {
+                                lj += 1;
+                            }
+                        }
+                        var dj: usize = 0;
+                        while (dj < cand_div[ha.rel].items.len) {
+                            const dc2 = cand_div[ha.rel].items[dj];
+                            var acc: i128 = dc2.constant;
+                            var skip = false;
+                            for (dc2.terms) |tm| {
+                                const h_var = ha.args[tm.var_id];
+                                const xv = res.sat.values.get(h_var) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                const prd = expr.checkedMul(tm.coeff, xv) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                acc = expr.checkedAdd(acc, prd) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                            }
+                            if (!skip and @rem(acc, dc2.divisor) != 0) {
+                                const drd = cand_div[ha.rel].orderedRemove(dj);
+                                drd.deinit(self.allocator);
+                            } else {
+                                dj += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Filter `cand_div[ha.rel]`
+                var di: usize = 0;
+                while (di < cand_div[ha.rel].items.len) {
+                    if (self.isCancelled()) return null;
+                    const dc = cand_div[ha.rel].items[di];
+                    var s = lia.LiaSolver.init(self.allocator);
+                    defer s.deinit();
+                    for (r.body_apps) |ba| {
+                        try addSubstitutedHalfspaces(self.allocator, &s, cand_lin[ba.rel].items, ba.args);
+                        try addSubstitutedDivHalfspaces(self.allocator, &s, cand_div[ba.rel].items, ba.args);
+                    }
+                    for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                    try addNegatedSubstitutedDivHalfspace(self.allocator, &s, dc, ha.args, r.num_vars + 4);
+                    var res = try s.solve();
+                    defer res.deinit(self.allocator);
+                    if (res == .unsat) {
+                        di += 1;
+                    } else {
+                        const dropped = cand_div[ha.rel].orderedRemove(di);
+                        dropped.deinit(self.allocator);
+                        pruned_any = true;
+                        var dj: usize = di;
+                        while (dj < cand_div[ha.rel].items.len) {
+                            const dc2 = cand_div[ha.rel].items[dj];
+                            var acc: i128 = dc2.constant;
+                            var skip = false;
+                            for (dc2.terms) |tm| {
+                                const h_var = ha.args[tm.var_id];
+                                const xv = res.sat.values.get(h_var) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                const prd = expr.checkedMul(tm.coeff, xv) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                                acc = expr.checkedAdd(acc, prd) orelse {
+                                    skip = true;
+                                    break;
+                                };
+                            }
+                            if (!skip and @rem(acc, dc2.divisor) != 0) {
+                                const drd = cand_div[ha.rel].orderedRemove(dj);
+                                drd.deinit(self.allocator);
+                            } else {
+                                dj += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recompute semantic reachability under `(cand_lin, cand_div)` so 0-arg error predicates (`Err`)
+        // whose incoming bad rules are refuted become `unreach[Err] = true` (`define-fun Err () Bool false`)!
+        @memset(unreach, true);
+        var sem_changed = true;
+        while (sem_changed) {
+            if (self.isCancelled()) return null;
+            sem_changed = false;
+            for (self.rules.items) |r| {
+                if (self.isCancelled()) return null;
+                const ha = r.head_app orelse continue;
+                if (!unreach[ha.rel]) continue;
+                var all_b = true;
+                for (r.body_apps) |ba| {
+                    if (unreach[ba.rel]) {
+                        all_b = false;
+                        break;
+                    }
+                }
+                if (!all_b) continue;
+
+                var s = lia.LiaSolver.init(self.allocator);
+                defer s.deinit();
+                for (r.body_apps) |ba| {
+                    try addSubstitutedHalfspaces(self.allocator, &s, cand_lin[ba.rel].items, ba.args);
+                    try addSubstitutedDivHalfspaces(self.allocator, &s, cand_div[ba.rel].items, ba.args);
+                }
+                for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                var res = try s.solve();
+                defer res.deinit(self.allocator);
+                if (res == .sat) {
+                    unreach[ha.rel] = false;
+                    sem_changed = true;
+                }
+            }
+        }
+
+        // Check whether all query rules (`head_app == null`) are refuted by `(cand_lin, cand_div)`!
+        for (self.rules.items) |r| {
+            if (r.head_app != null) continue;
+            var body_unreach = false;
+            for (r.body_apps) |ba| {
+                if (unreach[ba.rel]) {
+                    body_unreach = true;
+                    break;
+                }
+            }
+            if (body_unreach) continue;
+
+            var s = lia.LiaSolver.init(self.allocator);
+            defer s.deinit();
+            for (r.body_apps) |ba| {
+                try addSubstitutedHalfspaces(self.allocator, &s, cand_lin[ba.rel].items, ba.args);
+                try addSubstitutedDivHalfspaces(self.allocator, &s, cand_div[ba.rel].items, ba.args);
+            }
+            for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+            var res = try s.solve();
+            defer res.deinit(self.allocator);
+            if (res != .unsat) return null;
+        }
+
+        // Compact redundant divisibilities (optional keep-all verified by `ProofChecker`!).
+        var inv_model = try self.buildVerifiedChcModelWithDivs(cand_lin, cand_div, unreach, fp_round);
+        if (!inv_model.proof_checked) {
+            inv_model.deinit();
+            return null;
+        }
+        return .{ .safe = inv_model };
+    }
+
+    fn solveBmcAndKInduction(self: *ChcSolver, max_frames: usize) ChcError!ChcResult {
+        const np = self.preds.items.len;
+        if (np == 0) {
+            return .{ .safe = try self.buildVerifiedChcModel(null, null, 0) };
+        }
+
+        // Maintain concrete reachable states per predicate (`BFS / BMC forward unrolling`)
+        // to find multi-chunk wraparound counterexamples rapidly without Farkas overhead!
+        const BmcNode = struct {
+            rel: RelId,
+            vals: []i128,
+            parent: ?usize,
+        };
+        var pool: std.ArrayList(BmcNode) = .empty;
+        defer {
+            for (pool.items) |nd| if (nd.vals.len > 0) self.allocator.free(nd.vals);
+            pool.deinit(self.allocator);
+        }
+
+        const hasSameState = struct {
+            fn check(nodes: []const BmcNode, rel: RelId, cand: []const i128) bool {
+                for (nodes) |nd| {
+                    if (nd.rel == rel and std.mem.eql(i128, nd.vals, cand)) return true;
+                }
+                return false;
+            }
+        }.check;
+
+        // Depth 0: seed concrete states from all fact rules (`body_apps.len == 0`).
+        for (self.rules.items) |r| {
+            if (self.isCancelled()) return .unknown;
+            if (r.body_apps.len == 0 and r.head_app != null) {
+                const ha = r.head_app.?;
+                var s = lia.LiaSolver.init(self.allocator);
+                defer s.deinit();
+                for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                var res = try s.solve();
+                defer res.deinit(self.allocator);
+                if (res == .sat) {
+                    const arity = ha.args.len;
+                    const vec: []i128 = if (arity > 0) try self.allocator.alloc(i128, arity) else &.{};
+                    errdefer if (vec.len > 0) self.allocator.free(vec);
+                    for (ha.args, 0..) |hv, ak| vec[ak] = res.sat.get(hv);
+                    if (!hasSameState(pool.items, ha.rel, vec)) {
+                        try pool.append(self.allocator, .{ .rel = ha.rel, .vals = vec, .parent = null });
+                    } else if (vec.len > 0) {
+                        self.allocator.free(vec);
+                    }
+                }
+            }
+        }
+
+        var frontier_start: usize = 0;
+        var depth: usize = 0;
+        while (depth <= max_frames) : (depth += 1) {
+            if (self.isCancelled()) return .unknown;
+            const frontier_end = pool.items.len;
+
+            // 1. Check query rules against new frontier nodes (`supports 1-body and 2-body queries`).
+            for (self.rules.items, 0..) |r, r_idx| {
+                if (r.head_app != null) continue;
+                if (r.body_apps.len == 1) {
+                    const ba = r.body_apps[0];
+                    for (frontier_start..frontier_end) |ni| {
+                        const nd = pool.items[ni];
+                        if (nd.rel != ba.rel) continue;
+                        var s = lia.LiaSolver.init(self.allocator);
+                        defer s.deinit();
+                        for (ba.args, 0..) |av, ak| {
+                            try s.addLe(&.{.{ .var_id = av, .coeff = 1 }}, nd.vals[ak]);
+                            try s.addLe(&.{.{ .var_id = av, .coeff = -1 }}, -nd.vals[ak]);
+                        }
+                        for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                        var res = try s.solve();
+                        defer res.deinit(self.allocator);
+                        if (res == .sat) {
+                            // Reconstruct exact counterexample trace from `ni`!
+                            var rev: std.ArrayList(usize) = .empty;
+                            defer rev.deinit(self.allocator);
+                            var cur_opt: ?usize = ni;
+                            while (cur_opt) |ci| {
+                                try rev.append(self.allocator, ci);
+                                cur_opt = pool.items[ci].parent;
+                            }
+                            const steps = try self.allocator.alloc(ChcStepWitness, rev.items.len);
+                            var built: usize = 0;
+                            errdefer {
+                                for (steps[0..built]) |*sw| sw.deinit(self.allocator);
+                                if (steps.len > 0) self.allocator.free(steps);
+                            }
+                            for (0..rev.items.len) |si| {
+                                const src_nd = pool.items[rev.items[rev.items.len - 1 - si]];
+                                const nm = try self.allocator.dupe(u8, self.preds.items[src_nd.rel].name);
+                                errdefer if (nm.len > 0) self.allocator.free(nm);
+                                const vd: []i128 = if (src_nd.vals.len > 0) try self.allocator.dupe(i128, src_nd.vals) else &.{};
+                                steps[si] = .{ .rel_name = nm, .values = vd };
+                                built = si + 1;
+                            }
+                            return .{ .unsafe = .{
+                                .allocator = self.allocator,
+                                .violated_rule_idx = r_idx,
+                                .steps = steps,
+                            } };
+                        }
+                    }
+                }
+            }
+
+            // In standalone single-thread mode (`cancel_flag == null`), also test modular/octagon strengthening at depth == 1;
+            // in `PortfolioChc`, `dual_farkas_modular` already runs that tier in parallel while `bmc_kind` races BFS!
+            if (depth == 1 and self.cancel_flag == null) {
+                if (try self.solveModularAndOctagonTier(max_frames)) |mod_safe| {
+                    return mod_safe;
+                }
+            }
+
+            if (frontier_start == frontier_end) {
+                // Exact concrete reachability fixpoint saturated with zero query violations!
+                // Synthesize tight convex/octagon/stage-coupled halfspaces over `pool` and certify with `ProofChecker`!
+                if (pool.items.len > 0 and pool.items.len < 512 and !self.isCancelled()) {
+                    const unreach_fp = try self.allocator.alloc(bool, np);
+                    defer self.allocator.free(unreach_fp);
+                    @memset(unreach_fp, true);
+                    for (pool.items) |nd| unreach_fp[nd.rel] = false;
+
+                    const lin_fp = try self.allocator.alloc(std.ArrayList(LinearHalfspace), np);
+                    for (0..np) |i| lin_fp[i] = .empty;
+                    defer {
+                        for (lin_fp) |*lf| {
+                            for (lf.items) |hs| hs.deinit(self.allocator);
+                            lf.deinit(self.allocator);
+                        }
+                        self.allocator.free(lin_fp);
+                    }
+
+                    const appendTight = struct {
+                        fn push(
+                            alloc: Allocator,
+                            list: *std.ArrayList(LinearHalfspace),
+                            nodes: []const BmcNode,
+                            pid: RelId,
+                            terms_in: []const proof.Term,
+                        ) Allocator.Error!void {
+                            var max_rhs: ?i128 = null;
+                            for (nodes) |nd| {
+                                if (nd.rel != pid) continue;
+                                var acc: i128 = 0;
+                                for (terms_in) |tm| {
+                                    const prd = expr.checkedMul(tm.coeff, nd.vals[tm.var_id]) orelse return;
+                                    acc = expr.checkedAdd(acc, prd) orelse return;
+                                }
+                                if (max_rhs == null or acc > max_rhs.?) max_rhs = acc;
+                            }
+                            if (max_rhs) |mr| {
+                                const dup = try alloc.dupe(proof.Term, terms_in);
+                                try addUniqueHalfspace(alloc, list, .{ .terms = dup, .rhs = mr });
+                            }
+                        }
+                    }.push;
+
+                    for (self.preds.items, 0..) |sig, pid| {
+                        if (unreach_fp[pid]) continue;
+                        const arity = sig.arg_sorts.len;
+                        if (arity == 0 or arity > 12) continue;
+
+                        const min_v = try self.allocator.alloc(i128, arity);
+                        defer self.allocator.free(min_v);
+                        const max_v = try self.allocator.alloc(i128, arity);
+                        defer self.allocator.free(max_v);
+                        var first = true;
+                        for (pool.items) |nd| {
+                            if (nd.rel != pid) continue;
+                            for (0..arity) |k| {
+                                if (first or nd.vals[k] < min_v[k]) min_v[k] = nd.vals[k];
+                                if (first or nd.vals[k] > max_v[k]) max_v[k] = nd.vals[k];
+                            }
+                            first = false;
+                        }
+                        if (first) continue;
+
+                        for (0..arity) |i| {
+                            const vid: u32 = @intCast(i);
+                            try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{.{ .var_id = vid, .coeff = 1 }});
+                            try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{.{ .var_id = vid, .coeff = -1 }});
+                        }
+                        for (0..arity) |i| {
+                            for ((i + 1)..arity) |j| {
+                                const vi: u32 = @intCast(i);
+                                const vj: u32 = @intCast(j);
+                                try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = 1 }, .{ .var_id = vj, .coeff = -1 } });
+                                try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = -1 }, .{ .var_id = vj, .coeff = 1 } });
+                                try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = 1 }, .{ .var_id = vj, .coeff = 1 } });
+                                try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = -1 }, .{ .var_id = vj, .coeff = -1 } });
+                            }
+                        }
+                        // 3-var stage-weighted halfspaces coupling ring counter `s` with binary phase/slot pairs `(i, j)`!
+                        for (0..arity) |s_idx| {
+                            if (min_v[s_idx] != 0 or max_v[s_idx] < 2 or max_v[s_idx] > 16) continue;
+                            const m_s = max_v[s_idx];
+                            const vs: u32 = @intCast(s_idx);
+                            for (0..arity) |i| {
+                                if (i == s_idx or min_v[i] < 0 or max_v[i] > 1) continue;
+                                for ((i + 1)..arity) |j| {
+                                    if (j == s_idx or min_v[j] < 0 or max_v[j] > 1) continue;
+                                    const vi: u32 = @intCast(i);
+                                    const vj: u32 = @intCast(j);
+                                    try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = 1 }, .{ .var_id = vj, .coeff = -1 }, .{ .var_id = vs, .coeff = -1 } });
+                                    try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vi, .coeff = -1 }, .{ .var_id = vj, .coeff = 1 }, .{ .var_id = vs, .coeff = -1 } });
+                                    try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vs, .coeff = 1 }, .{ .var_id = vi, .coeff = -m_s }, .{ .var_id = vj, .coeff = -m_s } });
+                                    try appendTight(self.allocator, &lin_fp[pid], pool.items, @intCast(pid), &.{ .{ .var_id = vs, .coeff = 1 }, .{ .var_id = vi, .coeff = m_s }, .{ .var_id = vj, .coeff = m_s } });
+                                }
+                            }
+                        }
+                    }
+
+                    // Houdini greatest-fixpoint pruning on `lin_fp` followed by query refutation check!
+                    var fp_pruned = true;
+                    var fp_iter: usize = 0;
+                    while (fp_pruned and fp_iter < 24 and !self.isCancelled()) : (fp_iter += 1) {
+                        fp_pruned = false;
+                        for (self.rules.items) |r| {
+                            if (self.isCancelled()) break;
+                            const ha = r.head_app orelse continue;
+                            if (unreach_fp[ha.rel]) continue;
+                            var body_u = false;
+                            for (r.body_apps) |ba| if (unreach_fp[ba.rel]) {
+                                body_u = true;
+                                break;
+                            };
+                            if (body_u) continue;
+
+                            var li: usize = 0;
+                            while (li < lin_fp[ha.rel].items.len) {
+                                const hs = lin_fp[ha.rel].items[li];
+                                var s = lia.LiaSolver.init(self.allocator);
+                                defer s.deinit();
+                                for (r.body_apps) |ba| try addSubstitutedHalfspaces(self.allocator, &s, lin_fp[ba.rel].items, ba.args);
+                                for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                                try addNegatedSubstitutedHalfspace(self.allocator, &s, &hs, ha.args);
+                                var res = try s.solve();
+                                defer res.deinit(self.allocator);
+                                if (res == .unsat) {
+                                    li += 1;
+                                } else {
+                                    const dr = lin_fp[ha.rel].orderedRemove(li);
+                                    dr.deinit(self.allocator);
+                                    fp_pruned = true;
+                                    var lj: usize = li;
+                                    while (lj < lin_fp[ha.rel].items.len) {
+                                        const hs2 = lin_fp[ha.rel].items[lj];
+                                        var acc: i128 = 0;
+                                        var skip = false;
+                                        for (hs2.terms) |tm| {
+                                            const h_var = ha.args[tm.var_id];
+                                            const xv = res.sat.values.get(h_var) orelse {
+                                                skip = true;
+                                                break;
+                                            };
+                                            const prd = expr.checkedMul(tm.coeff, xv) orelse {
+                                                skip = true;
+                                                break;
+                                            };
+                                            acc = expr.checkedAdd(acc, prd) orelse {
+                                                skip = true;
+                                                break;
+                                            };
+                                        }
+                                        if (!skip and acc > hs2.rhs) {
+                                            const dr2 = lin_fp[ha.rel].orderedRemove(lj);
+                                            dr2.deinit(self.allocator);
+                                        } else {
+                                            lj += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Recompute semantic `unreach_fp` and check all queries!
+                    @memset(unreach_fp, true);
+                    var chg_u = true;
+                    while (chg_u and !self.isCancelled()) {
+                        chg_u = false;
+                        for (self.rules.items) |r| {
+                            const ha = r.head_app orelse continue;
+                            if (!unreach_fp[ha.rel]) continue;
+                            var all_b = true;
+                            for (r.body_apps) |ba| if (unreach_fp[ba.rel]) {
+                                all_b = false;
+                                break;
+                            };
+                            if (!all_b) continue;
+                            var s = lia.LiaSolver.init(self.allocator);
+                            defer s.deinit();
+                            for (r.body_apps) |ba| try addSubstitutedHalfspaces(self.allocator, &s, lin_fp[ba.rel].items, ba.args);
+                            for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                            var res = try s.solve();
+                            defer res.deinit(self.allocator);
+                            if (res == .sat) {
+                                unreach_fp[ha.rel] = false;
+                                chg_u = true;
+                            }
+                        }
+                    }
+
+                    var all_ok = !self.isCancelled();
+                    for (self.rules.items) |r| {
+                        if (!all_ok) break;
+                        if (r.head_app != null) continue;
+                        var body_u = false;
+                        for (r.body_apps) |ba| if (unreach_fp[ba.rel]) {
+                            body_u = true;
+                            break;
+                        };
+                        if (body_u) continue;
+                        var s = lia.LiaSolver.init(self.allocator);
+                        defer s.deinit();
+                        for (r.body_apps) |ba| try addSubstitutedHalfspaces(self.allocator, &s, lin_fp[ba.rel].items, ba.args);
+                        for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                        var res = try s.solve();
+                        defer res.deinit(self.allocator);
+                        if (res != .unsat) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+
+                    if (all_ok) {
+                        var inv_m = try self.buildVerifiedChcModel(lin_fp, unreach_fp, depth);
+                        if (inv_m.proof_checked) {
+                            return .{ .safe = inv_m };
+                        }
+                        inv_m.deinit();
+                    }
+                }
+                break;
+            }
+            if (depth == max_frames or pool.items.len >= 512) break;
+
+            // 2. Expand 1-step successors across transition rules (`1-body` & `2-body`).
+            for (frontier_start..frontier_end) |ni| {
+                if (self.isCancelled() or pool.items.len >= 512) break;
+                const nd = pool.items[ni];
+                for (self.rules.items) |r| {
+                    const ha = r.head_app orelse continue;
+                    if (r.body_apps.len == 1 and r.body_apps[0].rel == nd.rel) {
+                        var s = lia.LiaSolver.init(self.allocator);
+                        defer s.deinit();
+                        for (r.body_apps[0].args, 0..) |av, ak| {
+                            try s.addLe(&.{.{ .var_id = av, .coeff = 1 }}, nd.vals[ak]);
+                            try s.addLe(&.{.{ .var_id = av, .coeff = -1 }}, -nd.vals[ak]);
+                        }
+                        for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                        var res = try s.solve();
+                        defer res.deinit(self.allocator);
+                        if (res == .sat) {
+                            const arity = ha.args.len;
+                            const vec: []i128 = if (arity > 0) try self.allocator.alloc(i128, arity) else &.{};
+                            errdefer if (vec.len > 0) self.allocator.free(vec);
+                            for (ha.args, 0..) |hv, ak| vec[ak] = res.sat.get(hv);
+                            if (!hasSameState(pool.items, ha.rel, vec)) {
+                                try pool.append(self.allocator, .{ .rel = ha.rel, .vals = vec, .parent = ni });
+                            } else if (vec.len > 0) {
+                                self.allocator.free(vec);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If concrete reachability saturated with zero new states and all rules are deterministic/finite-state,
+            // fall through to `solveSpacerMultiRel` to produce a `ProofChecker`-certified invariant!
+            frontier_start = frontier_end;
+        }
+
+        if (self.isCancelled()) return .unknown;
+        return self.solveSpacerMultiRel(@min(max_frames, 24));
+    }
+
     fn buildVerifiedChcModel(
         self: *const ChcSolver,
         frame_row_opt: ?[]const std.ArrayList(LinearHalfspace),
+        unreach_mask_opt: ?[]const bool,
+        frames_explored: usize,
+    ) lia.Error!ChcInvariantModel {
+        return self.buildVerifiedChcModelWithDivs(frame_row_opt, null, unreach_mask_opt, frames_explored);
+    }
+
+    fn buildVerifiedChcModelWithDivs(
+        self: *const ChcSolver,
+        frame_row_opt: ?[]const std.ArrayList(LinearHalfspace),
+        div_row_opt: ?[]const std.ArrayList(DivHalfspace),
         unreach_mask_opt: ?[]const bool,
         frames_explored: usize,
     ) lia.Error!ChcInvariantModel {
@@ -4212,6 +5627,9 @@ pub const ChcSolver = struct {
             errdefer if (nm.len > 0) self.allocator.free(nm);
             const srts: []ChcSort = if (sig.arg_sorts.len > 0) try self.allocator.dupe(ChcSort, sig.arg_sorts) else &.{};
             errdefer if (srts.len > 0) self.allocator.free(srts);
+            const log_src = if (pid < self.logical_preds.items.len) self.logical_preds.items[pid].arg_sorts else sig.arg_sorts;
+            const log_srts: []ChcSort = if (log_src.len > 0) try self.allocator.dupe(ChcSort, log_src) else &.{};
+            errdefer if (log_srts.len > 0) self.allocator.free(log_srts);
 
             var is_unreach = if (unreach_mask_opt) |um| um[pid] else false;
             var cls: []LinearHalfspace = &.{};
@@ -4219,6 +5637,12 @@ pub const ChcSolver = struct {
             errdefer {
                 for (cls[0..c_built]) |c| c.deinit(self.allocator);
                 if (cls.len > 0) self.allocator.free(cls);
+            }
+            var dcls: []DivHalfspace = &.{};
+            var d_built: usize = 0;
+            errdefer {
+                for (dcls[0..d_built]) |dc| dc.deinit(self.allocator);
+                if (dcls.len > 0) self.allocator.free(dcls);
             }
             if (!is_unreach) {
                 if (frame_row_opt) |row| {
@@ -4236,13 +5660,26 @@ pub const ChcSolver = struct {
                         }
                     }
                 }
+                if (!is_unreach) {
+                    if (div_row_opt) |drow| {
+                        if (drow[pid].items.len > 0) {
+                            dcls = try self.allocator.alloc(DivHalfspace, drow[pid].items.len);
+                            for (drow[pid].items, 0..) |dc, di| {
+                                dcls[di] = try dc.clone(self.allocator);
+                                d_built = di + 1;
+                            }
+                        }
+                    }
+                }
             }
             preds_out[pid] = .{
                 .rel = @intCast(pid),
                 .name = nm,
                 .arg_sorts = srts,
+                .logical_arg_sorts = log_srts,
                 .is_unreachable = is_unreach,
                 .clauses = cls,
+                .div_clauses = dcls,
             };
             built = pid + 1;
         }
@@ -4267,6 +5704,7 @@ pub const ChcSolver = struct {
                     for (r.body_apps) |ba| {
                         if (!preds_out[ba.rel].is_unreachable) {
                             try addSubstitutedHalfspaces(self.allocator, &s, preds_out[ba.rel].clauses, ba.args);
+                            try addSubstitutedDivHalfspaces(self.allocator, &s, preds_out[ba.rel].div_clauses, ba.args);
                         }
                     }
                     for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
@@ -4285,10 +5723,31 @@ pub const ChcSolver = struct {
                         for (r.body_apps) |ba| {
                             if (!preds_out[ba.rel].is_unreachable) {
                                 try addSubstitutedHalfspaces(self.allocator, &s, preds_out[ba.rel].clauses, ba.args);
+                                try addSubstitutedDivHalfspaces(self.allocator, &s, preds_out[ba.rel].div_clauses, ba.args);
                             }
                         }
                         for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
                         try addNegatedSubstitutedHalfspace(self.allocator, &s, &hs, ha.args);
+                        var res = try s.solve();
+                        defer res.deinit(self.allocator);
+                        var snap = try s.snapshotProblem();
+                        defer snap.deinit();
+                        if (res != .unsat or !(try proof.ProofChecker.verifyChecked(self.allocator, snap.asProblem(), res.unsat))) {
+                            all_checked = false;
+                        }
+                    }
+                    for (head_interp.div_clauses) |dc| {
+                        var s = lia.LiaSolver.init(self.allocator);
+                        defer s.deinit();
+                        if (body_has_false) try s.addLe(&.{}, -1);
+                        for (r.body_apps) |ba| {
+                            if (!preds_out[ba.rel].is_unreachable) {
+                                try addSubstitutedHalfspaces(self.allocator, &s, preds_out[ba.rel].clauses, ba.args);
+                                try addSubstitutedDivHalfspaces(self.allocator, &s, preds_out[ba.rel].div_clauses, ba.args);
+                            }
+                        }
+                        for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
+                        try addNegatedSubstitutedDivHalfspace(self.allocator, &s, dc, ha.args, r.num_vars + 4);
                         var res = try s.solve();
                         defer res.deinit(self.allocator);
                         var snap = try s.snapshotProblem();
@@ -4305,6 +5764,7 @@ pub const ChcSolver = struct {
                 for (r.body_apps) |ba| {
                     if (!preds_out[ba.rel].is_unreachable) {
                         try addSubstitutedHalfspaces(self.allocator, &s, preds_out[ba.rel].clauses, ba.args);
+                        try addSubstitutedDivHalfspaces(self.allocator, &s, preds_out[ba.rel].div_clauses, ba.args);
                     }
                 }
                 for (r.constraints) |c| try s.addLe(c.terms, c.rhs);
@@ -4453,7 +5913,9 @@ pub const ChcSolver = struct {
                 if (cmd.list.len >= 3) {
                     if (cmd.list[2] != .list) return error.ParseError;
                     for (cmd.list[2].list) |sx_s| {
-                        try sorts.append(self.allocator, try parseChcSort(sx_s));
+                        const st = try parseChcSort(sx_s);
+                        if (st == .array and st.finiteSlotCount() == null) return error.UnsupportedChcConstruct;
+                        try sorts.append(self.allocator, st);
                     }
                 }
                 _ = try self.declareRel(rname, sorts.items);
@@ -4471,21 +5933,18 @@ pub const ChcSolver = struct {
                     var sorts: std.ArrayList(ChcSort) = .empty;
                     defer sorts.deinit(self.allocator);
                     for (cmd.list[2].list) |sx_s| {
-                        try sorts.append(self.allocator, try parseChcSort(sx_s));
+                        const st = try parseChcSort(sx_s);
+                        if (st == .array and st.finiteSlotCount() == null) return error.UnsupportedChcConstruct;
+                        try sorts.append(self.allocator, st);
                     }
                     _ = try self.declareRel(cmd.list[1].atom, sorts.items);
                 } else {
-                    if (cmd.list[2].list.len != 0) return error.UnsupportedChcConstruct;
-                    const nm = try self.allocator.dupe(u8, cmd.list[1].atom);
-                    errdefer if (nm.len > 0) self.allocator.free(nm);
-                    try declared_vars.append(self.allocator, .{ .name = nm, .sort = ret_s });
+                    // Existential global functions/constants are NOT per-clause universal Horn variables!
+                    return error.UnsupportedChcConstruct;
                 }
             } else if (std.mem.eql(u8, op, "declare-const")) {
-                if (cmd.list.len != 3 or cmd.list[1] != .atom) return error.ParseError;
-                const s = try parseChcSort(cmd.list[2]);
-                const nm = try self.allocator.dupe(u8, cmd.list[1].atom);
-                errdefer if (nm.len > 0) self.allocator.free(nm);
-                try declared_vars.append(self.allocator, .{ .name = nm, .sort = s });
+                // `declare-const` declares an existential global constant across all assertions, NOT a universal Horn variable!
+                return error.UnsupportedChcConstruct;
             } else if (std.mem.eql(u8, op, "assert") or std.mem.eql(u8, op, "rule")) {
                 if (std.mem.eql(u8, op, "rule")) self.dialect = .spacer_fixedpoint;
                 if (cmd.list.len < 2) return error.ParseError;
@@ -4508,11 +5967,68 @@ pub const ChcSolver = struct {
         return solver.solve(max_frames);
     }
 
+    pub fn solveSmtLibPortfolio(
+        allocator: Allocator,
+        script: []const u8,
+        max_frames: usize,
+        num_threads: usize,
+    ) (ChcError || std.Thread.SpawnError)!PortfolioChcResult {
+        return PortfolioChc.solveSmtLib(allocator, script, max_frames, num_threads);
+    }
+
     fn parseChcSort(sx: Sx) ChcError!ChcSort {
-        if (sx != .atom) return error.TypeMismatch;
-        if (std.mem.eql(u8, sx.atom, "Int")) return .int;
-        if (std.mem.eql(u8, sx.atom, "Bool")) return .bool_;
+        if (sx == .atom) {
+            if (std.mem.eql(u8, sx.atom, "Int")) return .int;
+            if (std.mem.eql(u8, sx.atom, "Bool")) return .bool_;
+            return error.TypeMismatch;
+        }
+        if (sx.list.len == 3 and sx.list[0] == .atom and std.mem.eql(u8, sx.list[0].atom, "_") and
+            sx.list[1] == .atom and std.mem.eql(u8, sx.list[1].atom, "BitVec") and sx.list[2] == .atom)
+        {
+            const w = std.fmt.parseInt(u8, sx.list[2].atom, 10) catch return error.TypeMismatch;
+            if (w == 0 or w > 64) return error.UnsupportedChcConstruct;
+            return .{ .bv = w };
+        }
+        if (sx.list.len == 3 and sx.list[0] == .atom and std.mem.eql(u8, sx.list[0].atom, "Array")) {
+            const idx_s = try parseChcSort(sx.list[1]);
+            const elem_s = try parseChcSort(sx.list[2]);
+            if (idx_s == .array or elem_s == .array) return error.UnsupportedChcConstruct;
+            return .{ .array = .{
+                .idx_width = if (idx_s == .bv) idx_s.bv else 0,
+                .elem_width = if (elem_s == .bv) elem_s.bv else 0,
+                .idx_is_bool = (idx_s == .bool_),
+                .elem_is_bool = (elem_s == .bool_),
+            } };
+        }
         return error.TypeMismatch;
+    }
+
+    fn parseBvAtomLiteral(atom: []const u8) ?struct { val: i128, width: u8 } {
+        if (atom.len > 2 and atom[0] == '#' and (atom[1] == 'x' or atom[1] == 'X')) {
+            const hex = atom[2..];
+            if (hex.len == 0 or hex.len > 16) return null;
+            const u = std.fmt.parseInt(u64, hex, 16) catch return null;
+            return .{ .val = @intCast(u), .width = @intCast(hex.len * 4) };
+        }
+        if (atom.len > 2 and atom[0] == '#' and (atom[1] == 'b' or atom[1] == 'B')) {
+            const bin = atom[2..];
+            if (bin.len == 0 or bin.len > 64) return null;
+            const u = std.fmt.parseInt(u64, bin, 2) catch return null;
+            return .{ .val = @intCast(u), .width = @intCast(bin.len) };
+        }
+        return null;
+    }
+
+    fn parseIndexedBvLiteral(sx: Sx) ?struct { val: i128, width: u8 } {
+        if (sx != .list or sx.list.len != 3) return null;
+        if (sx.list[0] != .atom or !std.mem.eql(u8, sx.list[0].atom, "_")) return null;
+        if (sx.list[1] != .atom or !std.mem.startsWith(u8, sx.list[1].atom, "bv")) return null;
+        if (sx.list[2] != .atom) return null;
+        const w = std.fmt.parseInt(u8, sx.list[2].atom, 10) catch return null;
+        if (w == 0 or w > 64) return null;
+        const raw_u = std.fmt.parseInt(u128, sx.list[1].atom[2..], 10) catch return null;
+        const mask: u128 = if (w == 64) std.math.maxInt(u64) else (@as(u128, 1) << @intCast(w)) - 1;
+        return .{ .val = @intCast(raw_u & mask), .width = w };
     }
 
     const AffineVal = struct {
@@ -4582,27 +6098,128 @@ pub const ChcSolver = struct {
         }
     };
 
+    const ArrayReadMemo = struct {
+        base_id: u32,
+        idx: AffineVal,
+        val_var: u32,
+
+        fn deinit(self: *ArrayReadMemo, allocator: Allocator) void {
+            self.idx.deinit(allocator);
+        }
+    };
+
+    const VarSym = struct {
+        id: u32,
+        sort: ChcSort,
+    };
+
+    const ScopeUndo = union(enum) {
+        var_undo: struct { name: []const u8, prev: ?VarSym },
+        horn_undo: struct { name: []const u8, prev: ?usize },
+    };
+
     const ClauseEnv = struct {
         solver: *ChcSolver,
         next_var: u32 = 0,
-        vars: std.StringHashMapUnmanaged(struct { id: u32, sort: ChcSort }) = .empty,
-        let_bindings: std.ArrayList(struct { name: []const u8, sx: Sx }) = .empty,
+        allow_implicit_vars: bool = false,
+        vars: std.StringHashMapUnmanaged(VarSym) = .empty,
+        horn_lets: std.StringHashMapUnmanaged(usize) = .empty,
+        horn_let_pool: std.ArrayList(std.ArrayList(DnfBranch)) = .empty,
+        scope_trail: std.ArrayList(ScopeUndo) = .empty,
         aux_ineqs: std.ArrayList(LinearIneq) = .empty,
+        pending_dnfs: std.ArrayList(std.ArrayList(DnfBranch)) = .empty,
+        arr_reads: std.ArrayList(ArrayReadMemo) = .empty,
 
         fn deinit(self: *ClauseEnv) void {
             const alloc = self.solver.allocator;
             self.vars.deinit(alloc);
-            self.let_bindings.deinit(alloc);
+            self.horn_lets.deinit(alloc);
+            for (self.horn_let_pool.items) |*hl| {
+                for (hl.items) |*br| br.deinit(alloc);
+                hl.deinit(alloc);
+            }
+            self.horn_let_pool.deinit(alloc);
+            self.scope_trail.deinit(alloc);
             for (self.aux_ineqs.items) |iq| iq.deinit(alloc);
             self.aux_ineqs.deinit(alloc);
+            for (self.pending_dnfs.items) |*pd| {
+                for (pd.items) |*br| br.deinit(alloc);
+                pd.deinit(alloc);
+            }
+            self.pending_dnfs.deinit(alloc);
+            for (self.arr_reads.items) |*rm| rm.deinit(alloc);
+            self.arr_reads.deinit(alloc);
+        }
+
+        fn scopeMark(self: *const ClauseEnv) usize {
+            return self.scope_trail.items.len;
+        }
+
+        fn popScope(self: *ClauseEnv, mark: usize) void {
+            while (self.scope_trail.items.len > mark) {
+                const entry = self.scope_trail.pop().?;
+                switch (entry) {
+                    .var_undo => |vu| {
+                        if (vu.prev) |pv| {
+                            self.vars.putAssumeCapacity(vu.name, pv);
+                        } else {
+                            _ = self.vars.remove(vu.name);
+                        }
+                    },
+                    .horn_undo => |hu| {
+                        if (hu.prev) |pi| {
+                            self.horn_lets.putAssumeCapacity(hu.name, pi);
+                        } else {
+                            _ = self.horn_lets.remove(hu.name);
+                        }
+                    },
+                }
+            }
+        }
+
+        fn bindScopedVar(self: *ClauseEnv, name: []const u8, sym: VarSym) Allocator.Error!void {
+            const alloc = self.solver.allocator;
+            try self.vars.ensureUnusedCapacity(alloc, 1);
+            try self.horn_lets.ensureUnusedCapacity(alloc, 1);
+            try self.scope_trail.ensureUnusedCapacity(alloc, 2);
+            if (self.horn_lets.fetchRemove(name)) |kv| {
+                self.scope_trail.appendAssumeCapacity(.{ .horn_undo = .{ .name = name, .prev = kv.value } });
+            }
+            const prev_v = self.vars.get(name);
+            self.scope_trail.appendAssumeCapacity(.{ .var_undo = .{ .name = name, .prev = prev_v } });
+            self.vars.putAssumeCapacity(name, sym);
+        }
+
+        fn bindScopedHornLet(self: *ClauseEnv, name: []const u8, pool_idx: usize) Allocator.Error!void {
+            const alloc = self.solver.allocator;
+            try self.vars.ensureUnusedCapacity(alloc, 1);
+            try self.horn_lets.ensureUnusedCapacity(alloc, 1);
+            try self.scope_trail.ensureUnusedCapacity(alloc, 2);
+            if (self.vars.fetchRemove(name)) |kv| {
+                self.scope_trail.appendAssumeCapacity(.{ .var_undo = .{ .name = name, .prev = kv.value } });
+            }
+            const prev_h = self.horn_lets.get(name);
+            self.scope_trail.appendAssumeCapacity(.{ .horn_undo = .{ .name = name, .prev = prev_h } });
+            self.horn_lets.putAssumeCapacity(name, pool_idx);
+        }
+
+        fn pushPendingDnf(self: *ClauseEnv, disj: *std.ArrayList(DnfBranch)) Allocator.Error!void {
+            try self.pending_dnfs.append(self.solver.allocator, disj.*);
+            disj.* = .empty;
         }
 
         fn freshVar(self: *ClauseEnv, srt: ChcSort) Allocator.Error!u32 {
+            if (srt.finiteSlotCount()) |cnt| {
+                const elem_s = srt.arrayElemSort();
+                const base = self.next_var;
+                for (0..cnt) |_| {
+                    _ = try self.freshVar(elem_s);
+                }
+                return base;
+            }
             const id = self.next_var;
             self.next_var += 1;
-            if (srt == .bool_) {
-                try appendBoolBounds(self.solver.allocator, &self.aux_ineqs, id);
-            }
+            try appendSortBounds(self.solver.allocator, &self.aux_ineqs, id, srt);
             return id;
         }
 
@@ -4612,18 +6229,195 @@ pub const ChcSolver = struct {
             try self.vars.put(self.solver.allocator, name, .{ .id = id, .sort = srt });
             return id;
         }
+    };
 
-        fn lookupLet(self: *const ClauseEnv, name: []const u8) ?Sx {
-            var i = self.let_bindings.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (std.mem.eql(u8, self.let_bindings.items[i].name, name)) {
-                    return self.let_bindings.items[i].sx;
+    fn containsPredAppSx(self: *const ChcSolver, env: *const ClauseEnv, raw_sx: Sx) bool {
+        return self.containsPredAppSxScoped(env, raw_sx, &.{});
+    }
+
+    fn containsPredAppSxScoped(
+        self: *const ChcSolver,
+        env: *const ClauseEnv,
+        raw_sx: Sx,
+        shadowed: []const []const u8,
+    ) bool {
+        const sx = stripAnnotations(raw_sx);
+        if (sx == .atom) {
+            for (shadowed) |sn| {
+                if (std.mem.eql(u8, sn, sx.atom)) return false;
+            }
+            if (env.vars.contains(sx.atom)) return false;
+            if (env.horn_lets.contains(sx.atom)) return true;
+            return self.pred_by_name.contains(sx.atom);
+        }
+        if (sx.list.len == 0) return false;
+        if (sx.list[0] == .atom) {
+            const op = sx.list[0].atom;
+            var op_shadowed = env.vars.contains(op) or env.horn_lets.contains(op);
+            if (!op_shadowed) {
+                for (shadowed) |sn| {
+                    if (std.mem.eql(u8, sn, op)) {
+                        op_shadowed = true;
+                        break;
+                    }
                 }
             }
-            return null;
+            if (!op_shadowed and self.pred_by_name.contains(op)) return true;
+            if ((std.mem.eql(u8, op, "exists") or std.mem.eql(u8, op, "forall")) and sx.list.len == 3 and sx.list[1] == .list) {
+                var next_sh: [128][]const u8 = undefined;
+                var n_sh: usize = @min(shadowed.len, next_sh.len);
+                @memcpy(next_sh[0..n_sh], shadowed[0..n_sh]);
+                for (sx.list[1].list) |bv_item| {
+                    if (bv_item == .list and bv_item.list.len == 2 and bv_item.list[0] == .atom and n_sh < next_sh.len) {
+                        next_sh[n_sh] = bv_item.list[0].atom;
+                        n_sh += 1;
+                    }
+                }
+                return self.containsPredAppSxScoped(env, sx.list[2], next_sh[0..n_sh]);
+            }
+            if (std.mem.eql(u8, op, "let") and sx.list.len == 3 and sx.list[1] == .list) {
+                for (sx.list[1].list) |lb| {
+                    if (lb == .list and lb.list.len == 2 and self.containsPredAppSxScoped(env, lb.list[1], shadowed)) return true;
+                }
+                var next_sh: [128][]const u8 = undefined;
+                var n_sh: usize = @min(shadowed.len, next_sh.len);
+                @memcpy(next_sh[0..n_sh], shadowed[0..n_sh]);
+                for (sx.list[1].list) |lb| {
+                    if (lb == .list and lb.list.len == 2 and lb.list[0] == .atom and n_sh < next_sh.len) {
+                        next_sh[n_sh] = lb.list[0].atom;
+                        n_sh += 1;
+                    }
+                }
+                return self.containsPredAppSxScoped(env, sx.list[2], next_sh[0..n_sh]);
+            }
         }
-    };
+        for (sx.list) |ch| {
+            if (self.containsPredAppSxScoped(env, ch, shadowed)) return true;
+        }
+        return false;
+    }
+
+    /// Evaluates ALL `(let ((v1 e1) ... (vk ek)) ...)` RHS expressions simultaneously in the outer
+    /// lexical `env` BEFORE introducing `v1 .. vk`, rejecting duplicate binder names per SMT-LIB2.
+    fn bindParallelLet(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        bindings: []const Sx,
+    ) ChcError!usize {
+        const ResolvedLet = union(enum) {
+            var_sym: VarSym,
+            horn_idx: usize,
+        };
+        const resolved = try self.allocator.alloc(ResolvedLet, bindings.len);
+        defer if (resolved.len > 0) self.allocator.free(resolved);
+
+        for (bindings, 0..) |lb, bi| {
+            if (lb != .list or lb.list.len != 2 or lb.list[0] != .atom) return error.ParseError;
+            const bname = lb.list[0].atom;
+            for (bindings[0..bi]) |prev_lb| {
+                if (std.mem.eql(u8, prev_lb.list[0].atom, bname)) return error.ParseError;
+            }
+            const rhs = lb.list[1];
+            if (self.containsPredAppSx(env, rhs)) {
+                var dnf = try self.evalBodyDnf(env, rhs, false);
+                errdefer {
+                    for (dnf.items) |*br| br.deinit(self.allocator);
+                    dnf.deinit(self.allocator);
+                }
+                const pidx = env.horn_let_pool.items.len;
+                try env.horn_let_pool.append(self.allocator, dnf);
+                resolved[bi] = .{ .horn_idx = pidx };
+            } else if (self.inferArraySort(env, rhs)) |arr_s| {
+                const cnt = arr_s.finiteSlotCount() orelse return error.UnsupportedChcConstruct;
+                const slots = try self.evalFiniteArraySlots(env, rhs, arr_s);
+                defer {
+                    for (slots) |*sl| sl.deinit(self.allocator);
+                    self.allocator.free(slots);
+                }
+                const fid = try env.freshVar(arr_s);
+                for (0..cnt) |si| {
+                    var eq = try slots[si].clone(self.allocator);
+                    defer eq.deinit(self.allocator);
+                    try eq.terms.append(self.allocator, .{ .var_id = fid + @as(u32, @intCast(si)), .coeff = -1 });
+                    try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq);
+                }
+                resolved[bi] = .{ .var_sym = .{ .id = fid, .sort = arr_s } };
+            } else if (self.looksBooleanSx(env, rhs)) {
+                var c_pos = try self.evalBodyDnf(env, rhs, false);
+                defer {
+                    for (c_pos.items) |*b| b.deinit(self.allocator);
+                    c_pos.deinit(self.allocator);
+                }
+                var c_neg = try self.evalBodyDnf(env, rhs, true);
+                defer {
+                    for (c_neg.items) |*b| b.deinit(self.allocator);
+                    c_neg.deinit(self.allocator);
+                }
+                const b_id = try env.freshVar(.bool_);
+                var disj: std.ArrayList(DnfBranch) = .empty;
+                errdefer {
+                    for (disj.items) |*b| b.deinit(self.allocator);
+                    disj.deinit(self.allocator);
+                }
+                for (c_pos.items) |*pb| {
+                    var br = try pb.clone(self.allocator);
+                    errdefer br.deinit(self.allocator);
+                    try appendDupeIneq(self.allocator, &br.ineqs, &.{.{ .var_id = b_id, .coeff = -1 }}, -1);
+                    try disj.append(self.allocator, br);
+                }
+                for (c_neg.items) |*nb| {
+                    var br = try nb.clone(self.allocator);
+                    errdefer br.deinit(self.allocator);
+                    try appendDupeIneq(self.allocator, &br.ineqs, &.{.{ .var_id = b_id, .coeff = 1 }}, 0);
+                    try disj.append(self.allocator, br);
+                }
+                try env.pushPendingDnf(&disj);
+                resolved[bi] = .{ .var_sym = .{ .id = b_id, .sort = .bool_ } };
+            } else {
+                const srt: ChcSort = if (self.inferBvWidth(env, rhs)) |bw| .{ .bv = bw } else .int;
+                var aff = try self.evalAffineExpr(env, rhs);
+                defer aff.deinit(self.allocator);
+                const fid = try env.freshVar(srt);
+                var eq = try aff.clone(self.allocator);
+                defer eq.deinit(self.allocator);
+                try eq.terms.append(self.allocator, .{ .var_id = fid, .coeff = -1 });
+                try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq);
+                resolved[bi] = .{ .var_sym = .{ .id = fid, .sort = srt } };
+            }
+        }
+
+        const mark = env.scopeMark();
+        errdefer env.popScope(mark);
+        for (bindings, resolved) |lb, res| {
+            const bname = lb.list[0].atom;
+            switch (res) {
+                .var_sym => |vs| try env.bindScopedVar(bname, vs),
+                .horn_idx => |hi| try env.bindScopedHornLet(bname, hi),
+            }
+        }
+        return mark;
+    }
+
+    fn bindScopedQuantifierVars(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        binders: []const Sx,
+    ) ChcError!usize {
+        _ = self;
+        const mark = env.scopeMark();
+        errdefer env.popScope(mark);
+        // SMT-LIB2 `(forall ((x T1) (y T2)) ...)` simultaneous binder list: duplicate names in one list are invalid!
+        for (binders, 0..) |bvar, bi| {
+            if (bvar != .list or bvar.list.len != 2 or bvar.list[0] != .atom) return error.ParseError;
+            for (binders[0..bi]) |prev_b| {
+                if (std.mem.eql(u8, prev_b.list[0].atom, bvar.list[0].atom)) return error.ParseError;
+            }
+            const s = try parseChcSort(bvar.list[1]);
+            const fid = try env.freshVar(s);
+            try env.bindScopedVar(bvar.list[0].atom, .{ .id = fid, .sort = s });
+        }
+        return mark;
+    }
 
     fn stripAnnotations(sx: Sx) Sx {
         if (sx == .list and sx.list.len >= 2 and sx.list[0] == .atom and std.mem.eql(u8, sx.list[0].atom, "!")) {
@@ -4631,41 +6425,110 @@ pub const ChcSolver = struct {
         }
         return sx;
     }
+
+    fn drainPendingDnfsInto(
+        self: *const ChcSolver,
+        env: *ClauseEnv,
+        base_dnf: *std.ArrayList(DnfBranch),
+    ) ChcError!void {
+        while (env.pending_dnfs.items.len > 0) {
+            var pd = env.pending_dnfs.orderedRemove(0);
+            defer {
+                for (pd.items) |*b| b.deinit(self.allocator);
+                pd.deinit(self.allocator);
+            }
+            const prod = try self.conjoinDnf(base_dnf.items, pd.items);
+            for (base_dnf.items) |*b| b.deinit(self.allocator);
+            base_dnf.deinit(self.allocator);
+            base_dnf.* = prod;
+        }
+    }
+
+    fn finalizeArrayCongruence(self: *ChcSolver, env: *ClauseEnv) ChcError!void {
+        const n_reads = env.arr_reads.items.len;
+        if (n_reads <= 1) return;
+        for (0..n_reads) |i| {
+            for ((i + 1)..n_reads) |j| {
+                const ri = &env.arr_reads.items[i];
+                const rj = &env.arr_reads.items[j];
+                if (ri.base_id != rj.base_id) continue;
+                var diff_idx = try ri.idx.clone(self.allocator);
+                defer diff_idx.deinit(self.allocator);
+                try diff_idx.addScaled(self.allocator, &rj.idx, -1);
+
+                var disj: std.ArrayList(DnfBranch) = .empty;
+                errdefer {
+                    for (disj.items) |*b| b.deinit(self.allocator);
+                    disj.deinit(self.allocator);
+                }
+                {
+                    var b_lt: DnfBranch = .{};
+                    errdefer b_lt.deinit(self.allocator);
+                    var d1 = try diff_idx.clone(self.allocator);
+                    defer d1.deinit(self.allocator);
+                    d1.constant = expr.checkedAdd(d1.constant, 1) orelse return error.Overflow;
+                    try appendAffineLeZero(self.allocator, &b_lt.ineqs, &d1);
+                    try disj.append(self.allocator, b_lt);
+                }
+                {
+                    var b_gt: DnfBranch = .{};
+                    errdefer b_gt.deinit(self.allocator);
+                    var d2: AffineVal = .{ .constant = 1 };
+                    defer d2.deinit(self.allocator);
+                    try d2.addScaled(self.allocator, &diff_idx, -1);
+                    try appendAffineLeZero(self.allocator, &b_gt.ineqs, &d2);
+                    try disj.append(self.allocator, b_gt);
+                }
+                {
+                    var b_eq: DnfBranch = .{};
+                    errdefer b_eq.deinit(self.allocator);
+                    var dv: AffineVal = .{};
+                    defer dv.deinit(self.allocator);
+                    try dv.terms.append(self.allocator, .{ .var_id = ri.val_var, .coeff = 1 });
+                    try dv.terms.append(self.allocator, .{ .var_id = rj.val_var, .coeff = -1 });
+                    try appendAffineEqZero(self.allocator, &b_eq.ineqs, &dv);
+                    try disj.append(self.allocator, b_eq);
+                }
+                try env.pushPendingDnf(&disj);
+            }
+        }
+    }
+
     fn lowerTopFormula(
         self: *ChcSolver,
         raw_sx: Sx,
         declared_vars: []const VarDeclPair,
         is_query: bool,
     ) ChcError!void {
-        var env: ClauseEnv = .{ .solver = self };
+        var env: ClauseEnv = .{
+            .solver = self,
+            .allow_implicit_vars = (self.dialect == .spacer_fixedpoint),
+        };
         defer env.deinit();
 
         for (declared_vars) |vd| {
             _ = try env.getOrBindVar(vd.name, vd.sort);
         }
 
-        var cur = stripAnnotations(raw_sx);
-        while (cur == .list and cur.list.len == 3 and cur.list[0] == .atom and std.mem.eql(u8, cur.list[0].atom, "forall")) {
-            if (cur.list[1] != .list) return error.ParseError;
-            for (cur.list[1].list) |bvar| {
-                if (bvar != .list or bvar.list.len != 2 or bvar.list[0] != .atom) return error.ParseError;
-                const s = try parseChcSort(bvar.list[1]);
-                _ = try env.getOrBindVar(bvar.list[0].atom, s);
-            }
-            cur = stripAnnotations(cur.list[2]);
-        }
+        const top_mark = env.scopeMark();
+        defer env.popScope(top_mark);
 
-        while (cur == .list and cur.list.len == 3 and cur.list[0] == .atom and std.mem.eql(u8, cur.list[0].atom, "let")) {
+        var cur = stripAnnotations(raw_sx);
+        while (cur == .list and cur.list.len == 3 and cur.list[0] == .atom and
+            (std.mem.eql(u8, cur.list[0].atom, "forall") or std.mem.eql(u8, cur.list[0].atom, "let")))
+        {
             if (cur.list[1] != .list) return error.ParseError;
-            for (cur.list[1].list) |lb| {
-                if (lb != .list or lb.list.len != 2 or lb.list[0] != .atom) return error.ParseError;
-                try env.let_bindings.append(self.allocator, .{ .name = lb.list[0].atom, .sx = lb.list[1] });
+            if (std.mem.eql(u8, cur.list[0].atom, "forall")) {
+                if (is_query) return error.UnsupportedChcConstruct;
+                _ = try self.bindScopedQuantifierVars(&env, cur.list[1].list);
+            } else {
+                _ = try self.bindParallelLet(&env, cur.list[1].list);
             }
             cur = stripAnnotations(cur.list[2]);
         }
 
         if (is_query) {
-            if (cur == .atom) {
+            if (cur == .atom and !env.vars.contains(cur.atom) and !env.horn_lets.contains(cur.atom)) {
                 if (self.pred_by_name.get(cur.atom)) |rid| {
                     const sig = self.preds.items[rid];
                     const args = try self.allocator.alloc(u32, sig.arg_sorts.len);
@@ -4680,6 +6543,8 @@ pub const ChcSolver = struct {
                 for (body_dnf.items) |*br| br.deinit(self.allocator);
                 body_dnf.deinit(self.allocator);
             }
+            try self.finalizeArrayCongruence(&env);
+            try self.drainPendingDnfsInto(&env, &body_dnf);
             for (body_dnf.items) |*br| {
                 for (env.aux_ineqs.items) |aiq| {
                     const td: []proof.Term = if (aiq.terms.len > 0) try self.allocator.dupe(proof.Term, aiq.terms) else &.{};
@@ -4709,6 +6574,7 @@ pub const ChcSolver = struct {
                 body_dnf.deinit(self.allocator);
                 body_dnf = prod;
             }
+            try self.drainPendingDnfsInto(&env, &body_dnf);
             try self.emitHeadForDnf(&env, body_dnf.items, head_sx);
             return;
         }
@@ -4719,6 +6585,7 @@ pub const ChcSolver = struct {
                 for (body_dnf.items) |*br| br.deinit(self.allocator);
                 body_dnf.deinit(self.allocator);
             }
+            try self.drainPendingDnfsInto(&env, &body_dnf);
             try self.emitHeadForDnf(&env, body_dnf.items, .{ .atom = "false" });
             return;
         }
@@ -4726,7 +6593,7 @@ pub const ChcSolver = struct {
         if (cur == .list and cur.list.len >= 2 and cur.list[0] == .atom and std.mem.eql(u8, cur.list[0].atom, "or")) {
             var head_idx: ?usize = null;
             for (cur.list[1..], 1..) |dj, di| {
-                if (self.isPredAppSx(stripAnnotations(dj))) {
+                if (self.isPredAppSx(&env, stripAnnotations(dj))) {
                     if (head_idx != null) return error.UnsupportedChcConstruct;
                     head_idx = di;
                 }
@@ -4749,6 +6616,7 @@ pub const ChcSolver = struct {
                 body_dnf.deinit(self.allocator);
                 body_dnf = prod;
             }
+            try self.drainPendingDnfsInto(&env, &body_dnf);
             const h_sx: Sx = if (head_idx) |hi| cur.list[hi] else .{ .atom = "false" };
             try self.emitHeadForDnf(&env, body_dnf.items, h_sx);
             return;
@@ -4763,10 +6631,16 @@ pub const ChcSolver = struct {
         try self.emitHeadForDnf(&env, unit_dnf.items, cur);
     }
 
-    fn isPredAppSx(self: *const ChcSolver, sx: Sx) bool {
-        if (sx == .atom) return self.pred_by_name.contains(sx.atom);
+    fn isPredAppSx(self: *const ChcSolver, env: *const ClauseEnv, raw_sx: Sx) bool {
+        const sx = stripAnnotations(raw_sx);
+        if (sx == .atom) {
+            if (env.vars.contains(sx.atom) or env.horn_lets.contains(sx.atom)) return false;
+            return self.pred_by_name.contains(sx.atom);
+        }
         if (sx == .list and sx.list.len > 0 and sx.list[0] == .atom) {
-            return self.pred_by_name.contains(sx.list[0].atom);
+            const op = sx.list[0].atom;
+            if (env.vars.contains(op) or env.horn_lets.contains(op)) return false;
+            return self.pred_by_name.contains(op);
         }
         return false;
     }
@@ -4775,7 +6649,22 @@ pub const ChcSolver = struct {
         const head = stripAnnotations(raw_head);
         if (head == .atom and std.mem.eql(u8, head.atom, "true")) return;
         if (head == .atom and std.mem.eql(u8, head.atom, "false")) {
+            try self.finalizeArrayCongruence(env);
+            var working: std.ArrayList(DnfBranch) = .empty;
+            defer {
+                for (working.items) |*b| b.deinit(self.allocator);
+                working.deinit(self.allocator);
+            }
             for (body_branches) |*br| {
+                const cl = try br.clone(self.allocator);
+                errdefer {
+                    var mv = cl;
+                    mv.deinit(self.allocator);
+                }
+                try working.append(self.allocator, cl);
+            }
+            try self.drainPendingDnfsInto(env, &working);
+            for (working.items) |*br| {
                 var ineqs: std.ArrayList(LinearIneq) = .empty;
                 defer {
                     for (ineqs.items) |iq| iq.deinit(self.allocator);
@@ -4796,7 +6685,7 @@ pub const ChcSolver = struct {
             return;
         }
 
-        if (self.isPredAppSx(head)) {
+        if (self.isPredAppSx(env, head)) {
             var head_eqs: std.ArrayList(LinearIneq) = .empty;
             defer {
                 for (head_eqs.items) |iq| iq.deinit(self.allocator);
@@ -4805,7 +6694,23 @@ pub const ChcSolver = struct {
             var app = try self.lowerPredApp(env, head, &head_eqs);
             defer app.deinit(self.allocator);
 
+            try self.finalizeArrayCongruence(env);
+            var working: std.ArrayList(DnfBranch) = .empty;
+            defer {
+                for (working.items) |*b| b.deinit(self.allocator);
+                working.deinit(self.allocator);
+            }
             for (body_branches) |*br| {
+                const cl = try br.clone(self.allocator);
+                errdefer {
+                    var mv = cl;
+                    mv.deinit(self.allocator);
+                }
+                try working.append(self.allocator, cl);
+            }
+            try self.drainPendingDnfsInto(env, &working);
+
+            for (working.items) |*br| {
                 var ineqs: std.ArrayList(LinearIneq) = .empty;
                 defer {
                     for (ineqs.items) |iq| iq.deinit(self.allocator);
@@ -4844,6 +6749,267 @@ pub const ChcSolver = struct {
         try self.emitHeadForDnf(env, combined.items, .{ .atom = "false" });
     }
 
+    fn evalFiniteArraySlots(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        raw_sx: Sx,
+        arr_sort: ChcSort,
+    ) ChcError![]AffineVal {
+        const cnt = arr_sort.finiteSlotCount() orelse return error.UnsupportedChcConstruct;
+        const elem_s = arr_sort.arrayElemSort();
+        const sx = stripAnnotations(raw_sx);
+
+        if (sx == .atom) {
+            const vd = env.vars.get(sx.atom) orelse return error.UnknownVariable;
+            if (!std.meta.eql(vd.sort, arr_sort) or vd.sort.finiteSlotCount() == null or vd.sort.finiteSlotCount().? != cnt) return error.TypeMismatch;
+            const slots = try self.allocator.alloc(AffineVal, cnt);
+            var built: usize = 0;
+            errdefer {
+                for (slots[0..built]) |*sl| sl.deinit(self.allocator);
+                self.allocator.free(slots);
+            }
+            for (0..cnt) |i| {
+                var av: AffineVal = .{};
+                try av.terms.append(self.allocator, .{ .var_id = vd.id + @as(u32, @intCast(i)), .coeff = 1 });
+                slots[i] = av;
+                built = i + 1;
+            }
+            return slots;
+        }
+
+        if (sx.list.len >= 2) {
+            if (sx.list.len == 2 and sx.list[0] == .list and sx.list[0].list.len == 3 and
+                sx.list[0].list[0] == .atom and std.mem.eql(u8, sx.list[0].list[0].atom, "as") and
+                sx.list[0].list[1] == .atom and std.mem.eql(u8, sx.list[0].list[1].atom, "const"))
+            {
+                var v_aff = try self.evalAffineExpr(env, sx.list[1]);
+                defer v_aff.deinit(self.allocator);
+                const slots = try self.allocator.alloc(AffineVal, cnt);
+                var built: usize = 0;
+                errdefer {
+                    for (slots[0..built]) |*sl| sl.deinit(self.allocator);
+                    self.allocator.free(slots);
+                }
+                for (0..cnt) |i| {
+                    slots[i] = try v_aff.clone(self.allocator);
+                    built = i + 1;
+                }
+                return slots;
+            }
+
+            if (sx.list[0] == .atom) {
+                const op = sx.list[0].atom;
+                if (std.mem.eql(u8, op, "let")) {
+                    if (sx.list.len != 3 or sx.list[1] != .list) return error.ParseError;
+                    const mark = try self.bindParallelLet(env, sx.list[1].list);
+                    defer env.popScope(mark);
+                    return self.evalFiniteArraySlots(env, sx.list[2], arr_sort);
+                }
+
+                if (std.mem.eql(u8, op, "store")) {
+                    if (sx.list.len != 4) return error.ParseError;
+                    const base_slots = try self.evalFiniteArraySlots(env, sx.list[1], arr_sort);
+                    errdefer {
+                        for (base_slots) |*sl| sl.deinit(self.allocator);
+                        self.allocator.free(base_slots);
+                    }
+                    var idx_aff = try self.evalAffineExpr(env, sx.list[2]);
+                    defer idx_aff.deinit(self.allocator);
+                    var val_aff = try self.evalAffineExpr(env, sx.list[3]);
+                    defer val_aff.deinit(self.allocator);
+
+                    if (idx_aff.isConst()) |ci| {
+                        if (ci >= 0 and ci < @as(i128, @intCast(cnt))) {
+                            const ui: usize = @intCast(ci);
+                            const new_val = try val_aff.clone(self.allocator);
+                            base_slots[ui].deinit(self.allocator);
+                            base_slots[ui] = new_val;
+                        }
+                        return base_slots;
+                    }
+
+                    const out_slots = try self.allocator.alloc(AffineVal, cnt);
+                    var ob: usize = 0;
+                    errdefer {
+                        for (out_slots[0..ob]) |*sl| sl.deinit(self.allocator);
+                        self.allocator.free(out_slots);
+                    }
+                    var slot_vars = try self.allocator.alloc(u32, cnt);
+                    defer self.allocator.free(slot_vars);
+                    for (0..cnt) |i| {
+                        const fv = try env.freshVar(elem_s);
+                        slot_vars[i] = fv;
+                        var av: AffineVal = .{};
+                        try av.terms.append(self.allocator, .{ .var_id = fv, .coeff = 1 });
+                        out_slots[i] = av;
+                        ob = i + 1;
+                    }
+
+                    var disj: std.ArrayList(DnfBranch) = .empty;
+                    errdefer {
+                        for (disj.items) |*b| b.deinit(self.allocator);
+                        disj.deinit(self.allocator);
+                    }
+                    for (0..cnt) |c_idx| {
+                        var br: DnfBranch = .{};
+                        errdefer br.deinit(self.allocator);
+                        var idiff = try idx_aff.clone(self.allocator);
+                        defer idiff.deinit(self.allocator);
+                        idiff.constant = expr.checkedSub(idiff.constant, @intCast(c_idx)) orelse return error.Overflow;
+                        try appendAffineEqZero(self.allocator, &br.ineqs, &idiff);
+                        for (0..cnt) |j| {
+                            var eqv: AffineVal = .{};
+                            defer eqv.deinit(self.allocator);
+                            try eqv.terms.append(self.allocator, .{ .var_id = slot_vars[j], .coeff = 1 });
+                            if (j == c_idx) {
+                                try eqv.addScaled(self.allocator, &val_aff, -1);
+                            } else {
+                                try eqv.addScaled(self.allocator, &base_slots[j], -1);
+                            }
+                            try appendAffineEqZero(self.allocator, &br.ineqs, &eqv);
+                        }
+                        try disj.append(self.allocator, br);
+                    }
+                    try env.pushPendingDnf(&disj);
+                    for (base_slots) |*sl| sl.deinit(self.allocator);
+                    self.allocator.free(base_slots);
+                    return out_slots;
+                }
+
+                if (std.mem.eql(u8, op, "ite")) {
+                    if (sx.list.len != 4) return error.ParseError;
+                    const t_slots = try self.evalFiniteArraySlots(env, sx.list[2], arr_sort);
+                    defer {
+                        for (t_slots) |*sl| sl.deinit(self.allocator);
+                        self.allocator.free(t_slots);
+                    }
+                    const e_slots = try self.evalFiniteArraySlots(env, sx.list[3], arr_sort);
+                    defer {
+                        for (e_slots) |*sl| sl.deinit(self.allocator);
+                        self.allocator.free(e_slots);
+                    }
+                    const out_slots = try self.allocator.alloc(AffineVal, cnt);
+                    var ob: usize = 0;
+                    errdefer {
+                        for (out_slots[0..ob]) |*sl| sl.deinit(self.allocator);
+                        self.allocator.free(out_slots);
+                    }
+                    var slot_vars = try self.allocator.alloc(u32, cnt);
+                    defer self.allocator.free(slot_vars);
+                    for (0..cnt) |i| {
+                        const fv = try env.freshVar(elem_s);
+                        slot_vars[i] = fv;
+                        var av: AffineVal = .{};
+                        try av.terms.append(self.allocator, .{ .var_id = fv, .coeff = 1 });
+                        out_slots[i] = av;
+                        ob = i + 1;
+                    }
+
+                    var c_pos = try self.evalBodyDnf(env, sx.list[1], false);
+                    defer {
+                        for (c_pos.items) |*b| b.deinit(self.allocator);
+                        c_pos.deinit(self.allocator);
+                    }
+                    var c_neg = try self.evalBodyDnf(env, sx.list[1], true);
+                    defer {
+                        for (c_neg.items) |*b| b.deinit(self.allocator);
+                        c_neg.deinit(self.allocator);
+                    }
+                    var disj: std.ArrayList(DnfBranch) = .empty;
+                    errdefer {
+                        for (disj.items) |*b| b.deinit(self.allocator);
+                        disj.deinit(self.allocator);
+                    }
+                    for (c_pos.items) |*pb| {
+                        var br = try pb.clone(self.allocator);
+                        errdefer br.deinit(self.allocator);
+                        for (0..cnt) |j| {
+                            var eqv: AffineVal = .{};
+                            defer eqv.deinit(self.allocator);
+                            try eqv.terms.append(self.allocator, .{ .var_id = slot_vars[j], .coeff = 1 });
+                            try eqv.addScaled(self.allocator, &t_slots[j], -1);
+                            try appendAffineEqZero(self.allocator, &br.ineqs, &eqv);
+                        }
+                        try disj.append(self.allocator, br);
+                    }
+                    for (c_neg.items) |*nb| {
+                        var br = try nb.clone(self.allocator);
+                        errdefer br.deinit(self.allocator);
+                        for (0..cnt) |j| {
+                            var eqv: AffineVal = .{};
+                            defer eqv.deinit(self.allocator);
+                            try eqv.terms.append(self.allocator, .{ .var_id = slot_vars[j], .coeff = 1 });
+                            try eqv.addScaled(self.allocator, &e_slots[j], -1);
+                            try appendAffineEqZero(self.allocator, &br.ineqs, &eqv);
+                        }
+                        try disj.append(self.allocator, br);
+                    }
+                    try env.pushPendingDnf(&disj);
+                    return out_slots;
+                }
+            }
+        }
+        return error.UnsupportedChcConstruct;
+    }
+
+    fn inferArraySort(self: *const ChcSolver, env: *const ClauseEnv, raw_sx: Sx) ?ChcSort {
+        return self.inferArraySortScoped(env, raw_sx, &.{});
+    }
+
+    fn inferArraySortScoped(
+        self: *const ChcSolver,
+        env: *const ClauseEnv,
+        raw_sx: Sx,
+        let_frames: []const []const Sx,
+    ) ?ChcSort {
+        const sx = stripAnnotations(raw_sx);
+        if (sx == .atom) {
+            var fi = let_frames.len;
+            while (fi > 0) {
+                fi -= 1;
+                for (let_frames[fi]) |lb| {
+                    if (lb == .list and lb.list.len == 2 and lb.list[0] == .atom and std.mem.eql(u8, lb.list[0].atom, sx.atom)) {
+                        return self.inferArraySortScoped(env, lb.list[1], let_frames[0..fi]);
+                    }
+                }
+            }
+            if (env.vars.get(sx.atom)) |vd| {
+                if (vd.sort == .array) return vd.sort;
+            }
+            return null;
+        }
+        if (sx.list.len >= 2) {
+            if (sx.list.len == 2 and sx.list[0] == .list and sx.list[0].list.len == 3 and
+                sx.list[0].list[0] == .atom and std.mem.eql(u8, sx.list[0].list[0].atom, "as"))
+            {
+                return parseChcSort(sx.list[0].list[2]) catch null;
+            }
+            if (sx.list[0] == .atom) {
+                const op = sx.list[0].atom;
+                if (std.mem.eql(u8, op, "let") and sx.list.len == 3 and sx.list[1] == .list) {
+                    var next_frames: [64][]const Sx = undefined;
+                    if (let_frames.len < next_frames.len) {
+                        @memcpy(next_frames[0..let_frames.len], let_frames);
+                        next_frames[let_frames.len] = sx.list[1].list;
+                        return self.inferArraySortScoped(env, sx.list[2], next_frames[0 .. let_frames.len + 1]);
+                    }
+                    return self.inferArraySortScoped(env, sx.list[2], let_frames);
+                }
+                if (std.mem.eql(u8, op, "store") and sx.list.len == 4) return self.inferArraySortScoped(env, sx.list[1], let_frames);
+                if (std.mem.eql(u8, op, "ite") and sx.list.len == 4) {
+                    const s2 = self.inferArraySortScoped(env, sx.list[2], let_frames);
+                    const s3 = self.inferArraySortScoped(env, sx.list[3], let_frames);
+                    if (s2 != null and s3 != null) {
+                        if (std.meta.eql(s2.?, s3.?)) return s2;
+                        return null;
+                    }
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
     fn lowerPredApp(
         self: *ChcSolver,
         env: *ClauseEnv,
@@ -4854,38 +7020,66 @@ pub const ChcSolver = struct {
         const arg_sxs: []const Sx = if (sx == .atom) &.{} else sx.list[1..];
         const rid = self.pred_by_name.get(rel_name) orelse return error.UnknownRelation;
         const sig = self.preds.items[rid];
-        if (arg_sxs.len != sig.arg_sorts.len) return error.ArityMismatch;
+        const log_sig = self.logical_preds.items[rid];
+        if (arg_sxs.len != log_sig.arg_sorts.len) return error.ArityMismatch;
 
-        const args: []u32 = if (arg_sxs.len > 0) try self.allocator.alloc(u32, arg_sxs.len) else &.{};
+        const args: []u32 = if (sig.arg_sorts.len > 0) try self.allocator.alloc(u32, sig.arg_sorts.len) else &.{};
         errdefer if (args.len > 0) self.allocator.free(args);
 
-        for (arg_sxs, 0..) |asx, k| {
-            var aff = try self.evalAffineExpr(env, asx);
-            defer aff.deinit(self.allocator);
-
-            var direct_var: ?u32 = null;
-            if (aff.constant == 0 and aff.terms.items.len == 1 and aff.terms.items[0].coeff == 1) {
-                const cand_v = aff.terms.items[0].var_id;
-                var dup = false;
-                for (args[0..k]) |prev_v| if (prev_v == cand_v) {
-                    dup = true;
-                    break;
-                };
-                if (!dup) direct_var = cand_v;
-            }
-            if (direct_var) |dv| {
-                args[k] = dv;
+        var flat_k: usize = 0;
+        for (arg_sxs, 0..) |asx, log_k| {
+            const log_st = log_sig.arg_sorts[log_k];
+            if (log_st == .array) {
+                const cnt = log_st.finiteSlotCount() orelse return error.UnsupportedChcConstruct;
+                const slots = try self.evalFiniteArraySlots(env, asx, log_st);
+                defer {
+                    for (slots) |*sl| sl.deinit(self.allocator);
+                    self.allocator.free(slots);
+                }
+                for (0..cnt) |si| {
+                    try self.bindPredScalarArg(env, sig.arg_sorts[flat_k], &slots[si], args, flat_k, out_eqs);
+                    flat_k += 1;
+                }
             } else {
-                const fv = try env.freshVar(sig.arg_sorts[k]);
-                args[k] = fv;
-                var diff: AffineVal = .{};
-                defer diff.deinit(self.allocator);
-                try diff.terms.append(self.allocator, .{ .var_id = fv, .coeff = 1 });
-                try diff.addScaled(self.allocator, &aff, -1);
-                try appendAffineEqZero(self.allocator, out_eqs, &diff);
+                var aff = try self.evalAffineExpr(env, asx);
+                defer aff.deinit(self.allocator);
+                try self.bindPredScalarArg(env, sig.arg_sorts[flat_k], &aff, args, flat_k, out_eqs);
+                flat_k += 1;
             }
         }
         return .{ .rel = rid, .args = args };
+    }
+
+    fn bindPredScalarArg(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        sort_k: ChcSort,
+        aff: *const AffineVal,
+        args: []u32,
+        k: usize,
+        out_eqs: *std.ArrayList(LinearIneq),
+    ) ChcError!void {
+        var direct_var: ?u32 = null;
+        if (aff.constant == 0 and aff.terms.items.len == 1 and aff.terms.items[0].coeff == 1) {
+            const cand_v = aff.terms.items[0].var_id;
+            var dup = false;
+            for (args[0..k]) |prev_v| if (prev_v == cand_v) {
+                dup = true;
+                break;
+            };
+            if (!dup) direct_var = cand_v;
+        }
+        if (direct_var) |dv| {
+            args[k] = dv;
+        } else {
+            const fv = try env.freshVar(sort_k);
+            args[k] = fv;
+            var diff: AffineVal = .{};
+            defer diff.deinit(self.allocator);
+            try diff.terms.append(self.allocator, .{ .var_id = fv, .coeff = 1 });
+            try diff.addScaled(self.allocator, aff, -1);
+            try appendAffineEqZero(self.allocator, out_eqs, &diff);
+        }
     }
 
     fn appendAffineLeZero(allocator: Allocator, out: *std.ArrayList(LinearIneq), aff: *const AffineVal) ChcError!void {
@@ -4903,13 +7097,37 @@ pub const ChcSolver = struct {
         try appendAffineLeZero(allocator, out, &neg);
     }
 
+    fn isBranchTriviallyUnsat(br: *const DnfBranch) bool {
+        const n = br.ineqs.items.len;
+        for (0..n) |i| {
+            const ci = br.ineqs.items[i];
+            if (ci.terms.len == 0) {
+                if (ci.rhs < 0) return true;
+                continue;
+            }
+            if (ci.terms.len == 1 and (ci.terms[0].coeff == 1 or ci.terms[0].coeff == -1)) {
+                const v = ci.terms[0].var_id;
+                const c_sgn = ci.terms[0].coeff;
+                for ((i + 1)..n) |j| {
+                    const cj = br.ineqs.items[j];
+                    if (cj.terms.len == 1 and cj.terms[0].var_id == v and cj.terms[0].coeff == -c_sgn) {
+                        if (expr.checkedAdd(ci.rhs, cj.rhs)) |sum_r| {
+                            if (sum_r < 0) return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     fn conjoinDnf(self: *const ChcSolver, lhs: []const DnfBranch, rhs: []const DnfBranch) ChcError!std.ArrayList(DnfBranch) {
         var out: std.ArrayList(DnfBranch) = .empty;
         errdefer {
             for (out.items) |*b| b.deinit(self.allocator);
             out.deinit(self.allocator);
         }
-        if (lhs.len * rhs.len > 256) return error.UnsupportedChcConstruct;
+        if (lhs.len * rhs.len > 512) return error.UnsupportedChcConstruct;
         for (lhs) |*lb| {
             for (rhs) |*rb| {
                 var comb = try lb.clone(self.allocator);
@@ -4924,11 +7142,132 @@ pub const ChcSolver = struct {
                     errdefer if (td.len > 0) self.allocator.free(td);
                     try comb.ineqs.append(self.allocator, .{ .terms = td, .rhs = iq.rhs });
                 }
+                if (isBranchTriviallyUnsat(&comb)) {
+                    comb.deinit(self.allocator);
+                    continue;
+                }
                 try out.append(self.allocator, comb);
             }
         }
         return out;
     }
+
+    fn inferBvWidth(self: *const ChcSolver, env: *const ClauseEnv, raw_sx: Sx) ?u8 {
+        return self.inferBvWidthScoped(env, raw_sx, &.{});
+    }
+
+    fn inferBvWidthScoped(
+        self: *const ChcSolver,
+        env: *const ClauseEnv,
+        raw_sx: Sx,
+        let_frames: []const []const Sx,
+    ) ?u8 {
+        const sx = stripAnnotations(raw_sx);
+        if (sx == .atom) {
+            if (parseBvAtomLiteral(sx.atom)) |lit| return lit.width;
+            var fi = let_frames.len;
+            while (fi > 0) {
+                fi -= 1;
+                for (let_frames[fi]) |lb| {
+                    if (lb == .list and lb.list.len == 2 and lb.list[0] == .atom and std.mem.eql(u8, lb.list[0].atom, sx.atom)) {
+                        return self.inferBvWidthScoped(env, lb.list[1], let_frames[0..fi]);
+                    }
+                }
+            }
+            if (env.vars.get(sx.atom)) |vd| {
+                if (vd.sort == .bv) return vd.sort.bv;
+            }
+            return null;
+        }
+        if (parseIndexedBvLiteral(sx)) |ilit| return ilit.width;
+        if (sx.list.len == 0) return null;
+
+        if (sx.list[0] == .list and sx.list[0].list.len >= 3 and
+            sx.list[0].list[0] == .atom and std.mem.eql(u8, sx.list[0].list[0].atom, "_") and sx.list[0].list[1] == .atom)
+        {
+            const iop = sx.list[0].list[1].atom;
+            if (std.mem.eql(u8, iop, "extract") and sx.list[0].list.len == 4 and sx.list[0].list[2] == .atom and sx.list[0].list[3] == .atom) {
+                const hi = std.fmt.parseInt(u8, sx.list[0].list[2].atom, 10) catch return null;
+                const lo = std.fmt.parseInt(u8, sx.list[0].list[3].atom, 10) catch return null;
+                if (hi >= lo) return hi - lo + 1;
+            }
+            if ((std.mem.eql(u8, iop, "zero_extend") or std.mem.eql(u8, iop, "sign_extend")) and sx.list[0].list.len == 3 and sx.list[0].list[2] == .atom and sx.list.len == 2) {
+                const ext = std.fmt.parseInt(u8, sx.list[0].list[2].atom, 10) catch return null;
+                if (self.inferBvWidthScoped(env, sx.list[1], let_frames)) |w0| {
+                    if (@as(u16, w0) + @as(u16, ext) <= 64) return w0 + ext;
+                }
+            }
+            if ((std.mem.eql(u8, iop, "int2bv") or std.mem.eql(u8, iop, "nat2bv")) and sx.list[0].list.len == 3 and sx.list[0].list[2] == .atom) {
+                return std.fmt.parseInt(u8, sx.list[0].list[2].atom, 10) catch null;
+            }
+            return null;
+        }
+
+        if (sx.list[0] != .atom) return null;
+        const op = sx.list[0].atom;
+        if (std.mem.eql(u8, op, "let") and sx.list.len == 3 and sx.list[1] == .list) {
+            var next_frames: [64][]const Sx = undefined;
+            if (let_frames.len < next_frames.len) {
+                @memcpy(next_frames[0..let_frames.len], let_frames);
+                next_frames[let_frames.len] = sx.list[1].list;
+                return self.inferBvWidthScoped(env, sx.list[2], next_frames[0 .. let_frames.len + 1]);
+            }
+            return self.inferBvWidthScoped(env, sx.list[2], let_frames);
+        }
+        if (std.mem.eql(u8, op, "ite") and sx.list.len == 4) {
+            const w1 = self.inferBvWidthScoped(env, sx.list[2], let_frames);
+            const w2 = self.inferBvWidthScoped(env, sx.list[3], let_frames);
+            if (w1 != null and w2 != null) {
+                return if (w1.? == w2.?) w1 else null;
+            }
+            return w1 orelse w2;
+        }
+        if (std.mem.eql(u8, op, "concat") and sx.list.len == 3) {
+            const w1 = self.inferBvWidthScoped(env, sx.list[1], let_frames) orelse return null;
+            const w2 = self.inferBvWidthScoped(env, sx.list[2], let_frames) orelse return null;
+            if (@as(u16, w1) + @as(u16, w2) <= 64) return w1 + w2;
+            return null;
+        }
+        if (std.mem.eql(u8, op, "select") and sx.list.len == 3) {
+            if (self.inferArraySortScoped(env, sx.list[1], let_frames)) |asrt| {
+                const es = asrt.arrayElemSort();
+                if (es == .bv) return es.bv;
+            }
+            return null;
+        }
+        if (std.mem.startsWith(u8, op, "bv") and !std.mem.eql(u8, op, "bv2nat")) {
+            for (sx.list[1..]) |arg| {
+                if (self.inferBvWidthScoped(env, arg, let_frames)) |w| return w;
+            }
+        }
+        return null;
+    }
+
+    fn evalSignedBvAffine(self: *ChcSolver, env: *ClauseEnv, raw_sx: Sx, width: u8) ChcError!AffineVal {
+        var u_aff = try self.evalAffineExpr(env, raw_sx);
+        errdefer u_aff.deinit(self.allocator);
+        if (width == 0 or width > 64) return error.UnsupportedChcConstruct;
+        const half_m: i128 = @as(i128, 1) << @intCast(width - 1);
+        const full_m: i128 = @as(i128, 1) << @intCast(width);
+        if (u_aff.isConst()) |uc| {
+            const rem = @mod(uc, full_m);
+            u_aff.constant = if (rem >= half_m) rem - full_m else rem;
+            return u_aff;
+        }
+        const msb_v = try env.freshVar(.bool_);
+        const low_v = try env.freshVar(.int);
+        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = low_v, .coeff = -1 }}, 0);
+        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = low_v, .coeff = 1 }}, half_m - 1);
+        var eq_u = try u_aff.clone(self.allocator);
+        defer eq_u.deinit(self.allocator);
+        try eq_u.terms.append(self.allocator, .{ .var_id = msb_v, .coeff = -half_m });
+        try eq_u.terms.append(self.allocator, .{ .var_id = low_v, .coeff = -1 });
+        try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_u);
+
+        try u_aff.terms.append(self.allocator, .{ .var_id = msb_v, .coeff = -full_m });
+        return u_aff;
+    }
+
     fn evalBodyDnf(self: *ChcSolver, env: *ClauseEnv, raw_sx: Sx, negated: bool) ChcError!std.ArrayList(DnfBranch) {
         const sx = stripAnnotations(raw_sx);
         var out: std.ArrayList(DnfBranch) = .empty;
@@ -4938,29 +7277,12 @@ pub const ChcSolver = struct {
         }
 
         if (sx == .atom) {
-            if (env.lookupLet(sx.atom)) |let_sx| {
-                return self.evalBodyDnf(env, let_sx, negated);
-            }
             if (std.mem.eql(u8, sx.atom, "true")) {
                 if (!negated) try out.append(self.allocator, .{});
                 return out;
             }
             if (std.mem.eql(u8, sx.atom, "false")) {
                 if (negated) try out.append(self.allocator, .{});
-                return out;
-            }
-            if (self.pred_by_name.contains(sx.atom)) {
-                if (negated) return error.UnsupportedChcConstruct;
-                var br: DnfBranch = .{};
-                var owns_br = true;
-                errdefer if (owns_br) br.deinit(self.allocator);
-                {
-                    const app = try self.lowerPredApp(env, sx, &br.ineqs);
-                    errdefer app.deinit(self.allocator);
-                    try br.apps.append(self.allocator, app);
-                }
-                try out.append(self.allocator, br);
-                owns_br = false;
                 return out;
             }
             if (env.vars.get(sx.atom)) |vd| {
@@ -4981,6 +7303,30 @@ pub const ChcSolver = struct {
                 owns_br = false;
                 return out;
             }
+            if (env.horn_lets.get(sx.atom)) |pool_idx| {
+                if (negated) return error.UnsupportedChcConstruct;
+                const src_dnf = env.horn_let_pool.items[pool_idx].items;
+                try out.ensureUnusedCapacity(self.allocator, src_dnf.len);
+                for (src_dnf) |*sb| {
+                    const cloned = try sb.clone(self.allocator);
+                    out.appendAssumeCapacity(cloned);
+                }
+                return out;
+            }
+            if (self.pred_by_name.contains(sx.atom)) {
+                if (negated) return error.UnsupportedChcConstruct;
+                var br: DnfBranch = .{};
+                var owns_br = true;
+                errdefer if (owns_br) br.deinit(self.allocator);
+                {
+                    const app = try self.lowerPredApp(env, sx, &br.ineqs);
+                    errdefer app.deinit(self.allocator);
+                    try br.apps.append(self.allocator, app);
+                }
+                try out.append(self.allocator, br);
+                owns_br = false;
+                return out;
+            }
             return error.UnknownVariable;
         }
 
@@ -4994,25 +7340,63 @@ pub const ChcSolver = struct {
 
         if (std.mem.eql(u8, op, "let")) {
             if (sx.list.len != 3 or sx.list[1] != .list) return error.ParseError;
-            const mark = env.let_bindings.items.len;
-            defer env.let_bindings.items.len = mark;
-            for (sx.list[1].list) |lb| {
-                if (lb != .list or lb.list.len != 2 or lb.list[0] != .atom) return error.ParseError;
-                try env.let_bindings.append(self.allocator, .{ .name = lb.list[0].atom, .sx = lb.list[1] });
-            }
+            const mark = try self.bindParallelLet(env, sx.list[1].list);
+            defer env.popScope(mark);
             return self.evalBodyDnf(env, sx.list[2], negated);
+        }
+
+        if (std.mem.eql(u8, op, "ite")) {
+            if (sx.list.len != 4) return error.ParseError;
+            if (!self.looksBooleanSx(env, sx.list[1]) or
+                !self.looksBooleanSx(env, sx.list[2]) or
+                !self.looksBooleanSx(env, sx.list[3]))
+            {
+                return error.TypeMismatch;
+            }
+            var c_t = try self.evalBodyDnf(env, sx.list[1], false);
+            defer {
+                for (c_t.items) |*b| b.deinit(self.allocator);
+                c_t.deinit(self.allocator);
+            }
+            var c_f = try self.evalBodyDnf(env, sx.list[1], true);
+            defer {
+                for (c_f.items) |*b| b.deinit(self.allocator);
+                c_f.deinit(self.allocator);
+            }
+            var b_t = try self.evalBodyDnf(env, sx.list[2], negated);
+            defer {
+                for (b_t.items) |*b| b.deinit(self.allocator);
+                b_t.deinit(self.allocator);
+            }
+            var b_f = try self.evalBodyDnf(env, sx.list[3], negated);
+            defer {
+                for (b_f.items) |*b| b.deinit(self.allocator);
+                b_f.deinit(self.allocator);
+            }
+            var left = try self.conjoinDnf(c_t.items, b_t.items);
+            defer {
+                for (left.items) |*b| b.deinit(self.allocator);
+                left.deinit(self.allocator);
+            }
+            var right = try self.conjoinDnf(c_f.items, b_f.items);
+            defer {
+                for (right.items) |*b| b.deinit(self.allocator);
+                right.deinit(self.allocator);
+            }
+            try out.ensureUnusedCapacity(self.allocator, left.items.len + right.items.len);
+            out.appendSliceAssumeCapacity(left.items);
+            left.items.len = 0;
+            out.appendSliceAssumeCapacity(right.items);
+            right.items.len = 0;
+            return out;
         }
 
         if (std.mem.eql(u8, op, "exists") or std.mem.eql(u8, op, "forall")) {
             const is_ex = std.mem.eql(u8, op, "exists");
             if ((is_ex and negated) or (!is_ex and !negated)) return error.UnsupportedChcConstruct;
             if (sx.list.len != 3 or sx.list[1] != .list) return error.ParseError;
-            for (sx.list[1].list) |bvar| {
-                if (bvar != .list or bvar.list.len != 2 or bvar.list[0] != .atom) return error.ParseError;
-                const s = try parseChcSort(bvar.list[1]);
-                const fid = try env.freshVar(s);
-                try env.vars.put(self.allocator, bvar.list[0].atom, .{ .id = fid, .sort = s });
-            }
+            const mark = try self.bindScopedQuantifierVars(env, sx.list[1].list);
+            defer env.popScope(mark);
             return self.evalBodyDnf(env, sx.list[2], negated);
         }
 
@@ -5079,7 +7463,7 @@ pub const ChcSolver = struct {
             }
         }
 
-        if (self.pred_by_name.contains(op)) {
+        if (!env.vars.contains(op) and !env.horn_lets.contains(op) and self.pred_by_name.contains(op)) {
             if (negated) return error.UnsupportedChcConstruct;
             var br: DnfBranch = .{};
             var owns_br = true;
@@ -5093,12 +7477,110 @@ pub const ChcSolver = struct {
             owns_br = false;
             return out;
         }
+        if (env.vars.contains(op) or env.horn_lets.contains(op)) {
+            return error.ParseError;
+        }
 
         if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct") or
             std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, "<=") or
-            std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, ">="))
+            std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, ">=") or
+            std.mem.eql(u8, op, "bvult") or std.mem.eql(u8, op, "bvule") or
+            std.mem.eql(u8, op, "bvugt") or std.mem.eql(u8, op, "bvuge") or
+            std.mem.eql(u8, op, "bvslt") or std.mem.eql(u8, op, "bvsle") or
+            std.mem.eql(u8, op, "bvsgt") or std.mem.eql(u8, op, "bvsge"))
         {
             if (sx.list.len != 3) return error.ParseError;
+
+            const lhs_bool = self.looksBooleanSx(env, sx.list[1]);
+            const rhs_bool = self.looksBooleanSx(env, sx.list[2]);
+            const lhs_arr = self.inferArraySort(env, sx.list[1]);
+            const rhs_arr = self.inferArraySort(env, sx.list[2]);
+            const lhs_bvw = self.inferBvWidth(env, sx.list[1]);
+            const rhs_bvw = self.inferBvWidth(env, sx.list[2]);
+
+            const lhs_unbound_implicit = env.allow_implicit_vars and sx.list[1] == .atom and !env.vars.contains(sx.list[1].atom);
+            const rhs_unbound_implicit = env.allow_implicit_vars and sx.list[2] == .atom and !env.vars.contains(sx.list[2].atom);
+
+            if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct")) {
+                if (lhs_bool != rhs_bool) return error.TypeMismatch;
+                if ((lhs_arr != null) != (rhs_arr != null)) return error.TypeMismatch;
+                if (lhs_arr != null and rhs_arr != null and !std.meta.eql(lhs_arr.?, rhs_arr.?)) return error.TypeMismatch;
+                if (!lhs_bool and lhs_arr == null) {
+                    if (lhs_bvw != null and rhs_bvw != null and lhs_bvw.? != rhs_bvw.?) return error.TypeMismatch;
+                    if (!lhs_unbound_implicit and !rhs_unbound_implicit and (lhs_bvw != null) != (rhs_bvw != null)) {
+                        const lhs_unknown = sx.list[1] == .atom and !env.vars.contains(sx.list[1].atom) and std.fmt.parseInt(i128, sx.list[1].atom, 10) == error.InvalidCharacter;
+                        const rhs_unknown = sx.list[2] == .atom and !env.vars.contains(sx.list[2].atom) and std.fmt.parseInt(i128, sx.list[2].atom, 10) == error.InvalidCharacter;
+                        if (!lhs_unknown and !rhs_unknown) return error.TypeMismatch;
+                    }
+                }
+            } else {
+                if (lhs_bool or rhs_bool or lhs_arr != null or rhs_arr != null) return error.TypeMismatch;
+                if (std.mem.startsWith(u8, op, "bv")) {
+                    if (lhs_bvw != null and rhs_bvw != null and lhs_bvw.? != rhs_bvw.?) return error.TypeMismatch;
+                    if ((!lhs_unbound_implicit and lhs_bvw == null) or (!rhs_unbound_implicit and rhs_bvw == null)) {
+                        return error.TypeMismatch;
+                    }
+                } else {
+                    if (lhs_bvw != null or rhs_bvw != null) return error.TypeMismatch;
+                }
+            }
+
+            if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct")) {
+                if (lhs_arr orelse rhs_arr) |asrt| {
+                    const cnt = asrt.finiteSlotCount() orelse return error.UnsupportedChcConstruct;
+                    {
+                        const s1 = try self.evalFiniteArraySlots(env, sx.list[1], asrt);
+                        defer {
+                            for (s1) |*sl| sl.deinit(self.allocator);
+                            self.allocator.free(s1);
+                        }
+                        const s2 = try self.evalFiniteArraySlots(env, sx.list[2], asrt);
+                        defer {
+                            for (s2) |*sl| sl.deinit(self.allocator);
+                            self.allocator.free(s2);
+                        }
+                        const want_eq = (std.mem.eql(u8, op, "=") != negated);
+                        if (want_eq) {
+                            var br: DnfBranch = .{};
+                            errdefer br.deinit(self.allocator);
+                            for (0..cnt) |i| {
+                                var d = try s1[i].clone(self.allocator);
+                                defer d.deinit(self.allocator);
+                                try d.addScaled(self.allocator, &s2[i], -1);
+                                try appendAffineEqZero(self.allocator, &br.ineqs, &d);
+                            }
+                            try out.append(self.allocator, br);
+                            return out;
+                        } else {
+                            for (0..cnt) |i| {
+                                var d = try s1[i].clone(self.allocator);
+                                defer d.deinit(self.allocator);
+                                try d.addScaled(self.allocator, &s2[i], -1);
+                                {
+                                    var br_lt: DnfBranch = .{};
+                                    errdefer br_lt.deinit(self.allocator);
+                                    var d1 = try d.clone(self.allocator);
+                                    defer d1.deinit(self.allocator);
+                                    d1.constant = expr.checkedAdd(d1.constant, 1) orelse return error.Overflow;
+                                    try appendAffineLeZero(self.allocator, &br_lt.ineqs, &d1);
+                                    try out.append(self.allocator, br_lt);
+                                }
+                                {
+                                    var br_gt: DnfBranch = .{};
+                                    errdefer br_gt.deinit(self.allocator);
+                                    var d2: AffineVal = .{ .constant = 1 };
+                                    defer d2.deinit(self.allocator);
+                                    try d2.addScaled(self.allocator, &d, -1);
+                                    try appendAffineLeZero(self.allocator, &br_gt.ineqs, &d2);
+                                    try out.append(self.allocator, br_gt);
+                                }
+                            }
+                            return out;
+                        }
+                    }
+                }
+            }
+
             if ((std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct")) and self.looksBooleanSx(env, sx.list[1])) {
                 const want_eq = (std.mem.eql(u8, op, "=") != negated);
                 var t1 = try self.evalBodyDnf(env, sx.list[1], false);
@@ -5159,9 +7641,22 @@ pub const ChcSolver = struct {
                 return out;
             }
 
-            var a = try self.evalAffineExpr(env, sx.list[1]);
+            const is_signed_bv = std.mem.eql(u8, op, "bvslt") or std.mem.eql(u8, op, "bvsle") or
+                std.mem.eql(u8, op, "bvsgt") or std.mem.eql(u8, op, "bvsge");
+            const signed_w: u8 = if (is_signed_bv)
+                (self.inferBvWidth(env, sx.list[1]) orelse self.inferBvWidth(env, sx.list[2]) orelse return error.TypeMismatch)
+            else
+                0;
+
+            var a = if (is_signed_bv)
+                try self.evalSignedBvAffine(env, sx.list[1], signed_w)
+            else
+                try self.evalAffineExpr(env, sx.list[1]);
             defer a.deinit(self.allocator);
-            var b = try self.evalAffineExpr(env, sx.list[2]);
+            var b = if (is_signed_bv)
+                try self.evalSignedBvAffine(env, sx.list[2], signed_w)
+            else
+                try self.evalAffineExpr(env, sx.list[2]);
             defer b.deinit(self.allocator);
 
             var diff = try a.clone(self.allocator);
@@ -5200,11 +7695,11 @@ pub const ChcSolver = struct {
             }
 
             const Kind = enum { le, lt, ge, gt };
-            const raw_k: Kind = if (std.mem.eql(u8, op, "<="))
+            const raw_k: Kind = if (std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, "bvule") or std.mem.eql(u8, op, "bvsle"))
                 .le
-            else if (std.mem.eql(u8, op, "<"))
+            else if (std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, "bvult") or std.mem.eql(u8, op, "bvslt"))
                 .lt
-            else if (std.mem.eql(u8, op, ">="))
+            else if (std.mem.eql(u8, op, ">=") or std.mem.eql(u8, op, "bvuge") or std.mem.eql(u8, op, "bvsge"))
                 .ge
             else
                 .gt;
@@ -5244,31 +7739,369 @@ pub const ChcSolver = struct {
     }
 
     fn looksBooleanSx(self: *const ChcSolver, env: *const ClauseEnv, raw_sx: Sx) bool {
+        return self.looksBooleanSxScoped(env, raw_sx, &.{});
+    }
+
+    fn looksBooleanSxScoped(
+        self: *const ChcSolver,
+        env: *const ClauseEnv,
+        raw_sx: Sx,
+        let_frames: []const []const Sx,
+    ) bool {
         const sx = stripAnnotations(raw_sx);
         if (sx == .atom) {
-            if (env.lookupLet(sx.atom)) |lsx| return self.looksBooleanSx(env, lsx);
             if (std.mem.eql(u8, sx.atom, "true") or std.mem.eql(u8, sx.atom, "false")) return true;
+            var fi = let_frames.len;
+            while (fi > 0) {
+                fi -= 1;
+                for (let_frames[fi]) |lb| {
+                    if (lb == .list and lb.list.len == 2 and lb.list[0] == .atom and std.mem.eql(u8, lb.list[0].atom, sx.atom)) {
+                        return self.looksBooleanSxScoped(env, lb.list[1], let_frames[0..fi]);
+                    }
+                }
+            }
             if (env.vars.get(sx.atom)) |vd| return vd.sort == .bool_;
+            if (env.horn_lets.contains(sx.atom)) return true;
+            if (self.pred_by_name.contains(sx.atom)) return true;
             return false;
         }
         if (sx.list.len > 0 and sx.list[0] == .atom) {
             const op = sx.list[0].atom;
+            if (!env.vars.contains(op) and !env.horn_lets.contains(op) and self.pred_by_name.contains(op)) return true;
             if (std.mem.eql(u8, op, "and") or std.mem.eql(u8, op, "or") or std.mem.eql(u8, op, "not") or
-                std.mem.eql(u8, op, "=>") or std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, "<=") or
-                std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, ">="))
+                std.mem.eql(u8, op, "=>") or std.mem.eql(u8, op, "xor") or
+                std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "distinct") or
+                std.mem.eql(u8, op, "exists") or std.mem.eql(u8, op, "forall") or
+                std.mem.eql(u8, op, "<") or std.mem.eql(u8, op, "<=") or
+                std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, ">=") or
+                std.mem.eql(u8, op, "bvult") or std.mem.eql(u8, op, "bvule") or
+                std.mem.eql(u8, op, "bvugt") or std.mem.eql(u8, op, "bvuge") or
+                std.mem.eql(u8, op, "bvslt") or std.mem.eql(u8, op, "bvsle") or
+                std.mem.eql(u8, op, "bvsgt") or std.mem.eql(u8, op, "bvsge"))
             {
                 return true;
+            }
+            if (std.mem.eql(u8, op, "let") and sx.list.len == 3 and sx.list[1] == .list) {
+                var next_frames: [64][]const Sx = undefined;
+                if (let_frames.len < next_frames.len) {
+                    @memcpy(next_frames[0..let_frames.len], let_frames);
+                    next_frames[let_frames.len] = sx.list[1].list;
+                    return self.looksBooleanSxScoped(env, sx.list[2], next_frames[0 .. let_frames.len + 1]);
+                }
+                return self.looksBooleanSxScoped(env, sx.list[2], let_frames);
+            }
+            if (std.mem.eql(u8, op, "ite") and sx.list.len == 4) {
+                return self.looksBooleanSxScoped(env, sx.list[2], let_frames) and self.looksBooleanSxScoped(env, sx.list[3], let_frames);
+            }
+            if (std.mem.eql(u8, op, "select") and sx.list.len == 3) {
+                if (self.inferArraySortScoped(env, sx.list[1], let_frames)) |asrt| {
+                    return asrt.arrayElemSort() == .bool_;
+                }
             }
         }
         return false;
     }
 
+    fn lowerEuclideanMod(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        lhs: *const AffineVal,
+        modulus: i128,
+        want_quotient: bool,
+    ) ChcError!AffineVal {
+        if (modulus <= 0) return error.UnsupportedChcConstruct;
+        if (lhs.isConst()) |lc| {
+            return .{ .constant = if (want_quotient) @divFloor(lc, modulus) else @mod(lc, modulus) };
+        }
+        const q_v = try env.freshVar(.int);
+        const r_v = try env.freshVar(.int);
+        var eq_z = try lhs.clone(self.allocator);
+        defer eq_z.deinit(self.allocator);
+        try eq_z.terms.append(self.allocator, .{ .var_id = q_v, .coeff = -modulus });
+        try eq_z.terms.append(self.allocator, .{ .var_id = r_v, .coeff = -1 });
+        try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_z);
+
+        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = r_v, .coeff = -1 }}, 0);
+        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = r_v, .coeff = 1 }}, modulus - 1);
+
+        var out: AffineVal = .{};
+        try out.terms.append(self.allocator, .{ .var_id = if (want_quotient) q_v else r_v, .coeff = 1 });
+        return out;
+    }
+
+    fn lowerGeneralIteExpr(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        cond_sx: Sx,
+        then_aff: *const AffineVal,
+        else_aff: *const AffineVal,
+        res_sort: ChcSort,
+    ) ChcError!AffineVal {
+        const res_v = try env.freshVar(res_sort);
+        var c_pos = try self.evalBodyDnf(env, cond_sx, false);
+        defer {
+            for (c_pos.items) |*b| b.deinit(self.allocator);
+            c_pos.deinit(self.allocator);
+        }
+        var c_neg = try self.evalBodyDnf(env, cond_sx, true);
+        defer {
+            for (c_neg.items) |*b| b.deinit(self.allocator);
+            c_neg.deinit(self.allocator);
+        }
+
+        var disj: std.ArrayList(DnfBranch) = .empty;
+        errdefer {
+            for (disj.items) |*b| b.deinit(self.allocator);
+            disj.deinit(self.allocator);
+        }
+        for (c_pos.items) |*pb| {
+            var br = try pb.clone(self.allocator);
+            errdefer br.deinit(self.allocator);
+            var eq_t: AffineVal = .{};
+            defer eq_t.deinit(self.allocator);
+            try eq_t.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+            try eq_t.addScaled(self.allocator, then_aff, -1);
+            try appendAffineEqZero(self.allocator, &br.ineqs, &eq_t);
+            try disj.append(self.allocator, br);
+        }
+        for (c_neg.items) |*nb| {
+            var br = try nb.clone(self.allocator);
+            errdefer br.deinit(self.allocator);
+            var eq_e: AffineVal = .{};
+            defer eq_e.deinit(self.allocator);
+            try eq_e.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+            try eq_e.addScaled(self.allocator, else_aff, -1);
+            try appendAffineEqZero(self.allocator, &br.ineqs, &eq_e);
+            try disj.append(self.allocator, br);
+        }
+        try env.pushPendingDnf(&disj);
+
+        var out: AffineVal = .{};
+        try out.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+        return out;
+    }
+
+    fn lowerSymbolicSelect(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        arr_sx_raw: Sx,
+        idx_aff: *const AffineVal,
+        elem_sort: ChcSort,
+    ) ChcError!AffineVal {
+        const arr_sx = stripAnnotations(arr_sx_raw);
+        if (arr_sx == .atom) {
+            const vd = env.vars.get(arr_sx.atom) orelse return error.UnknownVariable;
+            const val_v = try env.freshVar(elem_sort);
+            var idx_copy = try idx_aff.clone(self.allocator);
+            errdefer idx_copy.deinit(self.allocator);
+            try env.arr_reads.append(self.allocator, .{
+                .base_id = vd.id,
+                .idx = idx_copy,
+                .val_var = val_v,
+            });
+            var out: AffineVal = .{};
+            try out.terms.append(self.allocator, .{ .var_id = val_v, .coeff = 1 });
+            return out;
+        }
+        if (arr_sx.list.len == 2 and arr_sx.list[0] == .list and arr_sx.list[0].list.len == 3 and
+            arr_sx.list[0].list[0] == .atom and std.mem.eql(u8, arr_sx.list[0].list[0].atom, "as") and
+            arr_sx.list[0].list[1] == .atom and std.mem.eql(u8, arr_sx.list[0].list[1].atom, "const"))
+        {
+            return self.evalAffineExpr(env, arr_sx.list[1]);
+        }
+        if (arr_sx.list.len == 4 and arr_sx.list[0] == .atom and std.mem.eql(u8, arr_sx.list[0].atom, "store")) {
+            var store_idx = try self.evalAffineExpr(env, arr_sx.list[2]);
+            defer store_idx.deinit(self.allocator);
+            var store_val = try self.evalAffineExpr(env, arr_sx.list[3]);
+            defer store_val.deinit(self.allocator);
+
+            var diff = try idx_aff.clone(self.allocator);
+            defer diff.deinit(self.allocator);
+            try diff.addScaled(self.allocator, &store_idx, -1);
+            if (diff.isConst()) |dc| {
+                if (dc == 0) return store_val.clone(self.allocator);
+                return self.lowerSymbolicSelect(env, arr_sx.list[1], idx_aff, elem_sort);
+            }
+
+            var prev_val = try self.lowerSymbolicSelect(env, arr_sx.list[1], idx_aff, elem_sort);
+            defer prev_val.deinit(self.allocator);
+
+            const res_v = try env.freshVar(elem_sort);
+            var disj: std.ArrayList(DnfBranch) = .empty;
+            errdefer {
+                for (disj.items) |*b| b.deinit(self.allocator);
+                disj.deinit(self.allocator);
+            }
+            {
+                var b_hit: DnfBranch = .{};
+                errdefer b_hit.deinit(self.allocator);
+                try appendAffineEqZero(self.allocator, &b_hit.ineqs, &diff);
+                var eq_v: AffineVal = .{};
+                defer eq_v.deinit(self.allocator);
+                try eq_v.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                try eq_v.addScaled(self.allocator, &store_val, -1);
+                try appendAffineEqZero(self.allocator, &b_hit.ineqs, &eq_v);
+                try disj.append(self.allocator, b_hit);
+            }
+            {
+                var b_lt: DnfBranch = .{};
+                errdefer b_lt.deinit(self.allocator);
+                var d1 = try diff.clone(self.allocator);
+                defer d1.deinit(self.allocator);
+                d1.constant = expr.checkedAdd(d1.constant, 1) orelse return error.Overflow;
+                try appendAffineLeZero(self.allocator, &b_lt.ineqs, &d1);
+                var eq_p: AffineVal = .{};
+                defer eq_p.deinit(self.allocator);
+                try eq_p.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                try eq_p.addScaled(self.allocator, &prev_val, -1);
+                try appendAffineEqZero(self.allocator, &b_lt.ineqs, &eq_p);
+                try disj.append(self.allocator, b_lt);
+            }
+            {
+                var b_gt: DnfBranch = .{};
+                errdefer b_gt.deinit(self.allocator);
+                var d2: AffineVal = .{ .constant = 1 };
+                defer d2.deinit(self.allocator);
+                try d2.addScaled(self.allocator, &diff, -1);
+                try appendAffineLeZero(self.allocator, &b_gt.ineqs, &d2);
+                var eq_p: AffineVal = .{};
+                defer eq_p.deinit(self.allocator);
+                try eq_p.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                try eq_p.addScaled(self.allocator, &prev_val, -1);
+                try appendAffineEqZero(self.allocator, &b_gt.ineqs, &eq_p);
+                try disj.append(self.allocator, b_gt);
+            }
+            try env.pushPendingDnf(&disj);
+            var out: AffineVal = .{};
+            try out.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+            return out;
+        }
+        return error.UnsupportedChcConstruct;
+    }
+
+    fn lowerBvXorConstMask(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        sym: *const AffineVal,
+        mask_val: i128,
+        width: u8,
+    ) ChcError!AffineVal {
+        const w_mod: i128 = @as(i128, 1) << @intCast(width);
+        const m_norm = @mod(mask_val, w_mod);
+        if (m_norm == 0) return sym.clone(self.allocator);
+        if (m_norm == w_mod - 1) {
+            var inv: AffineVal = .{ .constant = w_mod - 1 };
+            errdefer inv.deinit(self.allocator);
+            try inv.addScaled(self.allocator, sym, -1);
+            return inv;
+        }
+        if (m_norm == 1) {
+            if (width == 1) {
+                var one_minus: AffineVal = .{ .constant = 1 };
+                errdefer one_minus.deinit(self.allocator);
+                try one_minus.addScaled(self.allocator, sym, -1);
+                return one_minus;
+            }
+            const hi_v = try env.freshVar(.int);
+            const b0_v = try env.freshVar(.bool_);
+            try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = hi_v, .coeff = -1 }}, 0);
+
+            var eq_x = try sym.clone(self.allocator);
+            defer eq_x.deinit(self.allocator);
+            try eq_x.terms.append(self.allocator, .{ .var_id = hi_v, .coeff = -2 });
+            try eq_x.terms.append(self.allocator, .{ .var_id = b0_v, .coeff = -1 });
+            try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_x);
+
+            var out = try sym.clone(self.allocator);
+            errdefer out.deinit(self.allocator);
+            out.constant = expr.checkedAdd(out.constant, 1) orelse return error.Overflow;
+            try out.terms.append(self.allocator, .{ .var_id = b0_v, .coeff = -2 });
+            return out;
+        }
+
+        const um: u64 = @intCast(m_norm);
+        const top_k: u8 = @intCast(64 - @clz(um));
+        if (top_k > 16) return error.UnsupportedChcConstruct;
+
+        const hi_v = try env.freshVar(.int);
+        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = hi_v, .coeff = -1 }}, 0);
+
+        var eq_sym = try sym.clone(self.allocator);
+        defer eq_sym.deinit(self.allocator);
+        try eq_sym.terms.append(self.allocator, .{ .var_id = hi_v, .coeff = -(@as(i128, 1) << @intCast(top_k)) });
+
+        var out: AffineVal = .{};
+        errdefer out.deinit(self.allocator);
+        try out.terms.append(self.allocator, .{ .var_id = hi_v, .coeff = (@as(i128, 1) << @intCast(top_k)) });
+
+        for (0..top_k) |bi| {
+            const bit_v = try env.freshVar(.bool_);
+            const w_b: i128 = @as(i128, 1) << @intCast(bi);
+            try eq_sym.terms.append(self.allocator, .{ .var_id = bit_v, .coeff = -w_b });
+            if (((um >> @intCast(bi)) & 1) == 1) {
+                out.constant = expr.checkedAdd(out.constant, w_b) orelse return error.Overflow;
+                try out.terms.append(self.allocator, .{ .var_id = bit_v, .coeff = -w_b });
+            } else {
+                try out.terms.append(self.allocator, .{ .var_id = bit_v, .coeff = w_b });
+            }
+        }
+        try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_sym);
+        return out;
+    }
+
+    fn lowerBvAndConstMask(
+        self: *ChcSolver,
+        env: *ClauseEnv,
+        sym: *const AffineVal,
+        mask_val: i128,
+        width: u8,
+    ) ChcError!AffineVal {
+        const w_mod: i128 = @as(i128, 1) << @intCast(width);
+        const m_norm = @mod(mask_val, w_mod);
+        if (m_norm == 0) return .{ .constant = 0 };
+        if (m_norm == w_mod - 1) return sym.clone(self.allocator);
+
+        const um: u64 = @intCast(m_norm);
+        if ((um & (um + 1)) == 0) {
+            return self.lowerEuclideanMod(env, sym, m_norm + 1, false);
+        }
+        const inv_u: u64 = @intCast((w_mod - 1) - m_norm);
+        if ((inv_u & (inv_u + 1)) == 0) {
+            const stride: i128 = @as(i128, @intCast(inv_u)) + 1;
+            var q = try self.lowerEuclideanMod(env, sym, stride, true);
+            defer q.deinit(self.allocator);
+            var out: AffineVal = .{};
+            errdefer out.deinit(self.allocator);
+            try out.addScaled(self.allocator, &q, stride);
+            return out;
+        }
+        if (width > 16) return error.UnsupportedChcConstruct;
+
+        var eq_sym = try sym.clone(self.allocator);
+        defer eq_sym.deinit(self.allocator);
+        var out: AffineVal = .{};
+        errdefer out.deinit(self.allocator);
+        for (0..width) |bi| {
+            const bit_v = try env.freshVar(.bool_);
+            const w_b: i128 = @as(i128, 1) << @intCast(bi);
+            try eq_sym.terms.append(self.allocator, .{ .var_id = bit_v, .coeff = -w_b });
+            if (((um >> @intCast(bi)) & 1) == 1) {
+                try out.terms.append(self.allocator, .{ .var_id = bit_v, .coeff = w_b });
+            }
+        }
+        try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_sym);
+        return out;
+    }
+
     fn evalAffineExpr(self: *ChcSolver, env: *ClauseEnv, raw_sx: Sx) ChcError!AffineVal {
         const sx = stripAnnotations(raw_sx);
         if (sx == .atom) {
-            if (env.lookupLet(sx.atom)) |lsx| return self.evalAffineExpr(env, lsx);
             if (std.mem.eql(u8, sx.atom, "true")) return .{ .constant = 1 };
             if (std.mem.eql(u8, sx.atom, "false")) return .{ .constant = 0 };
+            if (parseBvAtomLiteral(sx.atom)) |bv_lit| {
+                return .{ .constant = bv_lit.val };
+            }
+            if (sx.atom.len >= 1 and sx.atom[0] == '#') return error.UnsupportedChcConstruct;
             if (std.fmt.parseInt(i128, sx.atom, 10)) |num| {
                 return .{ .constant = num };
             } else |_| {}
@@ -5277,24 +8110,122 @@ pub const ChcSolver = struct {
                 try out.terms.append(self.allocator, .{ .var_id = vd.id, .coeff = 1 });
                 return out;
             }
+            if (!env.allow_implicit_vars) return error.UnknownVariable;
             const id = try env.getOrBindVar(sx.atom, .int);
             var out: AffineVal = .{};
             try out.terms.append(self.allocator, .{ .var_id = id, .coeff = 1 });
             return out;
         }
 
-        if (sx.list.len == 0 or sx.list[0] != .atom) return error.ParseError;
+        if (parseIndexedBvLiteral(sx)) |ilit| {
+            return .{ .constant = ilit.val };
+        }
+
+        if (sx.list.len == 0) return error.ParseError;
+
+        if (sx.list[0] == .list) {
+            const head_l = sx.list[0].list;
+            if (head_l.len >= 3 and head_l[0] == .atom and std.mem.eql(u8, head_l[0].atom, "_") and head_l[1] == .atom) {
+                const iop = head_l[1].atom;
+                if (std.mem.eql(u8, iop, "zero_extend") and head_l.len == 3 and head_l[2] == .atom and sx.list.len == 2) {
+                    const ext = std.fmt.parseInt(u8, head_l[2].atom, 10) catch return error.ParseError;
+                    const w0 = self.inferBvWidth(env, sx.list[1]) orelse return error.TypeMismatch;
+                    if (@as(u16, w0) + @as(u16, ext) > 64) return error.UnsupportedChcConstruct;
+                    return self.evalAffineExpr(env, sx.list[1]);
+                }
+                if ((std.mem.eql(u8, iop, "int2bv") or std.mem.eql(u8, iop, "nat2bv")) and head_l.len == 3 and head_l[2] == .atom and sx.list.len == 2) {
+                    const w = std.fmt.parseInt(u8, head_l[2].atom, 10) catch return error.ParseError;
+                    if (w == 0 or w > 64) return error.UnsupportedChcConstruct;
+                    var sub = try self.evalAffineExpr(env, sx.list[1]);
+                    defer sub.deinit(self.allocator);
+                    return self.lowerEuclideanMod(env, &sub, @as(i128, 1) << @intCast(w), false);
+                }
+                if (std.mem.eql(u8, iop, "extract") and head_l.len == 4 and head_l[2] == .atom and head_l[3] == .atom and sx.list.len == 2) {
+                    const hi = std.fmt.parseInt(u8, head_l[2].atom, 10) catch return error.ParseError;
+                    const lo = std.fmt.parseInt(u8, head_l[3].atom, 10) catch return error.ParseError;
+                    const w_in = self.inferBvWidth(env, sx.list[1]) orelse return error.TypeMismatch;
+                    if (hi < lo or hi >= w_in or hi >= 64) return error.ParseError;
+                    var sub = try self.evalAffineExpr(env, sx.list[1]);
+                    defer sub.deinit(self.allocator);
+                    var shifted = if (lo == 0)
+                        try sub.clone(self.allocator)
+                    else
+                        try self.lowerEuclideanMod(env, &sub, @as(i128, 1) << @intCast(lo), true);
+                    defer shifted.deinit(self.allocator);
+                    const slice_w = hi - lo + 1;
+                    return self.lowerEuclideanMod(env, &shifted, @as(i128, 1) << @intCast(slice_w), false);
+                }
+                if (std.mem.eql(u8, iop, "sign_extend") and head_l.len == 3 and head_l[2] == .atom and sx.list.len == 2) {
+                    const ext = std.fmt.parseInt(u8, head_l[2].atom, 10) catch return error.ParseError;
+                    const w0 = self.inferBvWidth(env, sx.list[1]) orelse return error.TypeMismatch;
+                    if (w0 == 0 or @as(u16, w0) + @as(u16, ext) > 64) return error.UnsupportedChcConstruct;
+                    if (ext == 0) return self.evalAffineExpr(env, sx.list[1]);
+                    var s_aff = try self.evalSignedBvAffine(env, sx.list[1], w0);
+                    defer s_aff.deinit(self.allocator);
+                    return self.lowerEuclideanMod(env, &s_aff, @as(i128, 1) << @intCast(w0 + ext), false);
+                }
+            }
+            return error.UnsupportedChcConstruct;
+        }
+
+        if (sx.list[0] != .atom) return error.ParseError;
         const op = sx.list[0].atom;
 
         if (std.mem.eql(u8, op, "let")) {
             if (sx.list.len != 3 or sx.list[1] != .list) return error.ParseError;
-            const mark = env.let_bindings.items.len;
-            defer env.let_bindings.items.len = mark;
-            for (sx.list[1].list) |lb| {
-                if (lb != .list or lb.list.len != 2 or lb.list[0] != .atom) return error.ParseError;
-                try env.let_bindings.append(self.allocator, .{ .name = lb.list[0].atom, .sx = lb.list[1] });
-            }
+            const mark = try self.bindParallelLet(env, sx.list[1].list);
+            defer env.popScope(mark);
             return self.evalAffineExpr(env, sx.list[2]);
+        }
+
+        if (std.mem.eql(u8, op, "bv2nat") or std.mem.eql(u8, op, "ubv_to_int")) {
+            if (sx.list.len != 2) return error.ParseError;
+            return self.evalAffineExpr(env, sx.list[1]);
+        }
+
+        if (std.mem.eql(u8, op, "select")) {
+            if (sx.list.len != 3) return error.ParseError;
+            var idx_aff = try self.evalAffineExpr(env, sx.list[2]);
+            defer idx_aff.deinit(self.allocator);
+            const arr_s = self.inferArraySort(env, sx.list[1]) orelse return error.TypeMismatch;
+            if (arr_s.finiteSlotCount()) |cnt| {
+                const slots = try self.evalFiniteArraySlots(env, sx.list[1], arr_s);
+                defer {
+                    for (slots) |*sl| sl.deinit(self.allocator);
+                    self.allocator.free(slots);
+                }
+                if (idx_aff.isConst()) |ci| {
+                    if (ci >= 0 and ci < @as(i128, @intCast(cnt))) {
+                        return slots[@intCast(ci)].clone(self.allocator);
+                    }
+                }
+                const elem_s = arr_s.arrayElemSort();
+                const res_v = try env.freshVar(elem_s);
+                var disj: std.ArrayList(DnfBranch) = .empty;
+                errdefer {
+                    for (disj.items) |*b| b.deinit(self.allocator);
+                    disj.deinit(self.allocator);
+                }
+                for (0..cnt) |ci| {
+                    var br: DnfBranch = .{};
+                    errdefer br.deinit(self.allocator);
+                    var idiff = try idx_aff.clone(self.allocator);
+                    defer idiff.deinit(self.allocator);
+                    idiff.constant = expr.checkedSub(idiff.constant, @intCast(ci)) orelse return error.Overflow;
+                    try appendAffineEqZero(self.allocator, &br.ineqs, &idiff);
+                    var vdiff: AffineVal = .{};
+                    defer vdiff.deinit(self.allocator);
+                    try vdiff.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                    try vdiff.addScaled(self.allocator, &slots[ci], -1);
+                    try appendAffineEqZero(self.allocator, &br.ineqs, &vdiff);
+                    try disj.append(self.allocator, br);
+                }
+                try env.pushPendingDnf(&disj);
+                var out: AffineVal = .{};
+                try out.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                return out;
+            }
+            return self.lowerSymbolicSelect(env, sx.list[1], &idx_aff, arr_s.arrayElemSort());
         }
 
         if (std.mem.eql(u8, op, "+")) {
@@ -5372,20 +8303,457 @@ pub const ChcSolver = struct {
             try eq_z.terms.append(self.allocator, .{ .var_id = r_v, .coeff = -1 });
             try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_z);
 
-            const r_lo = try self.allocator.dupe(proof.Term, &.{.{ .var_id = r_v, .coeff = -1 }});
-            errdefer self.allocator.free(r_lo);
-            try env.aux_ineqs.append(self.allocator, .{ .terms = r_lo, .rhs = 0 });
-            const r_hi = try self.allocator.dupe(proof.Term, &.{.{ .var_id = r_v, .coeff = 1 }});
-            errdefer self.allocator.free(r_hi);
-            try env.aux_ineqs.append(self.allocator, .{ .terms = r_hi, .rhs = d_abs - 1 });
+            try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = r_v, .coeff = -1 }}, 0);
+            try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{.{ .var_id = r_v, .coeff = 1 }}, d_abs - 1);
 
             var out: AffineVal = .{};
             try out.terms.append(self.allocator, .{ .var_id = if (std.mem.eql(u8, op, "div")) q_v else r_v, .coeff = 1 });
             return out;
         }
 
+        if (std.mem.eql(u8, op, "concat")) {
+            if (sx.list.len != 3) return error.ParseError;
+            const w_hi = self.inferBvWidth(env, sx.list[1]) orelse return error.TypeMismatch;
+            const w_lo = self.inferBvWidth(env, sx.list[2]) orelse return error.TypeMismatch;
+            if (w_hi == 0 or w_lo == 0 or @as(u16, w_hi) + @as(u16, w_lo) > 64) return error.UnsupportedChcConstruct;
+            var hi_v = try self.evalAffineExpr(env, sx.list[1]);
+            defer hi_v.deinit(self.allocator);
+            var lo_v = try self.evalAffineExpr(env, sx.list[2]);
+            defer lo_v.deinit(self.allocator);
+            var out = try lo_v.clone(self.allocator);
+            errdefer out.deinit(self.allocator);
+            try out.addScaled(self.allocator, &hi_v, @as(i128, 1) << @intCast(w_lo));
+            return out;
+        }
+
+        if (std.mem.startsWith(u8, op, "bv")) {
+            const w = self.inferBvWidth(env, sx) orelse return error.TypeMismatch;
+            if (w == 0 or w > 64) return error.UnsupportedChcConstruct;
+            const w_mod: i128 = @as(i128, 1) << @intCast(w);
+            const half_m: i128 = @as(i128, 1) << @intCast(w - 1);
+
+            if (std.mem.eql(u8, op, "bvnot")) {
+                if (sx.list.len != 2) return error.ParseError;
+                var sub = try self.evalAffineExpr(env, sx.list[1]);
+                defer sub.deinit(self.allocator);
+                var out: AffineVal = .{ .constant = w_mod - 1 };
+                errdefer out.deinit(self.allocator);
+                try out.addScaled(self.allocator, &sub, -1);
+                return out;
+            }
+
+            if (std.mem.eql(u8, op, "bvneg")) {
+                if (sx.list.len != 2) return error.ParseError;
+                var sub = try self.evalAffineExpr(env, sx.list[1]);
+                defer sub.deinit(self.allocator);
+                var neg_v: AffineVal = .{};
+                defer neg_v.deinit(self.allocator);
+                try neg_v.addScaled(self.allocator, &sub, -1);
+                return self.lowerEuclideanMod(env, &neg_v, w_mod, false);
+            }
+
+            if (std.mem.eql(u8, op, "bvadd")) {
+                if (sx.list.len < 3) return error.ParseError;
+                var acc = try self.evalAffineExpr(env, sx.list[1]);
+                errdefer acc.deinit(self.allocator);
+                for (sx.list[2..]) |arg| {
+                    var rhs = try self.evalAffineExpr(env, arg);
+                    defer rhs.deinit(self.allocator);
+                    var sum = try acc.clone(self.allocator);
+                    defer sum.deinit(self.allocator);
+                    try sum.addScaled(self.allocator, &rhs, 1);
+
+                    if (sum.isConst()) |sc| {
+                        acc.deinit(self.allocator);
+                        acc = .{ .constant = @mod(sc, w_mod) };
+                        continue;
+                    }
+                    // Exact `±1`-coefficient 2-branch modular wraparound (`avoids 2^64 matrix pivot overflow!`):
+                    // `(sum <= 2^w - 1 /\ res == sum) \/ (sum >= 2^w /\ res == sum - 2^w)`!
+                    const res_v = try env.freshVar(.{ .bv = w });
+                    var disj: std.ArrayList(DnfBranch) = .empty;
+                    errdefer {
+                        for (disj.items) |*db| db.deinit(self.allocator);
+                        disj.deinit(self.allocator);
+                    }
+                    {
+                        var b_nowrap: DnfBranch = .{};
+                        errdefer b_nowrap.deinit(self.allocator);
+                        var ub = try sum.clone(self.allocator);
+                        defer ub.deinit(self.allocator);
+                        ub.constant = expr.checkedSub(ub.constant, w_mod - 1) orelse return error.Overflow;
+                        try appendAffineLeZero(self.allocator, &b_nowrap.ineqs, &ub);
+                        var eq_nw: AffineVal = .{};
+                        defer eq_nw.deinit(self.allocator);
+                        try eq_nw.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                        try eq_nw.addScaled(self.allocator, &sum, -1);
+                        try appendAffineEqZero(self.allocator, &b_nowrap.ineqs, &eq_nw);
+                        try disj.append(self.allocator, b_nowrap);
+                    }
+                    {
+                        var b_wrap: DnfBranch = .{};
+                        errdefer b_wrap.deinit(self.allocator);
+                        var lb: AffineVal = .{ .constant = w_mod };
+                        defer lb.deinit(self.allocator);
+                        try lb.addScaled(self.allocator, &sum, -1);
+                        try appendAffineLeZero(self.allocator, &b_wrap.ineqs, &lb);
+                        var eq_w: AffineVal = .{ .constant = w_mod };
+                        defer eq_w.deinit(self.allocator);
+                        try eq_w.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                        try eq_w.addScaled(self.allocator, &sum, -1);
+                        try appendAffineEqZero(self.allocator, &b_wrap.ineqs, &eq_w);
+                        try disj.append(self.allocator, b_wrap);
+                    }
+                    try env.pushPendingDnf(&disj);
+                    acc.deinit(self.allocator);
+                    acc = .{};
+                    try acc.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                }
+                return acc;
+            }
+
+            if (std.mem.eql(u8, op, "bvsub")) {
+                if (sx.list.len != 3) return error.ParseError;
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                var diff = try a.clone(self.allocator);
+                defer diff.deinit(self.allocator);
+                try diff.addScaled(self.allocator, &b, -1);
+                if (diff.isConst()) |dc| {
+                    return .{ .constant = @mod(dc, w_mod) };
+                }
+                // Exact `±1`-coefficient 2-branch modular borrow:
+                // `(a - b >= 0 /\ res == a - b) \/ (a - b <= -1 /\ res == a - b + 2^w)`!
+                const res_v = try env.freshVar(.{ .bv = w });
+                var disj: std.ArrayList(DnfBranch) = .empty;
+                errdefer {
+                    for (disj.items) |*db| db.deinit(self.allocator);
+                    disj.deinit(self.allocator);
+                }
+                {
+                    var b_noborrow: DnfBranch = .{};
+                    errdefer b_noborrow.deinit(self.allocator);
+                    var ge0: AffineVal = .{};
+                    defer ge0.deinit(self.allocator);
+                    try ge0.addScaled(self.allocator, &diff, -1);
+                    try appendAffineLeZero(self.allocator, &b_noborrow.ineqs, &ge0);
+                    var eq_nb: AffineVal = .{};
+                    defer eq_nb.deinit(self.allocator);
+                    try eq_nb.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                    try eq_nb.addScaled(self.allocator, &diff, -1);
+                    try appendAffineEqZero(self.allocator, &b_noborrow.ineqs, &eq_nb);
+                    try disj.append(self.allocator, b_noborrow);
+                }
+                {
+                    var b_borrow: DnfBranch = .{};
+                    errdefer b_borrow.deinit(self.allocator);
+                    var lt0 = try diff.clone(self.allocator);
+                    defer lt0.deinit(self.allocator);
+                    lt0.constant = expr.checkedAdd(lt0.constant, 1) orelse return error.Overflow;
+                    try appendAffineLeZero(self.allocator, &b_borrow.ineqs, &lt0);
+                    var eq_bw: AffineVal = .{ .constant = -w_mod };
+                    defer eq_bw.deinit(self.allocator);
+                    try eq_bw.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                    try eq_bw.addScaled(self.allocator, &diff, -1);
+                    try appendAffineEqZero(self.allocator, &b_borrow.ineqs, &eq_bw);
+                    try disj.append(self.allocator, b_borrow);
+                }
+                try env.pushPendingDnf(&disj);
+                var out: AffineVal = .{};
+                try out.terms.append(self.allocator, .{ .var_id = res_v, .coeff = 1 });
+                return out;
+            }
+
+            if (std.mem.eql(u8, op, "bvmul")) {
+                if (sx.list.len < 3) return error.ParseError;
+                var acc = try self.evalAffineExpr(env, sx.list[1]);
+                errdefer acc.deinit(self.allocator);
+                for (sx.list[2..]) |arg| {
+                    var rhs = try self.evalAffineExpr(env, arg);
+                    defer rhs.deinit(self.allocator);
+                    if (acc.isConst() != null and rhs.isConst() != null) {
+                        const ua: u128 = @intCast(@mod(acc.isConst().?, w_mod));
+                        const ub: u128 = @intCast(@mod(rhs.isConst().?, w_mod));
+                        const p_mod: i128 = @intCast((ua *% ub) & (@as(u128, @intCast(w_mod)) - 1));
+                        acc.deinit(self.allocator);
+                        acc = .{ .constant = p_mod };
+                        continue;
+                    }
+                    const sym_ptr = if (acc.isConst() != null) &rhs else if (rhs.isConst() != null) &acc else return error.UnsupportedChcConstruct;
+                    const k_raw = if (acc.isConst()) |ka| ka else rhs.isConst().?;
+                    const k_norm = @mod(k_raw, w_mod);
+                    if (k_norm == 0) {
+                        acc.deinit(self.allocator);
+                        acc = .{ .constant = 0 };
+                        continue;
+                    }
+                    if (k_norm == 1) {
+                        const nxt = try sym_ptr.clone(self.allocator);
+                        acc.deinit(self.allocator);
+                        acc = nxt;
+                        continue;
+                    }
+                    // Signed centered factor `k_s in [-2^{w-1}, 2^{w-1})` keeps 64-bit `a * k_s` well within `i128`!
+                    const k_s: i128 = if (w == 64 and k_norm >= half_m) k_norm - w_mod else k_norm;
+                    var prod: AffineVal = .{};
+                    defer prod.deinit(self.allocator);
+                    try prod.addScaled(self.allocator, sym_ptr, k_s);
+                    const nxt = try self.lowerEuclideanMod(env, &prod, w_mod, false);
+                    acc.deinit(self.allocator);
+                    acc = nxt;
+                }
+                return acc;
+            }
+
+            if (std.mem.eql(u8, op, "bvudiv") or std.mem.eql(u8, op, "bvurem")) {
+                if (sx.list.len != 3) return error.ParseError;
+                const want_q = std.mem.eql(u8, op, "bvudiv");
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                const d_c = b.isConst() orelse return error.UnsupportedChcConstruct;
+                const d_norm = @mod(d_c, w_mod);
+                if (d_norm == 0) {
+                    return if (want_q) .{ .constant = w_mod - 1 } else a.clone(self.allocator);
+                }
+                return self.lowerEuclideanMod(env, &a, d_norm, want_q);
+            }
+
+            if (std.mem.eql(u8, op, "bvshl") or std.mem.eql(u8, op, "bvlshr") or std.mem.eql(u8, op, "bvashr")) {
+                if (sx.list.len != 3) return error.ParseError;
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                const sh_raw = b.isConst() orelse return error.UnsupportedChcConstruct;
+                const sh = @mod(sh_raw, w_mod);
+                if (sh >= @as(i128, @intCast(w))) {
+                    if (std.mem.eql(u8, op, "bvashr")) {
+                        // Exact SMT-LIB2 `bvashr` sign-fill for `shift >= width`:
+                        // `0` if `msb(a) == 0`, `2^w - 1` (all ones) if `msb(a) == 1`!
+                        if (a.isConst()) |ac| {
+                            const ua = @mod(ac, w_mod);
+                            return .{ .constant = if (ua >= half_m) w_mod - 1 else 0 };
+                        }
+                        var msb = try self.lowerEuclideanMod(env, &a, half_m, true);
+                        defer msb.deinit(self.allocator);
+                        var out: AffineVal = .{};
+                        errdefer out.deinit(self.allocator);
+                        try out.addScaled(self.allocator, &msb, w_mod - 1);
+                        return out;
+                    }
+                    return .{ .constant = 0 };
+                }
+                if (sh == 0) return a.clone(self.allocator);
+                const sh_u8: u8 = @intCast(sh);
+                const pow2: i128 = @as(i128, 1) << @intCast(sh_u8);
+                if (std.mem.eql(u8, op, "bvshl")) {
+                    // Extract low `w - sh` bits first (`mod 2^{w - sh}`), then scale by `2^sh` (overflow-free at `w = 64`!).
+                    const keep_mod: i128 = @as(i128, 1) << @intCast(w - sh_u8);
+                    var low = try self.lowerEuclideanMod(env, &a, keep_mod, false);
+                    defer low.deinit(self.allocator);
+                    var out: AffineVal = .{};
+                    errdefer out.deinit(self.allocator);
+                    try out.addScaled(self.allocator, &low, pow2);
+                    return out;
+                }
+                if (std.mem.eql(u8, op, "bvlshr")) {
+                    return self.lowerEuclideanMod(env, &a, pow2, true);
+                }
+                var s_a = try self.evalSignedBvAffine(env, sx.list[1], w);
+                defer s_a.deinit(self.allocator);
+                var s_q = try self.lowerEuclideanMod(env, &s_a, pow2, true);
+                defer s_q.deinit(self.allocator);
+                return self.lowerEuclideanMod(env, &s_q, w_mod, false);
+            }
+
+            if (std.mem.eql(u8, op, "bvxor")) {
+                if (sx.list.len != 3) return error.ParseError;
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                if (a.isConst() != null and b.isConst() != null) {
+                    const ua: u64 = @intCast(@mod(a.isConst().?, w_mod));
+                    const ub: u64 = @intCast(@mod(b.isConst().?, w_mod));
+                    return .{ .constant = @intCast(ua ^ ub) };
+                }
+                if (b.isConst()) |kb| return self.lowerBvXorConstMask(env, &a, kb, w);
+                if (a.isConst()) |ka| return self.lowerBvXorConstMask(env, &b, ka, w);
+                if (w == 1) {
+                    const both_v = try env.freshVar(.bool_);
+                    {
+                        var ia: AffineVal = .{};
+                        defer ia.deinit(self.allocator);
+                        try ia.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ia.addScaled(self.allocator, &a, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ia);
+                    }
+                    {
+                        var ib: AffineVal = .{};
+                        defer ib.deinit(self.allocator);
+                        try ib.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ib.addScaled(self.allocator, &b, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ib);
+                    }
+                    {
+                        var iab = try a.clone(self.allocator);
+                        defer iab.deinit(self.allocator);
+                        try iab.addScaled(self.allocator, &b, 1);
+                        iab.constant = expr.checkedSub(iab.constant, 1) orelse return error.Overflow;
+                        try iab.terms.append(self.allocator, .{ .var_id = both_v, .coeff = -1 });
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &iab);
+                    }
+                    var out = try a.clone(self.allocator);
+                    errdefer out.deinit(self.allocator);
+                    try out.addScaled(self.allocator, &b, 1);
+                    try out.terms.append(self.allocator, .{ .var_id = both_v, .coeff = -2 });
+                    return out;
+                }
+                if (w <= 8) {
+                    var eq_a = try a.clone(self.allocator);
+                    defer eq_a.deinit(self.allocator);
+                    var eq_b = try b.clone(self.allocator);
+                    defer eq_b.deinit(self.allocator);
+                    var out: AffineVal = .{};
+                    errdefer out.deinit(self.allocator);
+                    for (0..w) |bi| {
+                        const va = try env.freshVar(.bool_);
+                        const vb = try env.freshVar(.bool_);
+                        const vm = try env.freshVar(.bool_);
+                        const wb: i128 = @as(i128, 1) << @intCast(bi);
+                        try eq_a.terms.append(self.allocator, .{ .var_id = va, .coeff = -wb });
+                        try eq_b.terms.append(self.allocator, .{ .var_id = vb, .coeff = -wb });
+
+                        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{ .{ .var_id = vm, .coeff = 1 }, .{ .var_id = va, .coeff = -1 } }, 0);
+                        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{ .{ .var_id = vm, .coeff = 1 }, .{ .var_id = vb, .coeff = -1 } }, 0);
+                        try appendDupeIneq(self.allocator, &env.aux_ineqs, &.{ .{ .var_id = va, .coeff = 1 }, .{ .var_id = vb, .coeff = 1 }, .{ .var_id = vm, .coeff = -1 } }, 1);
+
+                        try out.terms.append(self.allocator, .{ .var_id = va, .coeff = wb });
+                        try out.terms.append(self.allocator, .{ .var_id = vb, .coeff = wb });
+                        try out.terms.append(self.allocator, .{ .var_id = vm, .coeff = -2 * wb });
+                    }
+                    try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_a);
+                    try appendAffineEqZero(self.allocator, &env.aux_ineqs, &eq_b);
+                    return out;
+                }
+                return error.UnsupportedChcConstruct;
+            }
+
+            if (std.mem.eql(u8, op, "bvand")) {
+                if (sx.list.len != 3) return error.ParseError;
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                if (a.isConst() != null and b.isConst() != null) {
+                    const ua: u64 = @intCast(@mod(a.isConst().?, w_mod));
+                    const ub: u64 = @intCast(@mod(b.isConst().?, w_mod));
+                    return .{ .constant = @intCast(ua & ub) };
+                }
+                if (b.isConst()) |kb| return self.lowerBvAndConstMask(env, &a, kb, w);
+                if (a.isConst()) |ka| return self.lowerBvAndConstMask(env, &b, ka, w);
+                if (w == 1) {
+                    const both_v = try env.freshVar(.bool_);
+                    {
+                        var ia: AffineVal = .{};
+                        defer ia.deinit(self.allocator);
+                        try ia.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ia.addScaled(self.allocator, &a, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ia);
+                    }
+                    {
+                        var ib: AffineVal = .{};
+                        defer ib.deinit(self.allocator);
+                        try ib.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ib.addScaled(self.allocator, &b, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ib);
+                    }
+                    {
+                        var iab = try a.clone(self.allocator);
+                        defer iab.deinit(self.allocator);
+                        try iab.addScaled(self.allocator, &b, 1);
+                        iab.constant = expr.checkedSub(iab.constant, 1) orelse return error.Overflow;
+                        try iab.terms.append(self.allocator, .{ .var_id = both_v, .coeff = -1 });
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &iab);
+                    }
+                    var out: AffineVal = .{};
+                    try out.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                    return out;
+                }
+                return error.UnsupportedChcConstruct;
+            }
+
+            if (std.mem.eql(u8, op, "bvor")) {
+                if (sx.list.len != 3) return error.ParseError;
+                var a = try self.evalAffineExpr(env, sx.list[1]);
+                defer a.deinit(self.allocator);
+                var b = try self.evalAffineExpr(env, sx.list[2]);
+                defer b.deinit(self.allocator);
+                if (a.isConst() != null and b.isConst() != null) {
+                    const ua: u64 = @intCast(@mod(a.isConst().?, w_mod));
+                    const ub: u64 = @intCast(@mod(b.isConst().?, w_mod));
+                    return .{ .constant = @intCast(ua | ub) };
+                }
+                var na: AffineVal = .{ .constant = w_mod - 1 };
+                defer na.deinit(self.allocator);
+                try na.addScaled(self.allocator, &a, -1);
+                var nb: AffineVal = .{ .constant = w_mod - 1 };
+                defer nb.deinit(self.allocator);
+                try nb.addScaled(self.allocator, &b, -1);
+                var nand = if (nb.isConst()) |knb|
+                    try self.lowerBvAndConstMask(env, &na, knb, w)
+                else if (na.isConst()) |kna|
+                    try self.lowerBvAndConstMask(env, &nb, kna, w)
+                else if (w == 1) blk: {
+                    const both_v = try env.freshVar(.bool_);
+                    {
+                        var ia: AffineVal = .{};
+                        defer ia.deinit(self.allocator);
+                        try ia.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ia.addScaled(self.allocator, &na, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ia);
+                    }
+                    {
+                        var ib: AffineVal = .{};
+                        defer ib.deinit(self.allocator);
+                        try ib.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                        try ib.addScaled(self.allocator, &nb, -1);
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &ib);
+                    }
+                    {
+                        var iab = try na.clone(self.allocator);
+                        defer iab.deinit(self.allocator);
+                        try iab.addScaled(self.allocator, &nb, 1);
+                        iab.constant = expr.checkedSub(iab.constant, 1) orelse return error.Overflow;
+                        try iab.terms.append(self.allocator, .{ .var_id = both_v, .coeff = -1 });
+                        try appendAffineLeZero(self.allocator, &env.aux_ineqs, &iab);
+                    }
+                    var r1: AffineVal = .{};
+                    try r1.terms.append(self.allocator, .{ .var_id = both_v, .coeff = 1 });
+                    break :blk r1;
+                } else return error.UnsupportedChcConstruct;
+                defer nand.deinit(self.allocator);
+                var out: AffineVal = .{ .constant = w_mod - 1 };
+                errdefer out.deinit(self.allocator);
+                try out.addScaled(self.allocator, &nand, -1);
+                return out;
+            }
+        }
+
         if (std.mem.eql(u8, op, "ite")) {
             if (sx.list.len != 4) return error.ParseError;
+            if (!self.looksBooleanSx(env, sx.list[1])) return error.TypeMismatch;
+            const t_bool = self.looksBooleanSx(env, sx.list[2]);
+            const e_bool = self.looksBooleanSx(env, sx.list[3]);
+            if (t_bool != e_bool) return error.TypeMismatch;
+            const t_bvw = self.inferBvWidth(env, sx.list[2]);
+            const e_bvw = self.inferBvWidth(env, sx.list[3]);
+            if (t_bvw != null and e_bvw != null and t_bvw.? != e_bvw.?) return error.TypeMismatch;
+            if ((t_bvw != null) != (e_bvw != null)) return error.TypeMismatch;
             var t_aff = try self.evalAffineExpr(env, sx.list[2]);
             defer t_aff.deinit(self.allocator);
             var e_aff = try self.evalAffineExpr(env, sx.list[3]);
@@ -5394,20 +8762,386 @@ pub const ChcSolver = struct {
             defer delta.deinit(self.allocator);
             try delta.addScaled(self.allocator, &e_aff, -1);
             if (delta.isConst()) |k_diff| {
+                if (k_diff == 0) return e_aff.clone(self.allocator);
                 if (sx.list[1] == .atom) {
                     if (env.vars.get(sx.list[1].atom)) |vd| {
                         if (vd.sort == .bool_) {
                             var out = try e_aff.clone(self.allocator);
                             errdefer out.deinit(self.allocator);
-                            if (k_diff != 0) try out.terms.append(self.allocator, .{ .var_id = vd.id, .coeff = k_diff });
+                            try out.terms.append(self.allocator, .{ .var_id = vd.id, .coeff = k_diff });
                             return out;
                         }
                     }
                 }
             }
-            return error.UnsupportedChcConstruct;
+            const res_s: ChcSort = if (self.inferBvWidth(env, sx.list[2]) orelse self.inferBvWidth(env, sx.list[3])) |bw|
+                .{ .bv = bw }
+            else if (self.looksBooleanSx(env, sx.list[2]))
+                .bool_
+            else
+                .int;
+            return self.lowerGeneralIteExpr(env, sx.list[1], &t_aff, &e_aff, res_s);
         }
 
         return error.UnsupportedChcConstruct;
+    }
+};
+
+// ===========================================================================
+// Domain Killer App (`v1.7.0`): Persistent Multi-Chunk `m_off` TMA Ring Wrap
+// & Blackwell `mbarrier` `(phase ^ 1)` Parity Verifier (`full_k_tiles % n_stages != 0`)!
+// ===========================================================================
+
+pub const MultiChunkMbarrierSpec = struct {
+    /// Number of TMA / `mbarrier` ring stages (`>= 2`, e.g. `3, 5, 6, 7`).
+    num_stages: u32,
+    /// Number of K-tiles per persistent `m_off` chunk (`> 0`, e.g. `10` where `10 % 3 != 0`!).
+    full_k_tiles: u32,
+    /// Bit-vector width for `stage` / `k_in_chunk` (`32` or `64`).
+    bv_width: u8 = 32,
+    /// If `false` (SAFE): software carries `(stage, phase)` continuously across `m_off` chunks.
+    /// If `true` (BUGGY): software resets `(stage = 0, phase = 0)` at each new `m_off` chunk!
+    reset_stage_on_chunk: bool = false,
+};
+
+pub fn verifyMultiChunkMbarrierWrapProtocol(
+    allocator: Allocator,
+    spec: MultiChunkMbarrierSpec,
+    num_threads: usize,
+) (ChcError || std.Thread.SpawnError)!PortfolioChcResult {
+    if (spec.num_stages < 2 or spec.num_stages > 32 or spec.full_k_tiles == 0 or (spec.bv_width != 32 and spec.bv_width != 64)) {
+        return error.InvalidConstraint;
+    }
+    const w = spec.bv_width;
+    const last_stage = spec.num_stages - 1;
+    const chunk_rule = if (!spec.reset_stage_on_chunk)
+        try std.fmt.allocPrint(
+            allocator,
+            "(rule (=> (and (Inv gk stage phase k) (= k (_ bv{d} {d}))) (Inv gk stage phase (_ bv0 {d}))))\n",
+            .{ spec.full_k_tiles, w, w },
+        )
+    else
+        try std.fmt.allocPrint(
+            allocator,
+            "(rule (=> (and (Inv gk stage phase k) (= k (_ bv{d} {d}))) (Inv gk (_ bv0 {d}) #b0 (_ bv0 {d}))))\n",
+            .{ spec.full_k_tiles, w, w, w },
+        );
+    defer allocator.free(chunk_rule);
+
+    const script = try std.fmt.allocPrint(
+        allocator,
+        "(set-logic HORN)\n" ++
+            "(declare-rel Inv ((_ BitVec 64) (_ BitVec {d}) (_ BitVec 1) (_ BitVec {d})))\n" ++
+            "(declare-rel Err ())\n" ++
+            "(declare-var gk (_ BitVec 64))\n" ++
+            "(declare-var stage (_ BitVec {d}))\n" ++
+            "(declare-var phase (_ BitVec 1))\n" ++
+            "(declare-var k (_ BitVec {d}))\n" ++
+            "(rule (Inv (_ bv0 64) (_ bv0 {d}) #b0 (_ bv0 {d})))\n" ++
+            "(rule (=> (and (Inv gk stage phase k) (bvult k (_ bv{d} {d})) (bvult gk (_ bv1000000000000 64))) " ++
+            "(Inv (bvadd gk (_ bv1 64)) " ++
+            "(ite (= stage (_ bv{d} {d})) (_ bv0 {d}) (bvadd stage (_ bv1 {d}))) " ++
+            "(ite (= stage (_ bv{d} {d})) (bvxor phase #b1) phase) " ++
+            "(bvadd k (_ bv1 {d})))))\n" ++
+            "{s}" ++
+            "(rule (=> (and (Inv gk stage phase k) " ++
+            "(or (distinct (bv2nat stage) (bv2nat (bvurem gk (_ bv{d} 64)))) " ++
+            "(distinct phase ((_ extract 0 0) (bvudiv gk (_ bv{d} 64)))))) Err))\n" ++
+            "(query Err)\n",
+        .{
+            w,
+            w,
+            w,
+            w,
+            w,
+            w,
+            spec.full_k_tiles,
+            w,
+            last_stage,
+            w,
+            w,
+            w,
+            last_stage,
+            w,
+            w,
+            chunk_rule,
+            spec.num_stages,
+            spec.num_stages,
+        },
+    );
+    defer allocator.free(script);
+
+    return PortfolioChc.solveSmtLib(allocator, script, @max(@as(usize, spec.full_k_tiles) + 6, 24), num_threads);
+}
+
+// ===========================================================================
+// Deterministic Multi-Thread `PortfolioChc` (`MBP-SPACER` + `Kind/BMC` + `DualFarkas`)
+// ===========================================================================
+
+pub const PortfolioChcResult = struct {
+    result: ChcResult,
+    winner_thread: u32,
+    winner_strategy: PortfolioChcStrategy,
+
+    pub fn deinit(self: *PortfolioChcResult) void {
+        self.result.deinit();
+    }
+};
+
+pub const PortfolioChc = struct {
+    const WorkerSlot = struct {
+        arena: ?std.heap.ArenaAllocator = null,
+        outcome: ?ChcResult = null,
+        had_oom: bool = false,
+        err: ?ChcError = null,
+
+        fn deinitArena(self: *WorkerSlot) void {
+            if (self.arena) |*ar| {
+                ar.deinit();
+                self.arena = null;
+            }
+            self.outcome = null;
+        }
+    };
+
+    const SharedCtx = struct {
+        template: *const ChcSolver,
+        max_frames: usize,
+        cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        slots: []WorkerSlot,
+    };
+
+    pub fn workerStrategy(worker_idx: u32) PortfolioChcStrategy {
+        return switch (worker_idx % 4) {
+            0 => .dual_farkas_modular,
+            1 => .bmc_kind,
+            2 => .mbp_spacer,
+            3 => .interp_spacer,
+            else => unreachable,
+        };
+    }
+
+    pub fn solveSmtLib(
+        allocator: Allocator,
+        script: []const u8,
+        max_frames: usize,
+        num_threads_in: usize,
+    ) (ChcError || std.Thread.SpawnError)!PortfolioChcResult {
+        var template = ChcSolver.init(allocator);
+        defer template.deinit();
+        try template.parseSmtLib(script);
+        return solveFromTemplate(allocator, &template, max_frames, num_threads_in);
+    }
+
+    pub fn solveFromTemplate(
+        allocator: Allocator,
+        template: *const ChcSolver,
+        max_frames: usize,
+        num_threads_in: usize,
+    ) (ChcError || std.Thread.SpawnError)!PortfolioChcResult {
+        const n_threads: usize = @max(1, @min(num_threads_in, 8));
+        if (n_threads == 1) {
+            var solver = try template.cloneTemplate(allocator);
+            defer solver.deinit();
+            solver.strategy = .mbp_spacer;
+            const res = try solver.solve(max_frames);
+            if (res == .safe and !res.safe.proof_checked) {
+                var bad = res;
+                bad.deinit();
+                return .{ .result = .unknown, .winner_thread = 0, .winner_strategy = .mbp_spacer };
+            }
+            return .{
+                .result = res,
+                .winner_thread = 0,
+                .winner_strategy = .mbp_spacer,
+            };
+        }
+
+        const slots = try allocator.alloc(WorkerSlot, n_threads);
+        defer {
+            for (slots) |*sl| sl.deinitArena();
+            allocator.free(slots);
+        }
+        for (slots) |*sl| sl.* = .{};
+
+        var shared: SharedCtx = .{
+            .template = template,
+            .max_frames = max_frames,
+            .slots = slots,
+        };
+
+        const threads = try allocator.alloc(std.Thread, n_threads);
+        defer allocator.free(threads);
+
+        var spawned: usize = 0;
+        errdefer {
+            shared.cancel.store(true, .release);
+            for (threads[0..spawned]) |th| th.join();
+        }
+
+        for (0..n_threads) |wi| {
+            threads[wi] = try std.Thread.spawn(.{}, workerRun, .{ &shared, @as(u32, @intCast(wi)) });
+            spawned = wi + 1;
+        }
+        for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
+
+        var saw_oom = false;
+        var first_err: ?ChcError = null;
+        var best_idx: ?usize = null;
+
+        for (slots, 0..) |*sl, wi| {
+            if (sl.had_oom) saw_oom = true;
+            if (sl.err) |e| if (first_err == null) {
+                first_err = e;
+            };
+            if (sl.outcome) |oc| {
+                const conclusive = switch (oc) {
+                    .safe => |m| m.proof_checked,
+                    .unsafe => true,
+                    .unknown => false,
+                };
+                if (conclusive and best_idx == null) {
+                    best_idx = wi;
+                }
+            }
+        }
+
+        if (best_idx) |win_i| {
+            // Clone the winning result directly into caller's `allocator` (`result_allocator`) on the caller thread,
+            // BEFORE `defer` destroys all worker arenas (and completely independent of `template.allocator`!)!
+            const owned_res = try cloneChcResultToAllocator(allocator, &slots[win_i].outcome.?);
+            return .{
+                .result = owned_res,
+                .winner_thread = @intCast(win_i),
+                .winner_strategy = workerStrategy(@intCast(win_i)),
+            };
+        }
+
+        if (saw_oom) return error.OutOfMemory;
+        if (first_err) |e| return e;
+        return .{
+            .result = .unknown,
+            .winner_thread = 0,
+            .winner_strategy = .mbp_spacer,
+        };
+    }
+
+    fn workerRun(shared: *SharedCtx, worker_id: u32) void {
+        shared.slots[worker_id].arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        const w_alloc = shared.slots[worker_id].arena.?.allocator();
+
+        var solver = shared.template.cloneTemplate(w_alloc) catch {
+            shared.slots[worker_id].had_oom = true;
+            return;
+        };
+        solver.strategy = workerStrategy(worker_id);
+        solver.cancel_flag = &shared.cancel;
+
+        const res = solver.solve(shared.max_frames) catch |err| {
+            if (err == error.OutOfMemory) {
+                shared.slots[worker_id].had_oom = true;
+            } else {
+                shared.slots[worker_id].err = err;
+            }
+            return;
+        };
+
+        const is_valid_win = switch (res) {
+            .safe => |m| m.proof_checked,
+            .unsafe => true,
+            .unknown => false,
+        };
+        if (is_valid_win) {
+            shared.cancel.store(true, .release);
+            shared.slots[worker_id].outcome = res;
+        }
+    }
+
+    fn cloneChcResultToAllocator(dst_alloc: Allocator, src: *const ChcResult) Allocator.Error!ChcResult {
+        return switch (src.*) {
+            .unknown => .unknown,
+            .safe => |m| blk: {
+                const preds = try dst_alloc.alloc(PredInterpretation, m.predicates.len);
+                var built: usize = 0;
+                errdefer {
+                    for (preds[0..built]) |*p| p.deinit(dst_alloc);
+                    if (preds.len > 0) dst_alloc.free(preds);
+                }
+                for (m.predicates, 0..) |sp, i| {
+                    const nm = try dst_alloc.dupe(u8, sp.name);
+                    errdefer if (nm.len > 0) dst_alloc.free(nm);
+                    const srts: []ChcSort = if (sp.arg_sorts.len > 0) try dst_alloc.dupe(ChcSort, sp.arg_sorts) else &.{};
+                    errdefer if (srts.len > 0) dst_alloc.free(srts);
+                    const lsrts: []ChcSort = if (sp.logical_arg_sorts.len > 0) try dst_alloc.dupe(ChcSort, sp.logical_arg_sorts) else &.{};
+                    errdefer if (lsrts.len > 0) dst_alloc.free(lsrts);
+
+                    var cls: []LinearHalfspace = &.{};
+                    var cb: usize = 0;
+                    errdefer {
+                        for (cls[0..cb]) |c| c.deinit(dst_alloc);
+                        if (cls.len > 0) dst_alloc.free(cls);
+                    }
+                    if (sp.clauses.len > 0) {
+                        cls = try dst_alloc.alloc(LinearHalfspace, sp.clauses.len);
+                        for (sp.clauses, 0..) |hs, ci| {
+                            cls[ci] = try hs.clone(dst_alloc);
+                            cb = ci + 1;
+                        }
+                    }
+
+                    var dcls: []DivHalfspace = &.{};
+                    var db: usize = 0;
+                    errdefer {
+                        for (dcls[0..db]) |dc| dc.deinit(dst_alloc);
+                        if (dcls.len > 0) dst_alloc.free(dcls);
+                    }
+                    if (sp.div_clauses.len > 0) {
+                        dcls = try dst_alloc.alloc(DivHalfspace, sp.div_clauses.len);
+                        for (sp.div_clauses, 0..) |dc, di| {
+                            dcls[di] = try dc.clone(dst_alloc);
+                            db = di + 1;
+                        }
+                    }
+
+                    preds[i] = .{
+                        .rel = sp.rel,
+                        .name = nm,
+                        .arg_sorts = srts,
+                        .logical_arg_sorts = lsrts,
+                        .is_unreachable = sp.is_unreachable,
+                        .clauses = cls,
+                        .div_clauses = dcls,
+                    };
+                    built = i + 1;
+                }
+                break :blk .{ .safe = .{
+                    .allocator = dst_alloc,
+                    .predicates = preds,
+                    .frames_explored = m.frames_explored,
+                    .proof_checked = m.proof_checked,
+                } };
+            },
+            .unsafe => |cx| blk: {
+                const steps = try dst_alloc.alloc(ChcStepWitness, cx.steps.len);
+                var built: usize = 0;
+                errdefer {
+                    for (steps[0..built]) |*st| st.deinit(dst_alloc);
+                    if (steps.len > 0) dst_alloc.free(steps);
+                }
+                for (cx.steps, 0..) |ss, i| {
+                    const nm = try dst_alloc.dupe(u8, ss.rel_name);
+                    errdefer if (nm.len > 0) dst_alloc.free(nm);
+                    const vals: []i128 = if (ss.values.len > 0) try dst_alloc.dupe(i128, ss.values) else &.{};
+                    steps[i] = .{ .rel_name = nm, .values = vals };
+                    built = i + 1;
+                }
+                break :blk .{ .unsafe = .{
+                    .allocator = dst_alloc,
+                    .violated_rule_idx = cx.violated_rule_idx,
+                    .steps = steps,
+                } };
+            },
+        };
     }
 };

@@ -4,7 +4,7 @@ const smtlib = @import("smtlib.zig");
 const proof = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 
-pub const version_string = "lemma 1.6.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
+pub const version_string = "lemma 1.7.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
 
 pub const CliOptions = struct {
     input_path: ?[]const u8 = null,
@@ -402,7 +402,12 @@ pub fn runMain(init: std.process.Init) !u8 {
 
     if (opts.emit_proof_path) |out_proof| {
         if (runner.lastResult() == .unsat) {
-            var bundle = try runner.buildProof(gpa);
+            var bundle = runner.buildProof(gpa) catch |err| {
+                try stdout_w.interface.flush();
+                try stderr_w.interface.print("(error \"{s}\")\n", .{@errorName(err)});
+                try stderr_w.interface.flush();
+                return 1;
+            };
             defer bundle.deinit();
             const fmt: proof_io.ProofFormat = opts.proof_format orelse blk: {
                 if (std.mem.endsWith(u8, out_proof, ".alethe")) break :blk .alethe;
@@ -418,7 +423,12 @@ pub fn runMain(init: std.process.Init) !u8 {
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_proof, .data = bytes });
         }
     } else if (opts.produce_proof and runner.lastResult() == .unsat) {
-        var bundle = try runner.buildProof(gpa);
+        var bundle = runner.buildProof(gpa) catch |err| {
+            try stdout_w.interface.flush();
+            try stderr_w.interface.print("(error \"{s}\")\n", .{@errorName(err)});
+            try stderr_w.interface.flush();
+            return 1;
+        };
         defer bundle.deinit();
         const ok = try bundle.verifyChecked();
         if (opts.proof_format == .alethe) {

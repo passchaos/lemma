@@ -1480,8 +1480,8 @@ pub const SatSolver = struct {
             }
         }
         self.trail_lim.shrinkRetainingCapacity(target_level);
-        self.qhead = self.trail.items.len;
-        self.theory_qhead = self.trail.items.len;
+        if (self.qhead > self.trail.items.len) self.qhead = self.trail.items.len;
+        if (self.theory_qhead > self.trail.items.len) self.theory_qhead = self.trail.items.len;
         theory.backtrack(target_level);
     }
 

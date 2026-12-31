@@ -47,7 +47,7 @@ pub const Error = Allocator.Error || sat.Error || lia_mod.Error || bv_mod.BvErro
 /// Linear inequality atom `sum(terms) <= rhs` attached to a SAT boolean variable.
 /// - `posLit(sat_var)` TRUE  => `sum(terms) <= rhs`
 /// - `negLit(sat_var)` TRUE  => `sum(terms) >= rhs + 1` (i.e. `-sum(terms) <= -(rhs + 1)`)
-const LiaAtom = struct {
+pub const LiaAtom = struct {
     sat_var: sat.Var,
     terms: []lia_mod.Term,
     rhs: i128,
@@ -1896,6 +1896,308 @@ pub const SmtSolver = struct {
         }
     }
 
+    pub const PinnedLiaReady = struct {
+        scope_undo: usize,
+        seed_model: ?[]i128,
+        finished: bool = false,
+    };
+
+    pub const PinnedLiaPrep = union(enum) {
+        unsupported,
+        base_unsat,
+        ready: PinnedLiaReady,
+    };
+
+    pub fn finishPinnedLiaBatch(self: *SmtSolver, ready: *PinnedLiaReady) void {
+        if (ready.finished) return;
+        ready.finished = true;
+        if (ready.seed_model) |sm| {
+            if (sm.len > 0) self.allocator.free(sm);
+            ready.seed_model = null;
+        }
+        if (self.inc_lia_tab) |*tab| {
+            tab.popBoundsTo(ready.scope_undo);
+        }
+        self.backtrackToRoot();
+        if (self.sat.theory_qhead > self.sat.trail.items.len) self.sat.theory_qhead = self.sat.trail.items.len;
+    }
+
+    /// Pins warm `inc_lia_tab` at the current root + `push()` scope so `N` parallel workers can
+    /// `clone()` the factored Simplex basis without mutating `self`.
+    pub fn preparePinnedLiaBatch(self: *SmtSolver) Error!PinnedLiaPrep {
+        try self.syncVarTables();
+        self.backtrackToRoot();
+        if (self.sat.unsat_at_root) return .base_unsat;
+
+        if (!self.enable_inc_simplex or
+            self.euf_atoms.items.len > 0 or
+            self.bv_prop_atoms.items.len > 0 or
+            self.arrays.sorts.items.len > 0 or self.datatypes.hasDatatypes() or
+            self.strings.hasStrings() or self.quant.hasAxioms() or
+            self.mbqi.hasAxioms() or self.bv_lia_bridges.items.len > 0 or
+            self.ite_int_defs.count() > 0)
+        {
+            return .unsupported;
+        }
+
+        if ((try self.sat.propagate()) != null) {
+            self.sat.unsat_at_root = true;
+            return .base_unsat;
+        }
+        if (self.sat.theory_qhead < self.sat.trail.items.len) {
+            const st0 = self.sat.theory_qhead;
+            self.sat.theory_qhead = self.sat.trail.items.len;
+            switch (try self.propagate(&self.sat, st0)) {
+                .ok, .recheck => {},
+                .conflict => {
+                    self.sat.unsat_at_root = true;
+                    return .base_unsat;
+                },
+            }
+        }
+
+        var cleanup_sat_on_exit = true;
+        defer if (cleanup_sat_on_exit) {
+            if (self.sat.currentLevel() > 0) self.sat.backtrack(0);
+            self.sat.theory_qhead = self.sat.trail.items.len;
+            self.backtrack(0);
+        };
+
+        if (self.sat.scope_lits.items.len > 0) {
+            const scope_start = self.sat.trail.items.len;
+            try self.sat.trail_lim.append(self.allocator, @intCast(scope_start));
+            for (self.sat.scope_lits.items) |act_lit| {
+                const av = self.sat.litVal(act_lit);
+                if (av == .false_) return .base_unsat;
+                if (av == .unassigned) try self.sat.enqueue(act_lit, sat.invalid_clause);
+            }
+            if ((try self.sat.propagate()) != null) return .base_unsat;
+            self.sat.theory_qhead = self.sat.trail.items.len;
+            switch (try self.propagate(&self.sat, scope_start)) {
+                .ok, .recheck => {},
+                .conflict => return .base_unsat,
+            }
+        }
+
+        for (self.sat.clauses.items) |ch| {
+            if (ch.flags.deleted or ch.flags.learned) continue;
+            const lits = self.sat.clause_lits.items[ch.offset .. ch.offset + ch.len];
+            var any_true = false;
+            for (lits) |cl| {
+                if (self.sat.litVal(cl) == .true_) {
+                    any_true = true;
+                    break;
+                }
+            }
+            if (!any_true) return .unsupported;
+        }
+
+        if (self.inc_lia_tab) |*existing_tab| {
+            if (self.lia_var_count > existing_tab.num_orig_vars and existing_tab.total_vars > existing_tab.num_orig_vars) {
+                existing_tab.deinit();
+                self.inc_lia_tab = null;
+                self.inc_tab_level0_count = 0;
+                self.lia_atom_slacks.clearRetainingCapacity();
+            }
+        }
+        if (self.inc_lia_tab == null) {
+            self.inc_lia_tab = try simplex_mod.SparseTableau.init(self.allocator, self.lia_var_count);
+        }
+        var tab = &self.inc_lia_tab.?;
+        try tab.ensureOrigVars(self.lia_var_count);
+
+        while (self.lia_atom_slacks.items.len < self.lia_atoms.items.len) {
+            const a_idx = self.lia_atom_slacks.items.len;
+            const atom = self.lia_atoms.items[a_idx];
+            try self.lia_atom_slacks.ensureUnusedCapacity(self.allocator, 1);
+            if (atom.terms.len == 0 or (atom.terms.len == 1 and (atom.terms[0].coeff == 1 or atom.terms[0].coeff == -1))) {
+                self.lia_atom_slacks.appendAssumeCapacity(null);
+            } else {
+                const sv = try tab.addUnboundedSlackRow(atom.terms);
+                self.lia_atom_slacks.appendAssumeCapacity(sv);
+            }
+        }
+
+        if (self.inc_tab_level0_count > self.lia_trail.items.len) {
+            tab.popBoundsTo(0);
+            self.inc_tab_level0_count = 0;
+        }
+
+        const pushBaseAtom = struct {
+            fn apply(s: *const SmtSolver, t: *simplex_mod.SparseTableau, atom_idx: u32, negated: bool, tag: u32) Error!bool {
+                const atom = s.lia_atoms.items[atom_idx];
+                if (atom.terms.len == 0) {
+                    const eff_rhs = if (!negated) atom.rhs else (expr.checkedSub(expr.checkedSub(0, atom.rhs) orelse return error.Overflow, 1) orelse return error.Overflow);
+                    return eff_rhs >= 0;
+                }
+                const fw_opt = if (s.lia_atom_slacks.items[atom_idx]) |sv| blk: {
+                    if (!negated) {
+                        break :blk try t.pushBound(sv, true, atom.rhs, tag);
+                    } else {
+                        const lb = expr.checkedAdd(atom.rhs, 1) orelse return error.Overflow;
+                        break :blk try t.pushBound(sv, false, lb, tag);
+                    }
+                } else blk: {
+                    const v = atom.terms[0].var_id;
+                    const c = atom.terms[0].coeff;
+                    if (!negated) {
+                        if (c == 1) {
+                            break :blk try t.pushBound(v, true, atom.rhs, tag);
+                        } else {
+                            const lb = expr.checkedSub(0, atom.rhs) orelse return error.Overflow;
+                            break :blk try t.pushBound(v, false, lb, tag);
+                        }
+                    } else {
+                        const p1 = expr.checkedAdd(atom.rhs, 1) orelse return error.Overflow;
+                        if (c == 1) {
+                            break :blk try t.pushBound(v, false, p1, tag);
+                        } else {
+                            const ub = expr.checkedSub(0, p1) orelse return error.Overflow;
+                            break :blk try t.pushBound(v, true, ub, tag);
+                        }
+                    }
+                };
+                if (fw_opt) |fw| {
+                    s.allocator.free(fw);
+                    return false;
+                }
+                return true;
+            }
+        }.apply;
+
+        while (self.inc_tab_level0_count < self.lia_trail.items.len and
+            self.lia_trail.items[self.inc_tab_level0_count].level == 0)
+        {
+            const idx = self.inc_tab_level0_count;
+            const e = self.lia_trail.items[idx];
+            if (!(try pushBaseAtom(self, tab, e.atom_idx, e.negated, @intCast(idx)))) {
+                return .base_unsat;
+            }
+            self.inc_tab_level0_count += 1;
+        }
+
+        const scope_undo = tab.undo.items.len;
+        errdefer tab.popBoundsTo(scope_undo);
+
+        for (self.lia_trail.items[self.inc_tab_level0_count..], self.inc_tab_level0_count..) |e, idx| {
+            if (!(try pushBaseAtom(self, tab, e.atom_idx, e.negated, @intCast(idx)))) {
+                tab.popBoundsTo(scope_undo);
+                return .base_unsat;
+            }
+        }
+
+        const base_chk = tab.checkFeasible(16384) catch |err| switch (err) {
+            error.OutOfMemory => {
+                tab.popBoundsTo(scope_undo);
+                return error.OutOfMemory;
+            },
+            else => {
+                tab.popBoundsTo(scope_undo);
+                return .unsupported;
+            },
+        };
+        switch (base_chk) {
+            .unsat => |fw| {
+                self.allocator.free(fw);
+                tab.popBoundsTo(scope_undo);
+                return .base_unsat;
+            },
+            .feasible => {},
+        }
+
+        const nv = self.lia_var_count;
+        var seed_model: ?[]i128 = null;
+        if (nv > 0) {
+            const cand = try self.allocator.alloc(i128, nv);
+            var keep_cand = false;
+            defer if (!keep_cand) self.allocator.free(cand);
+
+            var all_int = true;
+            for (tab.vals.items[0..nv]) |rv| {
+                if (rv.den != 1) {
+                    all_int = false;
+                    break;
+                }
+            }
+            if (all_int) {
+                for (0..nv) |vi| cand[vi] = tab.vals.items[vi].num;
+                seed_model = cand;
+                keep_cand = true;
+            } else {
+                const searchSeed = struct {
+                    fn go(alloc: Allocator, t: *simplex_mod.SparseTableau, nvars: u32, out: []i128, depth: u8) Allocator.Error!enum { found, unsat, unk } {
+                        var fv_opt: ?u32 = null;
+                        for (0..nvars) |vi| {
+                            if (t.vals.items[vi].den != 1) {
+                                fv_opt = @intCast(vi);
+                                break;
+                            }
+                        }
+                        if (fv_opt == null) {
+                            for (0..t.total_vars) |tv| {
+                                const val = t.vals.items[tv];
+                                if (t.lo.items[tv]) |lb| if (val.cmp(simplex_mod.Rat.fromInt(lb.val)) == .lt) return .unk;
+                                if (t.hi.items[tv]) |ub| if (val.cmp(simplex_mod.Rat.fromInt(ub.val)) == .gt) return .unk;
+                            }
+                            for (0..nvars) |vi| out[vi] = t.vals.items[vi].num;
+                            return .found;
+                        }
+                        if (depth == 0) return .unk;
+                        const fv = fv_opt.?;
+                        const rv = t.vals.items[fv];
+                        const fl = @divFloor(rv.num, rv.den);
+                        const cl = expr.checkedAdd(fl, 1) orelse return .unk;
+                        var both_unsat = true;
+                        for ([_]struct { is_ub: bool, bnd: i128 }{ .{ .is_ub = false, .bnd = cl }, .{ .is_ub = true, .bnd = fl } }) |br| {
+                            const um = t.undo.items.len;
+                            defer t.popBoundsTo(um);
+                            if (t.pushBound(fv, br.is_ub, br.bnd, 0) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => {
+                                    both_unsat = false;
+                                    continue;
+                                },
+                            }) |fw| {
+                                alloc.free(fw);
+                                continue;
+                            }
+                            const c_res = t.checkFeasible(512) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                else => {
+                                    both_unsat = false;
+                                    continue;
+                                },
+                            };
+                            switch (c_res) {
+                                .unsat => |fw| alloc.free(fw),
+                                .feasible => switch (try go(alloc, t, nvars, out, depth - 1)) {
+                                    .found => return .found,
+                                    .unsat => {},
+                                    .unk => both_unsat = false,
+                                },
+                            }
+                        }
+                        return if (both_unsat) .unsat else .unk;
+                    }
+                }.go;
+                switch (try searchSeed(self.allocator, tab, nv, cand, 6)) {
+                    .found => {
+                        seed_model = cand;
+                        keep_cand = true;
+                    },
+                    .unsat => {
+                        tab.popBoundsTo(scope_undo);
+                        return .base_unsat;
+                    },
+                    .unk => {},
+                }
+            }
+        }
+
+        cleanup_sat_on_exit = false;
+        return .{ .ready = .{ .scope_undo = scope_undo, .seed_model = seed_model } };
+    }
+
     /// Computes a strictly 1-minimal (MUS) unsat core of `assumptions` via backward-cone
     /// CDCL `unsatCore()` pruning followed by Junker's divide-and-conquer QuickXplain (`O(k log(n/k))`).
     /// Caller owns the returned slice (`allocator.free`).
@@ -3547,7 +3849,13 @@ pub const SmtSolver = struct {
         }
 
         // Nelson-Oppen Direction 2 (LIA -> EUF): model-based equality sharing + splitting-on-demand.
-        if (self.shared_int_terms.items.len >= 2) {
+        const need_full_no = self.euf.app_terms.items.len > 0 or
+            self.arrays.sorts.items.len > 0 or
+            self.datatypes.hasDatatypes() or
+            self.strings.hasStrings() or
+            self.quant.hasAxioms() or
+            self.mbqi.hasAxioms();
+        if (self.shared_int_terms.items.len >= 2 and (need_full_no or self.euf.diseqs.items.len > 0)) {
             const cur_model = &self.last_lia_model.?;
             for (0..self.shared_int_terms.items.len) |i| {
                 const ti = self.shared_int_terms.items[i];
@@ -3555,6 +3863,7 @@ pub const SmtSolver = struct {
                     const tj = self.shared_int_terms.items[j];
                     if (self.euf.areEqual(ti.euf_term, tj.euf_term)) continue;
                     if (cur_model.get(ti.lia_var) != cur_model.get(tj.lia_var)) continue;
+                    if (!need_full_no and !self.euf.hasActiveDiseqBetween(ti.euf_term, tj.euf_term)) continue;
 
                     // LIA model accidentally equated `ti` and `tj` while EUF keeps them distinct!
                     // Check if `ti != tj` is actually satisfiable in LIA; if so, prefer the disequal model,

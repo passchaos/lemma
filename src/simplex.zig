@@ -358,7 +358,10 @@ pub const SparseTableau = struct {
     }
 
     pub fn clone(self: *const SparseTableau) Error!SparseTableau {
-        const a = self.allocator;
+        return self.cloneWithAllocator(self.allocator);
+    }
+
+    pub fn cloneWithAllocator(self: *const SparseTableau, a: Allocator) Error!SparseTableau {
         var copy: SparseTableau = .{
             .allocator = a,
             .num_orig_vars = self.num_orig_vars,

@@ -2423,3 +2423,20 @@ pub fn trimSmtBundleInPlace(bundle: *OwnedProofBundle) Allocator.Error!void {
         }
     }
 }
+
+/// Auto-detects `LMPRF005` binary, `LEMMA-PROOF-V5` text, or `Alethe` S-expression proof bytes,
+/// deserializes into an `OwnedProofBundle`, and independently checks soundness with `ProofChecker.verifyChecked`.
+pub fn verifyProofBuffer(allocator: Allocator, bytes: []const u8) Allocator.Error!bool {
+    if (bytes.len == 0) return false;
+    var bundle = (if (std.mem.startsWith(u8, bytes, binary_magic))
+        deserializeBinary(allocator, bytes)
+    else if (std.mem.startsWith(u8, bytes, text_header))
+        deserializeText(allocator, bytes)
+    else
+        deserializeAlethe(allocator, bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer bundle.deinit();
+    return bundle.verifyChecked();
+}

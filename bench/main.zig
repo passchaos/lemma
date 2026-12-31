@@ -2159,7 +2159,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("---------------------------------------------------------------------------------------\n", .{});
-    try out.print("Phase 9: Core-Guided RC2 MaxSAT/OMT, Gomory/Hermite QF_LIA, QF_ABV & C99 ABI liblemma\n", .{});
+    try out.print("Phase 9: Core-Guided RC2 MaxSAT/OMT, Gomory/Hermite QF_LIA, QF_ABV & Pure Zig Solver API\n", .{});
     try out.print("---------------------------------------------------------------------------------------\n", .{});
 
     // 44. Phase 9 Core-Guided Stratified `RC2` Weighted MaxSAT & OMT vs Phase 4 Linear Search:
@@ -2399,14 +2399,14 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
-    // 47. Phase 9 Zero-Overhead C99 ABI `liblemma` (`lemma_eval_smtlib` + `lemma_emit_proof` + `lemma_check_proof`):
+    // 47. Pure Zig `Solver` API (`execToString` + `LMPRF005` Emit + `verifyProofBuffer`):
     {
         var sink: usize = 0;
         const cabi_iters: usize = 2_000;
-        const ctx = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx);
+        var solver = try lemma.Solver.initWithProofLog(gpa);
+        defer solver.deinit();
 
-        const script: [:0]const u8 =
+        const script =
             \\(set-logic QF_LIA)
             \\(declare-const x Int)
             \\(declare-const y Int)
@@ -2415,27 +2415,29 @@ pub fn main(init: std.process.Init) !void {
         ;
         const t0_cabi = Io.Clock.now(.awake, io);
         for (0..cabi_iters) |_| {
-            _ = lemma.c_abi.lemma_reset(ctx);
-            const out_s = lemma.c_abi.lemma_eval_smtlib(ctx, script.ptr).?;
+            try solver.reset();
+            const out_s = try solver.execToString(script);
             sink +%= out_s[0];
-            var pbytes: [*]const u8 = undefined;
-            var plen: usize = 0;
-            _ = lemma.c_abi.lemma_emit_proof(ctx, lemma.c_abi.LEMMA_PROOF_LMPRF, &pbytes, &plen);
-            sink +%= @intCast(lemma.c_abi.lemma_check_proof(pbytes, plen));
+            gpa.free(out_s);
+            var b = try solver.buildProof(gpa);
+            defer b.deinit();
+            const pbytes = try lemma.proof_io.serializeBinary(gpa, b.asProblem(), b.cert);
+            defer gpa.free(pbytes);
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, pbytes));
         }
         const t1_cabi = Io.Clock.now(.awake, io);
-        try printRow(out, "C99 ABI Eval + LMPRF005 Emit + ProofChecker", cabi_iters, nsPerOp(t0_cabi, t1_cabi, cabi_iters));
+        try printRow(out, "Solver Eval + LMPRF005 Emit + ProofChecker", cabi_iters, nsPerOp(t0_cabi, t1_cabi, cabi_iters));
         std.mem.doNotOptimizeAway(&sink);
     }
 
     try out.print("---------------------------------------------------------------------------------------\n", .{});
-    try out.print("Phase 10 (v1.0.0): Incremental C99 FFI, Hybrid SMT-LIB2 QF_FP & 3D-4D NLSAT Preprocessing\n", .{});
+    try out.print("Phase 10 (v1.0.0): Incremental Solver API, Hybrid SMT-LIB2 QF_FP & 3D-4D NLSAT Preprocessing\n", .{});
     try out.print("---------------------------------------------------------------------------------------\n", .{});
 
-    // 48. Incremental Stateful C99 FFI (`lemma_push`/`pop`/`check_sat_assuming`) vs Full Re-Parse:
+    // 48. Incremental Stateful `Solver` (`push`/`pop`/`checkSatAssuming`) vs Full Re-Parse:
     {
         var sink: usize = 0;
-        const base_decl: [:0]const u8 =
+        const base_decl =
             \\(set-logic QF_LIA)
             \\(declare-const i0 Int) (declare-const i1 Int) (declare-const i2 Int) (declare-const i3 Int)
             \\(declare-const s0 Int) (declare-const s1 Int) (declare-const s2 Int) (declare-const s3 Int)
@@ -2445,7 +2447,7 @@ pub fn main(init: std.process.Init) !void {
             \\(assert (= s2 (+ s1 (* 4 i2))))
             \\(assert (= s3 (+ s2 i3)))
         ;
-        const full_reparse_unsat: [:0]const u8 =
+        const full_reparse_unsat =
             \\(set-logic QF_LIA)
             \\(declare-const i0 Int) (declare-const i1 Int) (declare-const i2 Int) (declare-const i3 Int)
             \\(declare-const s0 Int) (declare-const s1 Int) (declare-const s2 Int) (declare-const s3 Int)
@@ -2459,47 +2461,48 @@ pub fn main(init: std.process.Init) !void {
         ;
 
         const reparse_iters: usize = 2_000;
-        const ctx_rp = lemma.c_abi.lemma_new_with_proofs(0).?;
-        defer lemma.c_abi.lemma_free(ctx_rp);
+        var ctx_rp = try lemma.Solver.init(gpa);
+        defer ctx_rp.deinit();
         const t0_rp = Io.Clock.now(.awake, io);
         for (0..reparse_iters) |_| {
-            _ = lemma.c_abi.lemma_reset(ctx_rp);
-            const res_s = lemma.c_abi.lemma_eval_smtlib(ctx_rp, full_reparse_unsat.ptr).?;
+            try ctx_rp.reset();
+            const res_s = try ctx_rp.execToString(full_reparse_unsat);
             sink +%= res_s[0];
+            gpa.free(res_s);
         }
         const t1_rp = Io.Clock.now(.awake, io);
         const ns_rp = nsPerOp(t0_rp, t1_rp, reparse_iters);
-        try printRow(out, "C99 FFI 8-Var Tile Bounds (Full Re-Parse)", reparse_iters, ns_rp);
+        try printRow(out, "Solver 8-Var Tile Bounds (Full Re-Parse)", reparse_iters, ns_rp);
 
         const pp_iters: usize = 2_000;
-        const ctx_inc = lemma.c_abi.lemma_new_with_proofs(0).?;
-        defer lemma.c_abi.lemma_free(ctx_inc);
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, base_decl.ptr);
+        var ctx_inc = try lemma.Solver.init(gpa);
+        defer ctx_inc.deinit();
+        try ctx_inc.assertSmtlib(base_decl);
         const t0_pp = Io.Clock.now(.awake, io);
         for (0..pp_iters) |_| {
-            _ = lemma.c_abi.lemma_push(ctx_inc, 1);
-            _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, "(>= s3 16384)");
-            sink +%= @intCast(lemma.c_abi.lemma_check_sat(ctx_inc));
-            _ = lemma.c_abi.lemma_pop(ctx_inc, 1);
+            try ctx_inc.push();
+            try ctx_inc.assertSmtlib("(>= s3 16384)");
+            sink +%= @intFromEnum(try ctx_inc.checkSat());
+            try ctx_inc.pop();
         }
         const t1_pp = Io.Clock.now(.awake, io);
         const ns_pp = nsPerOp(t0_pp, t1_pp, pp_iters);
-        try printRow(out, "C99 FFI 8-Var Tile Bounds (push/assert/pop)", pp_iters, ns_pp);
+        try printRow(out, "Solver 8-Var Tile Bounds (push/assert/pop)", pp_iters, ns_pp);
 
         const as_iters: usize = 10_000;
-        const ctx_as = lemma.c_abi.lemma_new_with_proofs(0).?;
-        defer lemma.c_abi.lemma_free(ctx_as);
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx_as, base_decl.ptr);
-        var assumps = [_]?[*:0]const u8{"(>= s3 16384)"};
+        var ctx_as = try lemma.Solver.init(gpa);
+        defer ctx_as.deinit();
+        try ctx_as.assertSmtlib(base_decl);
+        const assumps = [_][]const u8{"(>= s3 16384)"};
         const t0_as = Io.Clock.now(.awake, io);
         for (0..as_iters) |_| {
-            sink +%= @intCast(lemma.c_abi.lemma_check_sat_assuming(ctx_as, &assumps, assumps.len));
+            sink +%= @intFromEnum(try ctx_as.checkSatAssuming(&assumps));
         }
         const t1_as = Io.Clock.now(.awake, io);
         const ns_as = nsPerOp(t0_as, t1_as, as_iters);
-        try printRow(out, "C99 FFI 8-Var Tile Bounds (check_sat_assuming)", as_iters, ns_as);
+        try printRow(out, "Solver 8-Var Tile Bounds (checkSatAssuming)", as_iters, ns_as);
 
-        try out.print("  -> Incremental C99 FFI speedup vs Re-Parse: {d:.1}x (push/pop) | {d:.1}x (assuming)\n", .{
+        try out.print("  -> Incremental Solver speedup vs Re-Parse: {d:.1}x (push/pop) | {d:.1}x (assuming)\n", .{
             ns_rp / ns_pp,
             ns_rp / ns_as,
         });
@@ -2510,8 +2513,6 @@ pub fn main(init: std.process.Init) !void {
     {
         var sink: usize = 0;
 
-        // A. `Float32` `sqrt(x + 4.0)` NaN-Freedom & Bound Proof (`x in [0, 12] => !isNaN(sqrt(x+4)) & sqrt(x+4) >= 2.0`):
-        //    Pure Exact Bit-Blast (`FpBuilder` `fpAddRm` + `fpSqrtRm` 32-bit circuits) vs Hybrid `FpTheoryEngine`!
         const bb_fp_iters: usize = 5;
         const t0_bbfp = Io.Clock.now(.awake, io);
         for (0..bb_fp_iters) |_| {
@@ -2538,23 +2539,22 @@ pub fn main(init: std.process.Init) !void {
         const ns_bb_fp = nsPerOp(t0_bbfp, t1_bbfp, bb_fp_iters);
         try printRow(out, "QF_FP F32 sqrt(x+4) Safety (Exact Bit-Blast)", bb_fp_iters, ns_bb_fp);
 
-        // Incremental Hybrid `FpTheoryEngine` (`FpAbsVal` Nanosecond Domain Pruning) on `Float64` (`!isNaN` & `>= 2.0`) via C99 FFI:
         const hyb_fp_iters: usize = 20_000;
-        const fp_ctx = lemma.c_abi.lemma_new_with_proofs(0).?;
-        defer lemma.c_abi.lemma_free(fp_ctx);
-        _ = lemma.c_abi.lemma_assert_smtlib(fp_ctx,
+        var fp_ctx = try lemma.Solver.init(gpa);
+        defer fp_ctx.deinit();
+        try fp_ctx.assertSmtlib(
             \\(set-logic QF_FP)
             \\(declare-const x Float64)
             \\(declare-const y Float64)
             \\(assert (and (fp.geq x ((_ to_fp 11 53) RNE 4.0)) (fp.leq x ((_ to_fp 11 53) RNE 16.0))))
             \\(assert (and (fp.geq y ((_ to_fp 11 53) RNE 1.0)) (fp.leq y ((_ to_fp 11 53) RNE 2.0))))
         );
-        var fp_assumps = [_]?[*:0]const u8{
+        const fp_assumps = [_][]const u8{
             "(or (fp.isNaN (fp.sqrt RNE (fp.fma RNE x y ((_ to_fp 11 53) RNE 5.0)))) (fp.lt (fp.sqrt RNE x) ((_ to_fp 11 53) RNE 2.0)))",
         };
         const t0_hybfp = Io.Clock.now(.awake, io);
         for (0..hyb_fp_iters) |_| {
-            sink +%= @intCast(lemma.c_abi.lemma_check_sat_assuming(fp_ctx, &fp_assumps, fp_assumps.len));
+            sink +%= @intFromEnum(try fp_ctx.checkSatAssuming(&fp_assumps));
         }
         const t1_hybfp = Io.Clock.now(.awake, io);
         const ns_hyb_fp = nsPerOp(t0_hybfp, t1_hybfp, hyb_fp_iters);
@@ -3007,7 +3007,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("Phase 12 (v1.2.0): QF_BV Div/Rem/XOR Reduced Product, Gröbner NLSAT & Code-Tree Quant\n", .{});
     try out.print("---------------------------------------------------------------------------------------\n", .{});
 
-    // 54. QF_BV 64-Bit TMA 128B XOR Swizzle + Signed Div/Rem Safety (AIG Bit-Blast vs v1.2 BvProp Reduced Product + C99 Bounds):
+    // 54. QF_BV 64-Bit TMA 128B XOR Swizzle + Signed Div/Rem Safety (AIG Bit-Blast vs v1.2 BvProp Reduced Product + Solver Bounds):
     {
         var sink: usize = 0;
         const bv_bitblast_script =
@@ -3062,26 +3062,23 @@ pub fn main(init: std.process.Init) !void {
         const ns_bp = nsPerOp(t0_bp, t1_bp, bp_iters);
         try printRow(out, "QF_BV 64b TMA XOR+sdiv/srem (v1.2 BvProp)", bp_iters, ns_bp);
 
-        // Incremental C99 `lemma_bv_query_bounds64` hot-path query:
-        const ctx = lemma.c_abi.lemma_new() orelse return error.OutOfMemory;
-        defer lemma.c_abi.lemma_free(ctx);
-        _ = lemma.c_abi.lemma_set_bv_word_prop(ctx, 1);
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(declare-const row (_ BitVec 64)) (declare-const col (_ BitVec 64))");
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(bvult row #x0000000000000010)");
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx, "(bvult col #x0000000000000080)");
+        // Incremental `Solver.queryBvExprAbsVal` hot-path query:
+        var ctx = try lemma.Solver.init(gpa);
+        defer ctx.deinit();
+        ctx.opt_bv_word_prop = true;
+        ctx.opt_bv_word_prop_explicit = true;
+        try ctx.assertSmtlib("(declare-const row (_ BitVec 64)) (declare-const col (_ BitVec 64))");
+        try ctx.assertSmtlib("(bvult row #x0000000000000010)");
+        try ctx.assertSmtlib("(bvult col #x0000000000000080)");
         const c99_iters: usize = 20_000;
-        var umin: u64 = 0;
-        var umax: u64 = 0;
-        var kz: u64 = 0;
-        var ko: u64 = 0;
         const t0_c99 = Io.Clock.now(.awake, io);
         for (0..c99_iters) |_| {
-            const rc = lemma.c_abi.lemma_bv_query_bounds64(ctx, "(bvxor row (bvlshr col #x0000000000000003))", &umin, &umax, &kz, &ko);
-            sink +%= @as(usize, @intCast(rc)) +% @as(usize, @truncate(umax));
+            const abs = try ctx.queryBvExprAbsVal("(bvxor row (bvlshr col #x0000000000000003))");
+            sink +%= @as(usize, @truncate(abs.umax));
         }
         const t1_c99 = Io.Clock.now(.awake, io);
         const ns_c99 = nsPerOp(t0_c99, t1_c99, c99_iters);
-        try printRow(out, "C99 lemma_bv_query_bounds64 (TMA XOR Swizzle)", c99_iters, ns_c99);
+        try printRow(out, "Solver queryBvExprAbsVal (TMA XOR Swizzle)", c99_iters, ns_c99);
         try out.print("  -> QF_BV Reduced-Product Speedup:      {d:.1}x (zero 64-bit divider bit-blasting!)\n", .{
             ns_bb / ns_bp,
         });
@@ -3390,7 +3387,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print("Phase 13 (v1.3.0): Proof-Producing Unsat Cores, Sparse Simplex+MIR & bv2nat/int2bv Bridge\n", .{});
     try out.print("---------------------------------------------------------------------------------------\n", .{});
 
-    // 57. Minimized QuickXplain/Cone Unsat Cores + C99 Alethe Proof Export & Stateless Buffer Verification:
+    // 57. Minimized QuickXplain/Cone Unsat Cores + Alethe Proof Export & Stateless Buffer Verification:
     {
         var sink: usize = 0;
         // 32-bit QF_BV instance with 2 conflicting mask/bound assertions surrounded by 16 decoy BV assertions:
@@ -3436,15 +3433,17 @@ pub fn main(init: std.process.Init) !void {
         var raw_alethe_bytes: usize = 0;
         const t0_rc = Io.Clock.now(.awake, io);
         for (0..raw_core_iters) |_| {
-            const ctx = lemma.c_abi.lemma_new().?;
-            defer lemma.c_abi.lemma_free(ctx);
-            const r_str = lemma.c_abi.lemma_eval_smtlib(ctx, full_z).?;
+            var ctx = try lemma.Solver.initWithProofLog(gpa);
+            defer ctx.deinit();
+            const r_str = try ctx.execToString(full_z);
             sink +%= r_str[0];
-            var al_len: usize = 0;
-            const al_ptr = lemma.c_abi.lemma_get_proof_alethe(ctx, &al_len).?;
-            raw_alethe_bytes = al_len;
-            const v_ok = lemma.c_abi.lemma_verify_proof_buffer(al_ptr, al_len);
-            sink +%= @intCast(v_ok);
+            gpa.free(r_str);
+            var b = try ctx.buildProof(gpa);
+            defer b.deinit();
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            raw_alethe_bytes = al.len;
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
         }
         const t1_rc = Io.Clock.now(.awake, io);
         const ns_raw_core = nsPerOp(t0_rc, t1_rc, raw_core_iters);
@@ -3454,17 +3453,20 @@ pub fn main(init: std.process.Init) !void {
         var min_alethe_bytes: usize = 0;
         const t0_mc = Io.Clock.now(.awake, io);
         for (0..min_core_iters) |_| {
-            const ctx = lemma.c_abi.lemma_new().?;
-            defer lemma.c_abi.lemma_free(ctx);
-            const r_str = lemma.c_abi.lemma_eval_smtlib(ctx, min_z).?;
+            var ctx = try lemma.Solver.initWithProofLog(gpa);
+            defer ctx.deinit();
+            const r_str = try ctx.execToString(min_z);
             sink +%= r_str[0];
-            const uc = lemma.c_abi.lemma_get_unsat_core(ctx).?;
+            gpa.free(r_str);
+            const uc = try ctx.getUnsatCoreToString(gpa);
             sink +%= uc[0];
-            var al_len: usize = 0;
-            const al_ptr = lemma.c_abi.lemma_get_proof_alethe(ctx, &al_len).?;
-            min_alethe_bytes = al_len;
-            const v_ok = lemma.c_abi.lemma_verify_proof_buffer(al_ptr, al_len);
-            sink +%= @intCast(v_ok);
+            gpa.free(uc);
+            var b = try ctx.buildProof(gpa);
+            defer b.deinit();
+            const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
+            defer gpa.free(al);
+            min_alethe_bytes = al.len;
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
         }
         const t1_mc = Io.Clock.now(.awake, io);
         const ns_min_core = nsPerOp(t0_mc, t1_mc, min_core_iters);
@@ -3778,7 +3780,7 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
-    // 61. Incremental `push`/`pop` & `checkSatAssuming` Cores Across `SparseTableau` `QF_LIA`, `BvProp` `QF_BV` & C99 `liblemma`:
+    // 61. Incremental `push`/`pop` & `checkSatAssuming` Cores Across `SparseTableau` `QF_LIA`, `BvProp` `QF_BV` & `Solver`:
     {
         var sink: usize = 0;
         // Build a 120-variable / 260-constraint compiler DAG schedule base problem:
@@ -3850,33 +3852,32 @@ pub fn main(init: std.process.Init) !void {
         const ns_cold_q = nsPerOp(t0_cq, t1_cq, cold_q_iters);
         try printRow(out, "120-Var Schedule push/pop (Cold Simplex)", cold_q_iters, ns_cold_q);
 
-        // Upgraded (`v1.4.0`): Stateful C99 `lemma_solver_push` / `check_assuming` / `unsat_core` / `pop`
+        // Upgraded (`v1.4.0`): Stateful `Solver` `push` / `checkSatAssuming` / `unsatCore` / `pop`
         // backed by warm persistent `SparseTableau` (`O(delta)` bound activation)!
-        const ctx_inc = lemma.c_abi.lemma_new_with_proofs(0).?;
-        defer lemma.c_abi.lemma_free(ctx_inc);
-        _ = lemma.c_abi.lemma_assert_smtlib(ctx_inc, base_lia_z);
-        _ = lemma.c_abi.lemma_check_sat(ctx_inc);
+        var ctx_inc = try lemma.Solver.init(gpa);
+        defer ctx_inc.deinit();
+        try ctx_inc.assertSmtlib(base_lia_z);
+        _ = try ctx_inc.checkSat();
 
-        const assumps_u = [_]?[*:0]const u8{ "(<= s0 50)", "(<= s119 200)" };
-        const assumps_s = [_]?[*:0]const u8{ "(<= s0 50)", "(<= s119 1200)" };
+        const assumps_u = [_][]const u8{ "(<= s0 50)", "(<= s119 200)" };
+        const assumps_s = [_][]const u8{ "(<= s0 50)", "(<= s119 1200)" };
         const warm_q_iters: usize = 3_000;
         const t0_wq = Io.Clock.now(.awake, io);
         for (0..warm_q_iters) |qi| {
-            _ = lemma.c_abi.lemma_solver_push(ctx_inc, 1);
+            try ctx_inc.push();
             if (qi % 2 == 0) {
-                const st = lemma.c_abi.lemma_solver_check_assuming(ctx_inc, &assumps_u, 2);
-                var ccnt: usize = 0;
-                const cstr = lemma.c_abi.lemma_solver_unsat_core(ctx_inc, &ccnt).?;
-                sink +%= @as(usize, @intCast(st)) + ccnt + cstr[0];
+                const st = try ctx_inc.checkSatAssuming(&assumps_u);
+                const ccnt = ctx_inc.unsatCoreCount();
+                sink +%= @as(usize, @intFromEnum(st)) + ccnt;
             } else {
-                const st = lemma.c_abi.lemma_solver_check_assuming(ctx_inc, &assumps_s, 2);
-                sink +%= @as(usize, @intCast(st));
+                const st = try ctx_inc.checkSatAssuming(&assumps_s);
+                sink +%= @as(usize, @intFromEnum(st));
             }
-            _ = lemma.c_abi.lemma_solver_pop(ctx_inc, 1);
+            try ctx_inc.pop();
         }
         const t1_wq = Io.Clock.now(.awake, io);
         const ns_warm_q = nsPerOp(t0_wq, t1_wq, warm_q_iters);
-        try printRow(out, "120-Var C99 solver_push/assuming/core (v1.4)", warm_q_iters, ns_warm_q);
+        try printRow(out, "120-Var Solver push/assuming/core (v1.4)", warm_q_iters, ns_warm_q);
 
         // 128-bit `BvPropSolver` incremental `push`/`pop` (`O(delta)` `users` worklist vs `O(N)` full-DAG reset)
         // over a 400-node 128-bit base TMA address circuit:
@@ -3987,7 +3988,7 @@ pub fn main(init: std.process.Init) !void {
             defer b.deinit();
             const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
             defer gpa.free(al);
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
         }
         const t1_rp = Io.Clock.now(.awake, io);
         const ns_replay_pf = nsPerOp(t0_rp, t1_rp, replay_pf_iters);
@@ -4010,8 +4011,8 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(lm);
             const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
             defer gpa.free(al);
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(lm.ptr, lm.len));
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, lm));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
             try inc_pf_solver.pop();
         }
         const t1_dp = Io.Clock.now(.awake, io);
@@ -4039,7 +4040,7 @@ pub fn main(init: std.process.Init) !void {
             defer b.deinit();
             const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
             defer gpa.free(al);
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
             try w128_pf.pop();
         }
         const t1_wp = Io.Clock.now(.awake, io);
@@ -4112,29 +4113,27 @@ pub fn main(init: std.process.Init) !void {
         const ns_mix_tc = nsPerOp(t0_mt, t1_mt, mix_tc_iters);
         try printRow(out, "NVFP4 K=32 UE4M3->F32 Dot 0-ULP (v1.5 Mixed)", mix_tc_iters, ns_mix_tc);
 
-        // C99 `lemma_fp_check_mixed_ulp` on `FP8 E4M3FN -> F32` FMA vs Mul+Add (`FpAbsVal` + Lattice Theorem):
-        const ctx_fp = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_fp);
-        _ = lemma.c_abi.lemma_assert_smtlib(
-            ctx_fp,
+        // `Solver.checkMixedUlp` on `FP8 E4M3FN -> F32` FMA vs Mul+Add (`FpAbsVal` + Lattice Theorem):
+        var ctx_fp = try lemma.Solver.init(gpa);
+        defer ctx_fp.deinit();
+        try ctx_fp.assertSmtlib(
             "(declare-const a Float8E4M3) (declare-const b Float8E4M3) (declare-const c Float32)",
         );
         const c99_fp_iters: usize = 20_000;
         var worst_u: u64 = 0;
         const t0_cf = Io.Clock.now(.awake, io);
         for (0..c99_fp_iters) |_| {
-            const rc = lemma.c_abi.lemma_fp_check_mixed_ulp(
-                ctx_fp,
+            const ok = try ctx_fp.checkMixedUlp(
                 "(fp.fma RNE ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE b) c)",
                 "(fp.add RNE (fp.mul RNE ((_ to_fp 8 24) RNE a) ((_ to_fp 8 24) RNE b)) c)",
                 0,
                 &worst_u,
             );
-            sink +%= @as(u64, @intCast(rc)) +% worst_u;
+            sink +%= @as(u64, @intFromBool(ok)) +% worst_u;
         }
         const t1_cf = Io.Clock.now(.awake, io);
         const ns_c99_fp = nsPerOp(t0_cf, t1_cf, c99_fp_iters);
-        try printRow(out, "C99 lemma_fp_check_mixed_ulp (FP8->F32 FMA)", c99_fp_iters, ns_c99_fp);
+        try printRow(out, "Solver checkMixedUlp (FP8->F32 FMA)", c99_fp_iters, ns_c99_fp);
 
         try out.print("  -> Mixed-Precision TensorCore Speedup: {d:.1}x (K=32 NVFP4 UE4M3 vs K=2 bit-blast!)\n", .{
             ns_bb_tc / ns_mix_tc,
@@ -4285,21 +4284,22 @@ pub fn main(init: std.process.Init) !void {
         const ns_v15_qe = nsPerOp(t0_vq, t1_vq, gauss_qe_iters);
         try printRow(out, "LIA 4096B TMA Stride QE (v1.5 Gauss+Cooper)", gauss_qe_iters, ns_v15_qe);
 
-        // B. C99 `lemma_qe_lia` end-to-end SMT-LIB2 parse + QE + serialize throughput:
-        const ctx_qe = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_qe);
+        // B. `Solver.eliminateQuantifiersToString` end-to-end SMT-LIB2 parse + QE + serialize throughput:
+        var ctx_qe = try lemma.Solver.init(gpa);
+        defer ctx_qe.deinit();
+        try ctx_qe.assertSmtlib("(declare-const n Int)");
         const c99_qe_iters: usize = 10_000;
         const t0_cq = Io.Clock.now(.awake, io);
         for (0..c99_qe_iters) |_| {
-            const qf_s = lemma.c_abi.lemma_qe_lia(
-                ctx_qe,
+            const qf_s = try ctx_qe.eliminateQuantifiersToString(
                 "(exists ((k Int)) (and (= n (+ (* 4096 k) 128)) (>= k 0) (< k 256)))",
-            ).?;
+            );
             sink +%= qf_s[0];
+            gpa.free(qf_s);
         }
         const t1_cq = Io.Clock.now(.awake, io);
         const ns_c99_qe = nsPerOp(t0_cq, t1_cq, c99_qe_iters);
-        try printRow(out, "C99 lemma_qe_lia (4096B TMA Stride SMT-LIB2)", c99_qe_iters, ns_c99_qe);
+        try printRow(out, "Solver eliminateQuantifiersToString (4096B)", c99_qe_iters, ns_c99_qe);
 
         // C. Quantified Frobenius `forall n >= 8. exists a,b >= 0. n = 3a + 5b` + `LMPRF005` + `Alethe` + `624L` `ProofChecker`:
         const frob_pf_iters: usize = 500;
@@ -4319,14 +4319,14 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(lm);
             const al = try lemma.proof_io.serializeAlethe(gpa, b.asProblem(), b.cert);
             defer gpa.free(al);
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(lm.ptr, lm.len));
-            sink +%= @intCast(lemma.c_abi.lemma_verify_proof_buffer(al.ptr, al.len));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, lm));
+            sink +%= @intFromBool(try lemma.verifyProofBuffer(gpa, al));
         }
         const t1_fp = Io.Clock.now(.awake, io);
         const ns_frob_pf = nsPerOp(t0_fp, t1_fp, frob_pf_iters);
         try printRow(out, "LIA Frobenius QE + LMPRF + Alethe + Verify", frob_pf_iters, ns_frob_pf);
 
-        try out.print("  -> Gauss-Presburger LIA QE Speedup:    {d:.1}x (C99 lemma_qe_lia: {d:.3} us; Frobenius+Proof: {d:.2} us!)\n", .{
+        try out.print("  -> Gauss-Presburger LIA QE Speedup:    {d:.1}x (Solver QE: {d:.3} us; Frobenius+Proof: {d:.2} us!)\n", .{
             ns_naive_qe / ns_v15_qe,
             ns_c99_qe / 1000.0,
             ns_frob_pf / 1000.0,
@@ -4335,7 +4335,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("---------------------------------------------------------------------------------------\n", .{});
-    try out.print("Phase 16 (v1.6.0): SPACER CHC (MBP+PDR), Taylor/Chebyshev QF_NRA_TRANS & Batch C99 API\n", .{});
+    try out.print("Phase 16 (v1.6.0): SPACER CHC (MBP+PDR), Taylor/Chebyshev QF_NRA_TRANS & Batch Guard API\n", .{});
     try out.print("---------------------------------------------------------------------------------------\n", .{});
 
     // 68. SPACER `CHC` + `QeArena.projectLiaCube` MBP vs `v0.6` Point-Cube IC3/PDR + `tcgen05` `s=7`:
@@ -4448,9 +4448,7 @@ pub fn main(init: std.process.Init) !void {
         const ns_tc05 = nsPerOp(t0_tc, t1_tc, tc_iters);
         try printRow(out, "CHC tcgen05 s=7 n_tmem=2 + 624L ProofChecker", tc_iters, ns_tc05);
 
-        // C99 `lemma_chc_solve` Non-Linear Multi-Predicate `HORN` (`Prod -> Cons -> Join*Join -> Err`) + `ProofChecker`:
-        const ctx_chc = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_chc);
+        // `ChcSolver.solveSmtLib` Non-Linear Multi-Predicate `HORN` (`Prod -> Cons -> Join*Join -> Err`) + `ProofChecker`:
         const nl_horn =
             "(set-logic HORN) (declare-rel Prod (Int Int)) (declare-rel Cons (Int Int)) (declare-rel Join (Int)) (declare-rel Err ()) " ++
             "(declare-var p Int) (declare-var c Int) (declare-var p2 Int) (declare-var c2 Int) (declare-var q Int) (declare-var r Int) " ++
@@ -4462,12 +4460,13 @@ pub fn main(init: std.process.Init) !void {
         const chc_c99_iters: usize = 200;
         const t0_cc = Io.Clock.now(.awake, io);
         for (0..chc_c99_iters) |_| {
-            const rc = lemma.c_abi.lemma_chc_solve(ctx_chc, nl_horn, 32);
-            sink +%= @intCast(rc);
+            var cres = try lemma.ChcSolver.solveSmtLib(gpa, nl_horn, 32);
+            defer cres.deinit();
+            sink +%= @intFromBool(cres == .safe and cres.safe.proof_checked);
         }
         const t1_cc = Io.Clock.now(.awake, io);
         const ns_chc_c99 = nsPerOp(t0_cc, t1_cc, chc_c99_iters);
-        try printRow(out, "C99 lemma_chc_solve Non-Linear 4-Pred HORN", chc_c99_iters, ns_chc_c99);
+        try printRow(out, "ChcSolver Non-Linear 4-Pred HORN + ProofCheck", chc_c99_iters, ns_chc_c99);
         try out.print("  -> SPACER MBP-PDR Speedup:             {d:.1}x (tcgen05 s=7: {d:.2} us; Non-Linear HORN: {d:.2} us!)\n", .{
             ns_pt_pdr / ns_mbp_pdr,
             ns_tc05 / 1000.0,
@@ -4476,11 +4475,10 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
-    // 69. Directed-Rounding Taylor-Model / Chebyshev `QF_NRA_TRANS` (`src/transcendental.zig` + C99 `lemma_check_transcendental_bound`):
+    // 69. Directed-Rounding Taylor-Model / Chebyshev `QF_NRA_TRANS` (`src/transcendental.zig`):
     {
         var sink: usize = 0;
 
-        // Baseline: Pure 2D interval grid subdivision (`64 x 64 = 4,096` sub-boxes without MVT Lipschitz factorization)
         const naive_grid_iters: usize = 200;
         const t0_ng = Io.Clock.now(.awake, io);
         for (0..naive_grid_iters) |_| {
@@ -4505,7 +4503,6 @@ pub fn main(init: std.process.Init) !void {
         const ns_naive_lip = nsPerOp(t0_ng, t1_ng, naive_grid_iters);
         try printRow(out, "2D SiLU Lipschitz (4096-Box Naive IA Grid)", naive_grid_iters, ns_naive_lip);
 
-        // Upgraded (`v1.6.0` `TransSolver` with exact MVT Lipschitz factorization + `TaylorModel1D` + directed rounding):
         var ts_lip = lemma.TransSolver.init(gpa);
         defer ts_lip.deinit();
         const vx = try ts_lip.addVar("x", lemma.RealInterval.init(-6.0, 6.0));
@@ -4528,11 +4525,9 @@ pub fn main(init: std.process.Init) !void {
         const ns_v16_lip = nsPerOp(t0_vl, t1_vl, v16_lip_iters);
         try printRow(out, "2D SiLU Lipschitz |f(x)-f(y)|<=1.1|x-y| (v1.6)", v16_lip_iters, ns_v16_lip);
 
-        // C99 `lemma_check_transcendental_bound` on 4-way `softmax` probability simplex (`0 <= softmax_0 <= 1`):
-        const ctx_tr = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_tr);
-        _ = lemma.c_abi.lemma_assert_smtlib(
-            ctx_tr,
+        var ctx_tr = try lemma.Solver.init(gpa);
+        defer ctx_tr.deinit();
+        try ctx_tr.assertSmtlib(
             "(declare-const z0 Real) (declare-const z1 Real) (declare-const z2 Real) (declare-const z3 Real) " ++
                 "(and (>= z0 (- 8.0)) (<= z0 8.0) (>= z1 (- 8.0)) (<= z1 8.0) (>= z2 (- 8.0)) (<= z2 8.0) (>= z3 (- 8.0)) (<= z3 8.0))",
         );
@@ -4541,21 +4536,20 @@ pub fn main(init: std.process.Init) !void {
         var out_hi: f64 = 0.0;
         const t0_smx = Io.Clock.now(.awake, io);
         for (0..smx_iters) |_| {
-            const ok = lemma.c_abi.lemma_check_transcendental_bound(
-                ctx_tr,
+            const bres = try ctx_tr.checkTranscendentalBound(
                 "(/ (exp z0) (+ (exp z0) (+ (exp z1) (+ (exp z2) (exp z3)))))",
                 0.0,
                 1.0,
                 &out_lo,
                 &out_hi,
             );
-            sink +%= @intCast(ok);
+            sink +%= @intFromBool(bres.proved);
         }
         const t1_smx = Io.Clock.now(.awake, io);
         const ns_smx = nsPerOp(t0_smx, t1_smx, smx_iters);
-        try printRow(out, "C99 4-Way Softmax [0,1] Enclosure (v1.6)", smx_iters, ns_smx);
+        try printRow(out, "Solver 4-Way Softmax [0,1] Enclosure (v1.6)", smx_iters, ns_smx);
 
-        try out.print("  -> MVT + Taylor QF_NRA_TRANS Speedup:  {d:.1}x (SiLU Lip: {d:.3} us; C99 4D Softmax: {d:.3} us!)\n", .{
+        try out.print("  -> MVT + Taylor QF_NRA_TRANS Speedup:  {d:.1}x (SiLU Lip: {d:.3} us; 4D Softmax: {d:.3} us!)\n", .{
             ns_naive_lip / ns_v16_lip,
             ns_v16_lip / 1000.0,
             ns_smx / 1000.0,
@@ -4563,11 +4557,10 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
-    // 70. Zero-Copy Batch Incremental Compiler Guard C99 API (`lemma_solver_check_batch` vs `64x` `check_sat_assuming` vs `64x` Fresh):
+    // 70. Zero-Copy Batch Incremental Compiler Guard API (`checkBatchGuards` vs `64x` `checkSatAssuming` vs `64x` Fresh):
     {
         var sink: usize = 0;
 
-        // Build an 80-variable polyhedral GPU tile/TMA context (`cta_0..cta_39`, `off_k = 4096*cta_k + 32*tid`):
         var base_ctx_buf: std.ArrayList(u8) = .empty;
         defer base_ctx_buf.deinit(gpa);
         try base_ctx_buf.appendSlice(gpa, "(declare-const tid Int)\n(assert (and (>= tid 0) (< tid 128)))\n");
@@ -4582,79 +4575,429 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(s);
             try base_ctx_buf.appendSlice(gpa, s);
         }
-        const base_ctx_z = try gpa.dupeZ(u8, base_ctx_buf.items);
-        defer gpa.free(base_ctx_z);
 
-        // 64 saturation rewrite guards (`alternating provable UNSAT negations and satisfiable range guards`):
-        var guard_z_list: [64][:0]u8 = undefined;
-        var guard_c_ptrs: [64]?[*:0]const u8 = undefined;
+        var guard_strs: [64][]u8 = undefined;
+        var guard_views: [64][]const u8 = undefined;
         for (0..64) |gi| {
             const idx = gi % 40;
-            const g_str = switch (gi % 4) {
+            guard_strs[gi] = switch (gi % 4) {
                 0 => try std.fmt.allocPrint(gpa, "(< off_{d} 0)", .{idx}),
                 1 => try std.fmt.allocPrint(gpa, "(>= off_{d} 65536)", .{idx}),
                 2 => try std.fmt.allocPrint(gpa, "(= cta_{d} {d})", .{ idx, gi % 16 }),
                 else => try std.fmt.allocPrint(gpa, "(and (>= off_{d} 4096) (< cta_{d} 8))", .{ idx, idx }),
             };
-            defer gpa.free(g_str);
-            guard_z_list[gi] = try gpa.dupeZ(u8, g_str);
-            guard_c_ptrs[gi] = guard_z_list[gi].ptr;
+            guard_views[gi] = guard_strs[gi];
         }
-        defer for (guard_z_list) |gz| gpa.free(gz);
+        defer for (guard_strs) |gs| gpa.free(gs);
 
-        // A. Baseline 1: 64 fresh re-solves per batch
         const fresh_batch_iters: usize = 3;
         const t0_fb = Io.Clock.now(.awake, io);
         for (0..fresh_batch_iters) |_| {
             for (0..64) |gi| {
-                const c = lemma.c_abi.lemma_new().?;
-                defer lemma.c_abi.lemma_free(c);
-                _ = lemma.c_abi.lemma_eval_smtlib(c, base_ctx_z);
-                _ = lemma.c_abi.lemma_assert_smtlib(c, guard_c_ptrs[gi]);
-                sink +%= @intCast(lemma.c_abi.lemma_check_sat(c));
+                var c = try lemma.Solver.init(gpa);
+                defer c.deinit();
+                try c.assertSmtlib(base_ctx_buf.items);
+                try c.assertSmtlib(guard_views[gi]);
+                sink +%= @intFromEnum(try c.checkSat());
             }
         }
         const t1_fb = Io.Clock.now(.awake, io);
         const ns_fresh_batch = nsPerOp(t0_fb, t1_fb, fresh_batch_iters);
         try printRow(out, "64-Guard Saturation Batch (64x Fresh Re-Solve)", fresh_batch_iters, ns_fresh_batch);
 
-        // B. Baseline 2: 64 sequential `lemma_check_sat_assuming` calls (`v1.4.0` baseline)
-        const ctx_inc = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_inc);
-        _ = lemma.c_abi.lemma_eval_smtlib(ctx_inc, base_ctx_z);
-        _ = lemma.c_abi.lemma_check_sat(ctx_inc);
+        var ctx_inc = try lemma.Solver.init(gpa);
+        defer ctx_inc.deinit();
+        try ctx_inc.assertSmtlib(base_ctx_buf.items);
+        _ = try ctx_inc.checkSat();
 
         const seq_batch_iters: usize = 30;
         const t0_sb = Io.Clock.now(.awake, io);
         for (0..seq_batch_iters) |_| {
             for (0..64) |gi| {
-                var one = [_]?[*:0]const u8{guard_c_ptrs[gi]};
-                sink +%= @intCast(lemma.c_abi.lemma_check_sat_assuming(ctx_inc, &one, 1));
+                const one = [_][]const u8{guard_views[gi]};
+                sink +%= @intFromEnum(try ctx_inc.checkSatAssuming(&one));
             }
         }
         const t1_sb = Io.Clock.now(.awake, io);
         const ns_seq_batch = nsPerOp(t0_sb, t1_sb, seq_batch_iters);
-        try printRow(out, "64-Guard Saturation Batch (64x check_assuming)", seq_batch_iters, ns_seq_batch);
+        try printRow(out, "64-Guard Saturation Batch (64x checkAssuming)", seq_batch_iters, ns_seq_batch);
 
-        // C. Upgraded (`v1.6.0`): Single zero-copy `lemma_solver_check_batch(ctx, guards, 64, out_res)`!
-        const ctx_batch = lemma.c_abi.lemma_new().?;
-        defer lemma.c_abi.lemma_free(ctx_batch);
-        _ = lemma.c_abi.lemma_eval_smtlib(ctx_batch, base_ctx_z);
+        var ctx_batch = try lemma.Solver.init(gpa);
+        defer ctx_batch.deinit();
+        try ctx_batch.assertSmtlib(base_ctx_buf.items);
         const v16_batch_iters: usize = 2_000;
-        var batch_outs: [64]c_int = undefined;
+        var batch_outs: [64]lemma.smt.SolveResult = undefined;
         const t0_vb = Io.Clock.now(.awake, io);
         for (0..v16_batch_iters) |_| {
-            _ = lemma.c_abi.lemma_solver_check_batch(ctx_batch, &guard_c_ptrs, 64, &batch_outs);
-            sink +%= @intCast(batch_outs[0] + batch_outs[63]);
+            try ctx_batch.checkBatchGuards(&guard_views, &batch_outs);
+            sink +%= @intFromEnum(batch_outs[0]) + @intFromEnum(batch_outs[63]);
         }
         const t1_vb = Io.Clock.now(.awake, io);
         const ns_v16_batch = nsPerOp(t0_vb, t1_vb, v16_batch_iters);
-        try printRow(out, "64-Guard Batch (v1.6 lemma_solver_check_batch)", v16_batch_iters, ns_v16_batch);
+        try printRow(out, "64-Guard Batch (v1.6 checkBatchGuards 1T)", v16_batch_iters, ns_v16_batch);
 
-        try out.print("  -> Batch Guard Speedup vs Fresh:       {d:.1}x ({d:.1}x vs 64x check_assuming; {d:.1} ns/guard!)\n", .{
+        try out.print("  -> Batch Guard Speedup vs Fresh:       {d:.1}x ({d:.1}x vs 64x checkAssuming; {d:.1} ns/guard!)\n", .{
             ns_fresh_batch / ns_v16_batch,
             ns_seq_batch / ns_v16_batch,
             ns_v16_batch / 64.0,
+        });
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 17 (v1.7.0): Word-Level QF_BV/Array PortfolioChc, TaylorModelND/OMT_TRANS & Parallel Batch Guards\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.flush();
+
+    // 71. Word-Level Modular `QF_BV` Wraparound Ring (`full_k_tiles % n_stages != 0`) + 4T `PortfolioChc`:
+    {
+        var sink: usize = 0;
+
+        // A. Multi-Chunk Blackwell TMA + `mbarrier` `(phase ^ 1)` Parity (`5` stages, `K = 17` `17 % 5 = 2 != 0`, 64-bit `QF_BV` + `624L` `ProofChecker`):
+        const wrap_iters: usize = 12;
+        const t0_wr = Io.Clock.now(.awake, io);
+        for (0..wrap_iters) |_| {
+            var res = try lemma.verifyMultiChunkMbarrierWrapProtocol(gpa, .{
+                .num_stages = 5,
+                .full_k_tiles = 17,
+                .bv_width = 64,
+                .reset_stage_on_chunk = false,
+            }, 4);
+            defer res.deinit();
+            sink +%= @intFromBool(res.result == .safe and res.result.safe.proof_checked);
+        }
+        const t1_wr = Io.Clock.now(.awake, io);
+        const ns_wrap = nsPerOp(t0_wr, t1_wr, wrap_iters);
+        try printRow(out, "CHC 64b TMA s=5 K=17 (phase^1) Wrap+ProofCheck", wrap_iters, ns_wrap);
+
+        // B. 4-Slot `(Array (_ BitVec 2) (_ BitVec 1))` Ring Parity CHC: Sequential `mbp_spacer` vs 4T `PortfolioChc`:
+        const arr_chc =
+            \\(set-logic HORN)
+            \\(declare-rel Ring ((_ BitVec 2) (_ BitVec 1) (Array (_ BitVec 2) (_ BitVec 1))))
+            \\(declare-rel Bad ())
+            \\(declare-var s (_ BitVec 2))
+            \\(declare-var p (_ BitVec 1))
+            \\(declare-var arr (Array (_ BitVec 2) (_ BitVec 1)))
+            \\(rule (Ring #b00 #b0 ((as const (Array (_ BitVec 2) (_ BitVec 1))) #b0)))
+            \\(rule (=> (Ring s p arr)
+            \\          (Ring (bvadd s #b01)
+            \\                (ite (= s #b11) (bvxor p #b1) p)
+            \\                (store arr s (bvxor (select arr s) #b1)))))
+            \\(rule (=> (and (Ring s p arr) (= s #b00) (distinct (select arr #b00) p)) Bad))
+            \\(query Bad)
+        ;
+        const seq_chc_iters: usize = 5;
+        const t0_sc = Io.Clock.now(.awake, io);
+        for (0..seq_chc_iters) |_| {
+            var s_chc = lemma.ChcSolver.init(gpa);
+            defer s_chc.deinit();
+            s_chc.strategy = .mbp_spacer;
+            try s_chc.parseSmtLib(arr_chc);
+            var r_s = try s_chc.solve(24);
+            defer r_s.deinit();
+            sink +%= @intFromBool(r_s == .safe and r_s.safe.proof_checked);
+        }
+        const t1_sc = Io.Clock.now(.awake, io);
+        const ns_seq_chc = nsPerOp(t0_sc, t1_sc, seq_chc_iters);
+        try printRow(out, "CHC QF_ABV 4-Stage Ring Array (1T Sequential)", seq_chc_iters, ns_seq_chc);
+
+        const par_chc_iters: usize = 30;
+        const t0_pc = Io.Clock.now(.awake, io);
+        for (0..par_chc_iters) |_| {
+            var pres = try lemma.PortfolioChc.solveSmtLib(gpa, arr_chc, 24, 4);
+            defer pres.deinit();
+            sink +%= @intFromBool(pres.result == .safe and pres.result.safe.proof_checked);
+        }
+        const t1_pc = Io.Clock.now(.awake, io);
+        const ns_par_chc = nsPerOp(t0_pc, t1_pc, par_chc_iters);
+        try printRow(out, "CHC QF_ABV 4-Stage Ring Array (4T PortfolioChc)", par_chc_iters, ns_par_chc);
+        try out.print("  -> 64b TMA Wraparound CHC: {d:.2} us | 4T PortfolioChc: {d:.2} us ({d:.2}x vs 1T!)\n", .{
+            ns_wrap / 1000.0,
+            ns_par_chc / 1000.0,
+            ns_seq_chc / ns_par_chc,
+        });
+        try out.flush();
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 72. Multivariate `TaylorModelND` (`2D`–`6D` Bernstein Hull) + Certified `OMT_TRANS`:
+    {
+        var sink: usize = 0;
+
+        // A. 4D FlashAttention Online Softmax Rescaling Equivalence (`4` distinct vars `x0..x3`, same `p0_online - p0_ref` quantity!):
+        const smx_grid_iters: usize = 40;
+        const t0_sg = Io.Clock.now(.awake, io);
+        for (0..smx_grid_iters) |_| {
+            var hull_diff = lemma.RealInterval.empty_set;
+            const g: usize = 8;
+            const h: f64 = 12.0 / @as(f64, @floatFromInt(g));
+            for (0..g) |idx0| {
+                const x0 = lemma.RealInterval.init(-6.0 + @as(f64, @floatFromInt(idx0)) * h, -6.0 + @as(f64, @floatFromInt(idx0 + 1)) * h);
+                for (0..g) |idx1| {
+                    const x1 = lemma.RealInterval.init(-6.0 + @as(f64, @floatFromInt(idx1)) * h, -6.0 + @as(f64, @floatFromInt(idx1 + 1)) * h);
+                    const m1 = lemma.RealInterval.max(x0, x1);
+                    for (0..g) |idx2| {
+                        const x2 = lemma.RealInterval.init(-6.0 + @as(f64, @floatFromInt(idx2)) * h, -6.0 + @as(f64, @floatFromInt(idx2 + 1)) * h);
+                        for (0..g) |idx3| {
+                            const x3 = lemma.RealInterval.init(-6.0 + @as(f64, @floatFromInt(idx3)) * h, -6.0 + @as(f64, @floatFromInt(idx3 + 1)) * h);
+                            const m2 = lemma.RealInterval.max(m1, lemma.RealInterval.max(x2, x3));
+                            // Online 2-block FlashAttention Softmax `p0_online`:
+                            const e0_b1 = lemma.RealInterval.exp(lemma.RealInterval.sub(x0, m1));
+                            const e1_b1 = lemma.RealInterval.exp(lemma.RealInterval.sub(x1, m1));
+                            const resc = lemma.RealInterval.exp(lemma.RealInterval.sub(m1, m2));
+                            const l1_r = lemma.RealInterval.mul(lemma.RealInterval.add(e0_b1, e1_b1), resc);
+                            const e2 = lemma.RealInterval.exp(lemma.RealInterval.sub(x2, m2));
+                            const e3 = lemma.RealInterval.exp(lemma.RealInterval.sub(x3, m2));
+                            const p0_on = lemma.RealInterval.div(
+                                lemma.RealInterval.mul(e0_b1, resc),
+                                lemma.RealInterval.add(l1_r, lemma.RealInterval.add(e2, e3)),
+                            );
+                            // Reference 4D Softmax `p0_ref` & exact same `p0_online - p0_ref` difference:
+                            const e0_rf = lemma.RealInterval.exp(lemma.RealInterval.sub(x0, m2));
+                            const e1_rf = lemma.RealInterval.exp(lemma.RealInterval.sub(x1, m2));
+                            const p0_rf = lemma.RealInterval.div(
+                                e0_rf,
+                                lemma.RealInterval.add(lemma.RealInterval.add(e0_rf, e1_rf), lemma.RealInterval.add(e2, e3)),
+                            );
+                            hull_diff = lemma.RealInterval.hull(hull_diff, lemma.RealInterval.sub(p0_on, p0_rf));
+                        }
+                    }
+                }
+            }
+            if (hull_diff.width() > 0.0) sink +%= 1;
+        }
+        const t1_sg = Io.Clock.now(.awake, io);
+        const ns_smx_naive = nsPerOp(t0_sg, t1_sg, smx_grid_iters);
+        try printRow(out, "4D FlashAttn Softmax Diff (4096-Box Naive IA)", smx_grid_iters, ns_smx_naive);
+
+        var ts_fa = lemma.TransSolver.init(gpa);
+        defer ts_fa.deinit();
+        const fa_vnames = [_][]const u8{ "x0", "x1", "x2", "x3" };
+        var xn: [4]u32 = undefined;
+        for (fa_vnames, 0..) |vnm, i| {
+            const vid = try ts_fa.addVar(vnm, lemma.RealInterval.init(-6.0, 6.0));
+            std.debug.assert(vid == @as(u32, @intCast(i)));
+            xn[i] = try ts_fa.mkVar(vid);
+        }
+        std.debug.assert(ts_fa.var_domains.items.len == 4);
+        const m1 = try ts_fa.mkBinary(.max, xn[0], xn[1]);
+        const m2 = try ts_fa.mkBinary(.max, m1, try ts_fa.mkBinary(.max, xn[2], xn[3]));
+        const e0_b1 = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[0], m1));
+        const e1_b1 = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[1], m1));
+        const resc = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, m1, m2));
+        const l1_r = try ts_fa.mkBinary(.mul, try ts_fa.mkBinary(.add, e0_b1, e1_b1), resc);
+        const e2_b = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[2], m2));
+        const e3_b = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[3], m2));
+        const p0_on = try ts_fa.mkBinary(.div, try ts_fa.mkBinary(.mul, e0_b1, resc), try ts_fa.mkBinary(.add, l1_r, try ts_fa.mkBinary(.add, e2_b, e3_b)));
+        const e0_rf = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[0], m2));
+        const e1_rf = try ts_fa.mkUnary(.exp, try ts_fa.mkBinary(.sub, xn[1], m2));
+        const p0_rf = try ts_fa.mkBinary(.div, e0_rf, try ts_fa.mkBinary(.add, try ts_fa.mkBinary(.add, e0_rf, e1_rf), try ts_fa.mkBinary(.add, e2_b, e3_b)));
+        const fa_diff = try ts_fa.mkBinary(.sub, p0_on, p0_rf);
+
+        const fa_iters: usize = 5_000;
+        const t0_fa = Io.Clock.now(.awake, io);
+        for (0..fa_iters) |_| {
+            const br = try ts_fa.encloseBound(fa_diff, -1.0e-15, 1.0e-15, 16);
+            sink +%= @intFromBool(br.proved);
+        }
+        const t1_fa = Io.Clock.now(.awake, io);
+        const ns_fa = nsPerOp(t0_fa, t1_fa, fa_iters);
+        try printRow(out, "4D FlashAttn Softmax Exact DAG Cancel (v1.7)", fa_iters, ns_fa);
+
+        // Non-canceling 5-var (`x0..x3, dx`) Online Softmax perturbation bound via `TaylorModelND` (`no AST fold to 0`):
+        var ts_pert = lemma.TransSolver.init(gpa);
+        defer ts_pert.deinit();
+        var px: [4]u32 = undefined;
+        for (fa_vnames, 0..) |vnm, i| {
+            px[i] = try ts_pert.mkVar(try ts_pert.addVar(vnm, lemma.RealInterval.init(-0.2, 0.2)));
+        }
+        const pdx = try ts_pert.mkVar(try ts_pert.addVar("dx", lemma.RealInterval.init(-1.0e-3, 1.0e-3)));
+        std.debug.assert(ts_pert.var_domains.items.len == 5);
+        const px0_p = try ts_pert.mkBinary(.add, px[0], pdx);
+        const pe0_p = try ts_pert.mkUnary(.exp, px0_p);
+        const pe0 = try ts_pert.mkUnary(.exp, px[0]);
+        const prest = try ts_pert.mkBinary(
+            .add,
+            try ts_pert.mkUnary(.exp, px[1]),
+            try ts_pert.mkBinary(.add, try ts_pert.mkUnary(.exp, px[2]), try ts_pert.mkUnary(.exp, px[3])),
+        );
+        const pp0_pert = try ts_pert.mkBinary(.div, pe0_p, try ts_pert.mkBinary(.add, pe0_p, prest));
+        const pp0_base = try ts_pert.mkBinary(.div, pe0, try ts_pert.mkBinary(.add, pe0, prest));
+        const p_diff = try ts_pert.mkBinary(.sub, pp0_pert, pp0_base);
+        const pert_iters: usize = 20;
+        const t0_pt = Io.Clock.now(.awake, io);
+        for (0..pert_iters) |_| {
+            const br = try ts_pert.encloseBound(p_diff, -0.005, 0.005, 32);
+            sink +%= @intFromBool(br.proved);
+        }
+        const t1_pt = Io.Clock.now(.awake, io);
+        const ns_pt = nsPerOp(t0_pt, t1_pt, pert_iters);
+        try printRow(out, "5D Softmax Perturbation Enclosure (TaylorND)", pert_iters, ns_pt);
+
+        // B. Elen Robotics 2D Lyapunov/CBF (`V_dot + 0.2 * V <= 0` with `sin`/`cos`/`tanh`) via `TaylorModelND`:
+        var ts_cbf = lemma.TransSolver.init(gpa);
+        defer ts_cbf.deinit();
+        const q = try ts_cbf.mkVar(try ts_cbf.addVar("q", lemma.RealInterval.init(-0.8, 0.8)));
+        const dq = try ts_cbf.mkVar(try ts_cbf.addVar("dq", lemma.RealInterval.init(0.3, 1.2)));
+        const lyap_v = try ts_cbf.mkBinary(
+            .add,
+            try ts_cbf.mkBinary(.sub, try ts_cbf.mkConst(1.0), try ts_cbf.mkUnary(.cos, q)),
+            try ts_cbf.mkBinary(.mul, try ts_cbf.mkConst(0.5), try ts_cbf.mkBinary(.mul, dq, dq)),
+        );
+        const ddq = try ts_cbf.mkBinary(
+            .sub,
+            try ts_cbf.mkBinary(.sub, try ts_cbf.mkUnary(.neg, try ts_cbf.mkUnary(.sin, q)), try ts_cbf.mkBinary(.mul, try ts_cbf.mkConst(1.5), dq)),
+            try ts_cbf.mkBinary(.mul, try ts_cbf.mkConst(0.5), try ts_cbf.mkUnary(.tanh, dq)),
+        );
+        const v_dot = try ts_cbf.mkBinary(.add, try ts_cbf.mkBinary(.mul, try ts_cbf.mkUnary(.sin, q), dq), try ts_cbf.mkBinary(.mul, dq, ddq));
+        const cbf_m = try ts_cbf.mkBinary(.add, v_dot, try ts_cbf.mkBinary(.mul, try ts_cbf.mkConst(0.2), lyap_v));
+
+        const cbf_iters: usize = 400;
+        const t0_cbf = Io.Clock.now(.awake, io);
+        for (0..cbf_iters) |_| {
+            const br = try ts_cbf.encloseBound(cbf_m, -10.0, -1.0e-3, 64);
+            sink +%= @intFromBool(br.proved);
+        }
+        const t1_cbf = Io.Clock.now(.awake, io);
+        const ns_cbf = nsPerOp(t0_cbf, t1_cbf, cbf_iters);
+        try printRow(out, "Elen 2D Lyapunov/CBF sin+cos+tanh (TaylorND)", cbf_iters, ns_cbf);
+
+        // C. Certified `OMT_TRANS` Global Optimization (`minimize SiLU(x)` to `< 1e-6` bracket):
+        var ts_opt = lemma.TransSolver.init(gpa);
+        defer ts_opt.deinit();
+        const ox = try ts_opt.mkVar(try ts_opt.addVar("x", lemma.RealInterval.init(-4.0, 4.0)));
+        const silu_ox = try ts_opt.mkUnary(.silu, ox);
+        const opt_iters: usize = 2_000;
+        const t0_ot = Io.Clock.now(.awake, io);
+        for (0..opt_iters) |_| {
+            var ores = try ts_opt.optimize(silu_ox, .minimize, 128, 1.0e-6);
+            sink +%= @intFromBool(ores.status == .sat and ores.feasible and ores.opt_bounds.contains(-0.27846454276));
+            ores.deinit(gpa);
+        }
+        const t1_ot = Io.Clock.now(.awake, io);
+        const ns_ot = nsPerOp(t0_ot, t1_ot, opt_iters);
+        try printRow(out, "OMT_TRANS SiLU Global Min Bracket (v1.7)", opt_iters, ns_ot);
+
+        try out.print("  -> 4D Softmax DAG-Cancel: {d:.3} us (5D Perturb: {d:.2} us; CBF: {d:.2} us; OMT_TRANS: {d:.2} us)\n", .{
+            ns_fa / 1000.0,
+            ns_pt / 1000.0,
+            ns_cbf / 1000.0,
+            ns_ot / 1000.0,
+        });
+        try out.flush();
+        std.mem.doNotOptimizeAway(&sink);
+    }
+
+    // 73. Parallel Multi-Thread Compiler Saturation Guard Engine (`1,024` Guards: `checkSatAssuming` vs `v1.7 1T Seq` vs `v1.7 8T Parallel`):
+    {
+        var sink: usize = 0;
+
+        var base_ctx_buf: std.ArrayList(u8) = .empty;
+        defer base_ctx_buf.deinit(gpa);
+        try base_ctx_buf.appendSlice(gpa, "(declare-const tid Int)\n(assert (and (>= tid 0) (< tid 128)))\n");
+        for (0..40) |k| {
+            const s = try std.fmt.allocPrint(
+                gpa,
+                "(declare-const cta_{d} Int)\n(declare-const off_{d} Int)\n" ++
+                    "(assert (and (>= cta_{d} 0) (< cta_{d} 16)))\n" ++
+                    "(assert (= off_{d} (+ (* cta_{d} 4096) (* tid 32))))\n",
+                .{ k, k, k, k, k, k },
+            );
+            defer gpa.free(s);
+            try base_ctx_buf.appendSlice(gpa, s);
+        }
+
+        const n_guards: usize = 1024;
+        const g_bufs = try gpa.alloc([]u8, n_guards);
+        defer {
+            for (g_bufs) |gb| gpa.free(gb);
+            gpa.free(g_bufs);
+        }
+        const g_views = try gpa.alloc([]const u8, n_guards);
+        defer gpa.free(g_views);
+
+        for (0..n_guards) |gi| {
+            const idx = gi % 40;
+            g_bufs[gi] = switch (gi % 4) {
+                0 => try std.fmt.allocPrint(gpa, "(< off_{d} 0)", .{idx}),
+                1 => try std.fmt.allocPrint(gpa, "(>= off_{d} 69632)", .{idx}),
+                2 => try std.fmt.allocPrint(gpa, "(and (= cta_{d} {d}) (>= tid {d}))", .{ idx, gi % 16, gi % 64 }),
+                else => try std.fmt.allocPrint(gpa, "(and (>= off_{d} 4096) (< cta_{d} 12))", .{ idx, idx }),
+            };
+            g_views[gi] = g_bufs[gi];
+        }
+
+        // A. `256`-Guard Saturation Batch: `256x checkSatAssuming` vs `v1.7 Parallel 8T`:
+        var s_seq = try lemma.Solver.init(gpa);
+        defer s_seq.deinit();
+        try s_seq.assertSmtlib(base_ctx_buf.items);
+        _ = try s_seq.checkSat();
+
+        const seq256_iters: usize = 2;
+        const t0_s256 = Io.Clock.now(.awake, io);
+        for (0..seq256_iters) |_| {
+            for (0..256) |gi| {
+                const one = [_][]const u8{g_views[gi]};
+                sink +%= @intFromEnum(try s_seq.checkSatAssuming(&one));
+            }
+        }
+        const t1_s256 = Io.Clock.now(.awake, io);
+        const ns_seq256 = nsPerOp(t0_s256, t1_s256, seq256_iters);
+        try printRow(out, "256-Guard Batch (256x checkSatAssuming)", seq256_iters, ns_seq256);
+
+        var s_b256 = try lemma.Solver.init(gpa);
+        defer s_b256.deinit();
+        try s_b256.assertSmtlib(base_ctx_buf.items);
+        const out256 = try gpa.alloc(lemma.smt.SolveResult, 256);
+        defer gpa.free(out256);
+
+        const p256_iters: usize = 500;
+        const t0_p256 = Io.Clock.now(.awake, io);
+        for (0..p256_iters) |_| {
+            try s_b256.checkBatchGuardsParallel(g_views[0..256], out256, 8);
+            sink +%= @intFromEnum(out256[0]) + @intFromEnum(out256[255]);
+        }
+        const t1_p256 = Io.Clock.now(.awake, io);
+        const ns_p256 = nsPerOp(t0_p256, t1_p256, p256_iters);
+        try printRow(out, "256-Guard Batch (v1.7 Parallel 8T)", p256_iters, ns_p256);
+
+        // B. `1,024`-Guard Saturation Batch: `v1.7 checkBatchGuards (1T Seq)` vs `v1.7 Parallel 8T`:
+        var s_b1t = try lemma.Solver.init(gpa);
+        defer s_b1t.deinit();
+        try s_b1t.assertSmtlib(base_ctx_buf.items);
+        const b1k_out = try gpa.alloc(lemma.smt.SolveResult, n_guards);
+        defer gpa.free(b1k_out);
+
+        const b1t_iters: usize = 60;
+        const t0_b1t = Io.Clock.now(.awake, io);
+        for (0..b1t_iters) |_| {
+            try s_b1t.checkBatchGuards(g_views, b1k_out);
+            sink +%= @intFromEnum(b1k_out[0]) + @intFromEnum(b1k_out[n_guards - 1]);
+        }
+        const t1_b1t = Io.Clock.now(.awake, io);
+        const ns_b1t = nsPerOp(t0_b1t, t1_b1t, b1t_iters);
+        try printRow(out, "1024-Guard Batch (v1.7 checkBatchGuards 1T)", b1t_iters, ns_b1t);
+
+        var s_b8t = try lemma.Solver.init(gpa);
+        defer s_b8t.deinit();
+        try s_b8t.assertSmtlib(base_ctx_buf.items);
+        const p8k_out = try gpa.alloc(lemma.smt.SolveResult, n_guards);
+        defer gpa.free(p8k_out);
+
+        const b8t_iters: usize = 300;
+        const t0_b8t = Io.Clock.now(.awake, io);
+        for (0..b8t_iters) |_| {
+            try s_b8t.checkBatchGuardsParallel(g_views, p8k_out, 8);
+            sink +%= @intFromEnum(p8k_out[0]) + @intFromEnum(p8k_out[n_guards - 1]);
+        }
+        const t1_b8t = Io.Clock.now(.awake, io);
+        const ns_b8t = nsPerOp(t0_b8t, t1_b8t, b8t_iters);
+        try printRow(out, "1024-Guard Batch (v1.7 Parallel 8T)", b8t_iters, ns_b8t);
+
+        try out.print("  -> 1024-Guard Parallel 8T Throughput:  {d:.3} us/guard ({d:.2}x vs v1.7 1T Seq; 256-Guard: {d:.1}x vs 256x checkSatAssuming)\n", .{
+            (ns_b8t / 1000.0) / @as(f64, @floatFromInt(n_guards)),
+            ns_b1t / ns_b8t,
+            ns_seq256 / ns_p256,
         });
         std.mem.doNotOptimizeAway(&sink);
     }

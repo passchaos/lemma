@@ -299,6 +299,17 @@ pub const EufSolver = struct {
         return self.find(a) == self.find(b);
     }
 
+    pub fn hasActiveDiseqBetween(self: *const EufSolver, a: TermId, b: TermId) bool {
+        const ra = self.find(a);
+        const rb = self.find(b);
+        for (self.diseqs.items) |d| {
+            const dl = self.find(d.lhs);
+            const dr = self.find(d.rhs);
+            if ((dl == ra and dr == rb) or (dl == rb and dr == ra)) return true;
+        }
+        return false;
+    }
+
     fn sigCtx(self: *const EufSolver) SigContext {
         return .{
             .nodes = self.nodes.items,

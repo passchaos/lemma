@@ -129,6 +129,15 @@ pub const PortfolioSolver = struct {
         had_oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         emit_proof: bool = false,
         allocator: Allocator,
+        alloc_lock: std.atomic.Mutex = .unlocked,
+
+        fn lockAlloc(self: *SharedState) void {
+            while (!self.alloc_lock.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn unlockAlloc(self: *SharedState) void {
+            self.alloc_lock.unlock();
+        }
     };
 
     pub fn solve(allocator: Allocator, formula: *const CnfFormula, num_threads_in: usize) (Allocator.Error || sat.Error || std.Thread.SpawnError)!PortfolioResult {
@@ -182,9 +191,10 @@ pub const PortfolioSolver = struct {
             };
         }
 
+        const smp_alloc = std.heap.smp_allocator;
         var shared: SharedState = .{
             .formula = formula,
-            .bus = sat.SharedClauseBus.init(allocator),
+            .bus = sat.SharedClauseBus.init(smp_alloc),
             .emit_proof = emit_proof,
             .allocator = allocator,
         };
@@ -204,12 +214,18 @@ pub const PortfolioSolver = struct {
         }
 
         for (0..n_threads) |tid| {
-            threads[tid] = try std.Thread.spawn(.{}, workerMain, .{ &shared, @as(u32, @intCast(tid)) });
+            shared.lockAlloc();
+            const th_res = std.Thread.spawn(.{}, workerMain, .{ &shared, @as(u32, @intCast(tid)) });
+            shared.unlockAlloc();
+            threads[tid] = try th_res;
             spawned = tid + 1;
         }
         for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
 
-        if (shared.had_oom.load(.acquire) and (emit_proof or shared.winner_claimed.load(.acquire) == std.math.maxInt(u32))) {
+        if (shared.had_oom.load(.acquire) and (emit_proof or shared.winner_claimed.load(.acquire) == std.math.maxInt(u32) or
+            (shared.result == .sat and formula.num_vars > 0 and shared.winning_model.len == 0)))
+        {
             if (shared.winning_model.len > 0) {
                 allocator.free(shared.winning_model);
                 shared.winning_model = &.{};
@@ -233,7 +249,7 @@ pub const PortfolioSolver = struct {
     }
 
     fn workerMain(shared: *SharedState, worker_id: u32) void {
-        var solver = sat.SatSolver.initWithConfig(shared.allocator, portfolioProfile(worker_id));
+        var solver = sat.SatSolver.initWithConfig(std.heap.smp_allocator, portfolioProfile(worker_id));
         defer solver.deinit();
         solver.cancel_flag = &shared.cancel;
         solver.shared_bus = &shared.bus;
@@ -256,6 +272,8 @@ pub const PortfolioSolver = struct {
         if (res == .sat or res == .unsat) {
             if (shared.winner_claimed.cmpxchgStrong(std.math.maxInt(u32), worker_id, .acq_rel, .acquire) == null) {
                 if (res == .sat and shared.formula.num_vars > 0) {
+                    shared.lockAlloc();
+                    defer shared.unlockAlloc();
                     if (shared.allocator.alloc(bool, shared.formula.num_vars)) |mbuf| {
                         for (0..shared.formula.num_vars) |v| mbuf[v] = solver.modelValue(@intCast(v));
                         shared.winning_model = mbuf;
@@ -263,6 +281,8 @@ pub const PortfolioSolver = struct {
                         shared.had_oom.store(true, .release);
                     }
                 } else if (res == .unsat and shared.emit_proof) {
+                    shared.lockAlloc();
+                    defer shared.unlockAlloc();
                     if (exportWorkerProofBundle(shared.allocator, &solver)) |pb| {
                         shared.winning_proof = pb;
                     } else |_| {
@@ -293,6 +313,15 @@ pub const CubeAndConquerSolver = struct {
         had_oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         winning_model: []bool = &.{},
         allocator: Allocator,
+        alloc_lock: std.atomic.Mutex = .unlocked,
+
+        fn lockAlloc(self: *SharedState) void {
+            while (!self.alloc_lock.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn unlockAlloc(self: *SharedState) void {
+            self.alloc_lock.unlock();
+        }
     };
 
     pub fn solve(
@@ -354,12 +383,19 @@ pub const CubeAndConquerSolver = struct {
             for (threads[0..spawned]) |th| th.join();
         }
         for (0..n_threads) |tid| {
-            threads[tid] = try std.Thread.spawn(.{}, cncWorker, .{ &shared, @as(u32, @intCast(tid)) });
+            shared.lockAlloc();
+            const th_res = std.Thread.spawn(.{}, cncWorker, .{ &shared, @as(u32, @intCast(tid)) });
+            shared.unlockAlloc();
+            threads[tid] = try th_res;
             spawned = tid + 1;
         }
         for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
 
         if (shared.sat_claimed.load(.acquire) != std.math.maxInt(u32)) {
+            if (formula.num_vars > 0 and shared.winning_model.len == 0 and shared.had_oom.load(.acquire)) {
+                return error.OutOfMemory;
+            }
             return .{
                 .allocator = allocator,
                 .result = .sat,
@@ -383,7 +419,7 @@ pub const CubeAndConquerSolver = struct {
     }
 
     fn cncWorker(shared: *SharedState, worker_id: u32) void {
-        var solver = sat.SatSolver.initWithConfig(shared.allocator, portfolioProfile(worker_id));
+        var solver = sat.SatSolver.initWithConfig(std.heap.smp_allocator, portfolioProfile(worker_id));
         defer solver.deinit();
         solver.cancel_flag = &shared.cancel;
         solver.worker_id = worker_id;
@@ -413,6 +449,8 @@ pub const CubeAndConquerSolver = struct {
             if (res == .sat) {
                 if (shared.sat_claimed.cmpxchgStrong(std.math.maxInt(u32), worker_id, .acq_rel, .acquire) == null) {
                     if (shared.formula.num_vars > 0) {
+                        shared.lockAlloc();
+                        defer shared.unlockAlloc();
                         if (shared.allocator.alloc(bool, shared.formula.num_vars)) |mbuf| {
                             for (0..shared.formula.num_vars) |v| mbuf[v] = solver.modelValue(@intCast(v));
                             shared.winning_model = mbuf;

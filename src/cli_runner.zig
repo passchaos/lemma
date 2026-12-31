@@ -4,7 +4,7 @@ const smtlib = @import("smtlib.zig");
 const proof = @import("proof.zig");
 const proof_io = @import("proof_io.zig");
 
-pub const version_string = "lemma 1.7.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
+pub const version_string = "lemma 1.8.0 (Zig 0.16.0 zero-dependency CDCL(T) SMT solver)";
 
 pub const CliOptions = struct {
     input_path: ?[]const u8 = null,

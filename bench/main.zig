@@ -5002,6 +5002,182 @@ pub fn main(init: std.process.Init) !void {
         std.mem.doNotOptimizeAway(&sink);
     }
 
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 18 (v1.8.0): Exact Infinite-Precision RationalSimplex (QF_LRA/QF_LIRA) & AlgebraicReal Sturm (QF_NRA)\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 61. Exact Infinite-Precision RationalSimplex: 6x6 Ill-Conditioned Hilbert Matrix (`H_6 * x == b`)
+    {
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var rs = lemma.RationalSimplex.init(gpa);
+            defer rs.deinit();
+            const dim: usize = 6;
+            rs.ensureVars(dim);
+            for (0..dim) |i| {
+                var terms: [dim]lemma.rational_simplex.Term = undefined;
+                var rhs = lemma.BigRat.zero;
+                defer rhs.deinit();
+                for (0..dim) |j| {
+                    const c = try lemma.BigRat.fromRatio(gpa, 1, @intCast(i + j + 1));
+                    terms[j] = .{ .var_id = @intCast(j), .coeff = c };
+                    var xj = lemma.BigRat.fromSmallInt(@intCast(j + 1));
+                    var p = try lemma.BigRat.mul(gpa, &c, &xj);
+                    defer p.deinit();
+                    const nr = try lemma.BigRat.add(gpa, &rhs, &p);
+                    rhs.deinit();
+                    rhs = nr;
+                }
+                defer for (&terms) |*t| t.deinit();
+                try rs.addEq(&terms, &rhs);
+            }
+            var res = try rs.solve();
+            defer res.deinit(gpa);
+            sink += @intFromBool(res == .sat);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "RationalSimplex 6x6 Hilbert Exact Witness", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 62. Exact RationalSimplex 8D Klee-Minty Polytope + Farkas UNSAT Certificate Verification
+    {
+        const iters: usize = 1_000;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var rs = lemma.RationalSimplex.init(gpa);
+            defer rs.deinit();
+            const dim: usize = 8;
+            rs.ensureVars(dim);
+            // `0 <= x_0 <= 1`, `2*x_{k-1} <= x_k <= 5^k - 2*x_{k-1}` plus infeasible strict cut `x_7 > 5^7`:
+            const t0_v = [_]lemma.rational_simplex.Term{.{ .var_id = 0, .coeff = lemma.BigRat.one }};
+            try rs.addGe(&t0_v, &lemma.BigRat.zero);
+            try rs.addLe(&t0_v, &lemma.BigRat.one);
+            var pow5: i128 = 5;
+            for (1..dim) |k| {
+                const neg2 = lemma.BigRat.fromSmallInt(-2);
+                const pos2 = lemma.BigRat.fromSmallInt(2);
+                const t_lo = [_]lemma.rational_simplex.Term{
+                    .{ .var_id = @intCast(k), .coeff = lemma.BigRat.one },
+                    .{ .var_id = @intCast(k - 1), .coeff = neg2 },
+                };
+                try rs.addGe(&t_lo, &lemma.BigRat.zero);
+                const t_hi = [_]lemma.rational_simplex.Term{
+                    .{ .var_id = @intCast(k), .coeff = lemma.BigRat.one },
+                    .{ .var_id = @intCast(k - 1), .coeff = pos2 },
+                };
+                var p5_r = try lemma.BigRat.fromInt(gpa, pow5);
+                defer p5_r.deinit();
+                try rs.addLe(&t_hi, &p5_r);
+                pow5 *= 5;
+            }
+            const t_last = [_]lemma.rational_simplex.Term{.{ .var_id = @intCast(dim - 1), .coeff = lemma.BigRat.one }};
+            var lim = try lemma.BigRat.fromInt(gpa, @divExact(pow5, 5));
+            defer lim.deinit();
+            try rs.addGt(&t_last, &lim);
+            var res = try rs.solve();
+            defer res.deinit(gpa);
+            sink += @intFromBool(res == .unsat);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "RationalSimplex 8D Klee-Minty Farkas UNSAT", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 63. Exact SMT-LIB2 `QF_LRA` High-Precision (`524288 + (1+2^-52) == 524289` UNSAT + `1/3 + 1/6 == 1/2` SAT)
+    {
+        const script =
+            \\(set-logic QF_LRA)
+            \\(declare-const x Real)
+            \\(assert (= x 524288.0))
+            \\(assert (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0))
+            \\(check-sat)
+            \\(reset)
+            \\(set-logic QF_LRA)
+            \\(declare-const x Real)
+            \\(assert (= (+ (/ x 3.0) (/ x 6.0)) 0.5))
+            \\(check-sat)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "SMT-LIB2 QF_LRA Exact BigRat (2^-52 & 1/3+1/6)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 64. Exact Mixed `QF_LIRA` (`to_real`, `to_int`, `is_int` + GMI & Branch-and-Bound)
+    {
+        const script =
+            \\(set-logic QF_LIRA)
+            \\(declare-const k Int)
+            \\(declare-const x Real)
+            \\(assert (> (+ (to_real k) x) 0.5))
+            \\(assert (< x 0.25))
+            \\(assert (<= (to_real k) 0.5))
+            \\(check-sat)
+            \\(reset)
+            \\(set-logic QF_LIRA)
+            \\(declare-const x Real)
+            \\(assert (= (to_int x) 3))
+            \\(assert (not (is_int x)))
+            \\(assert (> x 3.25))
+            \\(check-sat)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "SMT-LIB2 QF_LIRA Mixed Int+Real GMI/B&B", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 65. Exact `AlgebraicReal` Sturm Root Isolation: Tangent Root `(x^2-2)^2 == 0` + Decoupled `sqrt(2)+sqrt(3) < 3.15`
+    {
+        const script =
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(assert (= (* (- (* x x) 2.0) (- (* x x) 2.0)) 0.0))
+            \\(assert (> x 0.0))
+            \\(assert (< (- (* x (* x x)) (* 3.0 x)) 0.0))
+            \\(check-sat)
+            \\(reset)
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (* x x) 2.0))
+            \\(assert (= (* y y) 3.0))
+            \\(assert (> x 0.0))
+            \\(assert (> y 0.0))
+            \\(assert (< (+ x y) 3.15))
+            \\(check-sat)
+        ;
+        const iters: usize = 200;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "SMT-LIB2 QF_NRA Sturm Tangent & sqrt(2)+sqrt(3)", iters, nsPerOp(t0, t1, iters));
+    }
+
     try out.print("=======================================================================================\n", .{});
     try out.flush();
 }

@@ -4246,7 +4246,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "solver api: pure Zig Solver roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.7.0", root.version);
+    try testing.expectEqualStrings("1.8.0", root.version);
 
     var solver = try root.Solver.initWithProofLog(gpa);
     defer solver.deinit();
@@ -4702,7 +4702,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.7.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.8.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5633,7 +5633,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
@@ -6032,7 +6032,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
@@ -6433,7 +6433,7 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
@@ -6748,7 +6748,7 @@ test "v1.5 cli & solver_api: lemma 1.7.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE +
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
@@ -7139,7 +7139,7 @@ test "v1.6 cli & solver_api: lemma 1.7.0 --version, CLI HORN & QF_NRA_TRANS, and
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     try ensureTestScratchDir();
     const horn_path = ".zig-cache/v1_6_cli_horn.smt2";
@@ -7686,7 +7686,7 @@ test "v1.7 cli: lemma 1.7.0 --version, --portfolio=4 QF_BV HORN & OMT_TRANS CLI 
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.7.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
 
     // 1. CLI `--portfolio=4` on word-level `QF_BV` wraparound + `(bvxor ... #b1)` parity `HORN` (`SAFE` -> `unsat`)!
     try ensureTestScratchDir();
@@ -9349,11 +9349,17 @@ test "v1.7.0 rework-v6: V5-Blockers 1..5 soundness regressions + exhaustive OOM"
     {
         const b4_cases = [_]struct { scr: []const u8, exp: []const u8 }{
             .{
+                // In v1.8.0, exact `AlgebraicReal` Sturm root isolation solves `y^3 = 10^36` (`y = 10^12`) directly!
                 .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
-                .exp = "unknown\nsat\n",
+                .exp = "sat\nsat\n",
             },
             .{
                 .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+            .{
+                // Genuine transcendental `unknown` assumption MUST still retire `guard_lit` cleanly on follow-up `(check-sat)`!
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (exp y) 1.5)))\n(check-sat)\n",
                 .exp = "unknown\nsat\n",
             },
             .{
@@ -9361,7 +9367,7 @@ test "v1.7.0 rework-v6: V5-Blockers 1..5 soundness regressions + exhaustive OOM"
                 .exp = "unsat\nsat\n",
             },
             .{
-                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(push 1)\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n(pop 1)\n(check-sat)\n",
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(push 1)\n(check-sat-assuming ((= (exp y) 1.5)))\n(check-sat)\n(pop 1)\n(check-sat)\n",
                 .exp = "unknown\nsat\nsat\n",
             },
             .{
@@ -9481,6 +9487,11 @@ test "v1.7.0 rework-v6: V5-Blockers 1..5 soundness regressions + exhaustive OOM"
             .{
                 .path = ".zig-cache/v6_cli_b4.smt2",
                 .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (* y (* y y)) 1000000000000000000000000000000000000.0)))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+            .{
+                .path = ".zig-cache/v6_cli_b4_trans.smt2",
+                .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 0.0))\n(check-sat-assuming ((= (exp y) 1.5)))\n(check-sat)\n",
                 .exp = "unknown\nsat\n",
             },
             .{
@@ -9780,9 +9791,10 @@ test "v1.7.0 rework-v7: V6-Blockers 1..3 soundness & memory-safety regressions +
                 .exp = "sat\n",
             },
             .{
+                // In v1.8.0, exact `RationalSimplex` proves `2 * 10^-400 != 0` with a verified Farkas certificate!
                 .path = ".zig-cache/v7_cli_b2b.smt2",
                 .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 2.0))\n(assert (= (* " ++ c_small ++ " (* " ++ c_small ++ " x)) 0.0))\n(check-sat)\n",
-                .exp = "unknown\n",
+                .exp = "unsat\n",
             },
             .{
                 .path = ".zig-cache/v7_cli_b3.smt2",
@@ -10060,14 +10072,15 @@ test "v1.7.0 rework-v8: V7-Blockers 1..3 soundness & Krawczyk witness certificat
                 .exp = "unknown\n",
             },
             .{
+                // In v1.8.0, exact `RationalSimplex` decides 1022-digit dyadics `a * b < p` (`sat`) & `a * b == p` (`unsat`)!
                 .path = ".zig-cache/v8_cli_b2_lt.smt2",
                 .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (< (* " ++ dyadic_a ++ " (* " ++ dyadic_b ++ " x)) " ++ dyadic_p ++ "))\n(check-sat)\n",
-                .exp = "unknown\n",
+                .exp = "sat\n",
             },
             .{
                 .path = ".zig-cache/v8_cli_b2_eq.smt2",
                 .body = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (* " ++ dyadic_a ++ " (* " ++ dyadic_b ++ " x)) " ++ dyadic_p ++ "))\n(check-sat)\n",
-                .exp = "unknown\n",
+                .exp = "unsat\n",
             },
             .{
                 .path = ".zig-cache/v8_cli_b3a.smt2",
@@ -10075,9 +10088,10 @@ test "v1.7.0 rework-v8: V7-Blockers 1..3 soundness & Krawczyk witness certificat
                 .exp = "unsat\n",
             },
             .{
+                // In v1.8.0, exact `AlgebraicReal` proves `(1 + 2^-27)^2 != 1 + 2^-26` (`unsat`)!
                 .path = ".zig-cache/v8_cli_b3b.smt2",
                 .body = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
-                .exp = "unknown\n",
+                .exp = "unsat\n",
             },
         };
         for (cli_cases) |cc| {
@@ -10110,7 +10124,1015 @@ test "v1.7.0 rework-v8: V7-Blockers 1..3 soundness & Krawczyk witness certificat
         },
         .{
             .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (* x x) 1.00000001490116119384765625))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
+}
+
+test "v1.8.0: Exact RationalSimplex (QF_LRA/QF_RDL/QF_LIRA), AlgebraicReal Sturm (QF_NRA), Farkas/Witness Verification, CLI & Exhaustive OOM" {
+    const allocator = testing.allocator;
+    const rs_mod = root.rational_simplex;
+    const ar_mod = root.algebraic_real;
+
+    // 1. Standalone `RationalSimplex`: Exact decimal rationals, Hilbert 6x6, Klee-Minty 8D, strict inequalities, Farkas verification & `LiaSolver.solveRationalExact`:
+    {
+        // Klee-Minty 8D feasible SAT & infeasible strict-cut Farkas UNSAT:
+        var rs = rs_mod.RationalSimplex.init(allocator);
+        defer rs.deinit();
+        const dim: usize = 8;
+        rs.ensureVars(dim);
+        const t0 = [_]rs_mod.Term{.{ .var_id = 0, .coeff = rs_mod.BigRat.one }};
+        try rs.addGe(&t0, &rs_mod.BigRat.zero);
+        try rs.addLe(&t0, &rs_mod.BigRat.one);
+        var pow5: i128 = 5;
+        for (1..dim) |k| {
+            const t_lo = [_]rs_mod.Term{
+                .{ .var_id = @intCast(k), .coeff = rs_mod.BigRat.one },
+                .{ .var_id = @intCast(k - 1), .coeff = rs_mod.BigRat.fromSmallInt(-2) },
+            };
+            try rs.addGe(&t_lo, &rs_mod.BigRat.zero);
+            const t_hi = [_]rs_mod.Term{
+                .{ .var_id = @intCast(k), .coeff = rs_mod.BigRat.one },
+                .{ .var_id = @intCast(k - 1), .coeff = rs_mod.BigRat.fromSmallInt(2) },
+            };
+            var p5 = try rs_mod.BigRat.fromInt(allocator, pow5);
+            defer p5.deinit();
+            try rs.addLe(&t_hi, &p5);
+            pow5 *= 5;
+        }
+        {
+            var res_sat = try rs.solve();
+            defer res_sat.deinit(allocator);
+            try testing.expect(res_sat == .sat);
+            try testing.expect(try rs_mod.verifyPrimalWitness(allocator, rs.constraints.items, &res_sat.sat));
+        }
+        const t_last = [_]rs_mod.Term{.{ .var_id = @intCast(dim - 1), .coeff = rs_mod.BigRat.one }};
+        var lim = try rs_mod.BigRat.fromInt(allocator, @divExact(pow5, 5));
+        defer lim.deinit();
+        try rs.addGt(&t_last, &lim);
+        {
+            var res_unsat = try rs.solve();
+            defer res_unsat.deinit(allocator);
+            try testing.expect(res_unsat == .unsat);
+            try testing.expect(try rs_mod.verifyFarkasCertificate(allocator, rs.constraints.items, rs.num_vars, &res_unsat.unsat));
+        }
+
+        // `LiaSolver.solveRationalExact` API check:
+        var lia_s = lia.LiaSolver.init(allocator);
+        defer lia_s.deinit();
+        try lia_s.addLe(&.{.{ .var_id = 0, .coeff = 3 }}, 1);
+        try lia_s.addGe(&.{.{ .var_id = 0, .coeff = 3 }}, 1);
+        var lres = try lia_s.solveRationalExact();
+        defer lres.deinit(allocator);
+        try testing.expect(lres == .sat);
+        var one_third = try rs_mod.BigRat.fromRatio(allocator, 1, 3);
+        defer one_third.deinit();
+        try testing.expect(rs_mod.BigRat.eql(&lres.sat.values[0], &one_third));
+    }
+
+    // 2. Exact SMT-LIB2 `QF_LRA` / `QF_RDL`: decimals (`0.1 + 0.2 == 0.3`), exact fractions (`1/3 + 1/6 == 1/2`),
+    //    both polarities of `524288 + (1+2^-52) == 524289`, `getExactRealModelValue`, & `check-sat-assuming` `DivVarDef` isolation!
+    {
+        const lra_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 0.1))\n(assert (= (+ x 0.2) 0.3))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 0.1))\n(assert (not (= (+ x 0.2) 0.3)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= (+ (/ x 3.0) (/ x 6.0)) 0.5))\n(assert (= x 1.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 524288.0))\n(assert (not (= (+ x 1.0000000000000002220446049250313080847263336181640625) 524289.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_RDL)\n(declare-const a Real)\n(declare-const b Real)\n(declare-const c Real)\n(assert (< (- a b) 0.1))\n(assert (< (- b c) 0.2))\n(assert (>= (- a c) 0.3))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // Retired `check-sat-assuming` with `(/ 1.0 x)` MUST NOT leak `1 - qv*x == 0` into follow-up `(assert (= x 0.0))`!
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(check-sat-assuming ((= (/ 1.0 x) 2.0)))\n(assert (= x 0.0))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+        };
+        for (lra_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+
+        // Direct `Solver.getExactRealModelValue` inspection (`3*x == 1` -> exact `1/3`):
+        var solver = try root.Solver.init(allocator);
+        defer solver.deinit();
+        try solver.assertSmtlib("(set-logic QF_LRA) (declare-const x Real) (assert (= (* 3.0 x) 1.0))");
+        try testing.expectEqual(smt.SolveResult.sat, try solver.checkSat());
+        const exact_x = solver.getExactRealModelValue("x") orelse return error.TestUnexpectedResult;
+        var third = try rs_mod.BigRat.fromRatio(allocator, 1, 3);
+        defer third.deinit();
+        try testing.expect(rs_mod.BigRat.eql(exact_x, &third));
+    }
+
+    // 3. Exact Mixed `QF_LIRA` (`to_real`, `to_int`, `is_int`, GMI + Branch-and-Bound, joint `(get-value (k x))`, `push`/`pop`):
+    {
+        const lira_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (> (+ (to_real k) x) 0.5))\n(assert (< x 0.25))\n(assert (<= (to_real k) 0.5))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= (+ (to_real k) x) 1.5))\n(assert (>= x 0.25))\n(assert (< x 0.75))\n(check-sat)\n(get-value (k))\n",
+                .exp = "sat\n((k 1))\n",
+            },
+            .{
+                .scr = "(set-logic QF_LIRA)\n(declare-const x Real)\n(assert (= (to_int x) 3))\n(assert (is_int x))\n(assert (not (= x 3.0)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LIRA)\n(declare-const x Real)\n(assert (= (to_int x) 3))\n(assert (not (is_int x)))\n(assert (> x 3.25))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                // `push`/`pop` scoping on mixed `QF_LIRA` + `to_real`:
+                .scr = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= x 0.2))\n(push 1)\n(assert (> (+ (to_real k) x) 0.5))\n(assert (<= k 0))\n(check-sat)\n(pop 1)\n(assert (= (+ (to_real k) x) 2.2))\n(check-sat)\n(get-value (k))\n",
+                .exp = "unsat\nsat\n((k 2))\n",
+            },
+        };
+        for (lira_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 4. Exact `AlgebraicReal` Sturm Root Isolation & `QF_NRA` (tangent/multiple roots, pure-inequality cells,
+    //    exact `1 + 2^-27` substitution, decoupled `sqrt(2) + sqrt(3)`, rational division `(/ 1.0 x) == 3.0`):
+    {
+        // Pure-inequality Sturm cell sampling (`x^2 - 2 < 0 /\ x^2 - 1 > 0` SAT, `x^2 + 1 <= 0` UNSAT):
+        var p_m2 = try ar_mod.RatPoly.fromSmallInts(allocator, &.{ -2, 0, 1 });
+        defer p_m2.deinit(allocator);
+        var p_m1 = try ar_mod.RatPoly.fromSmallInts(allocator, &.{ -1, 0, 1 });
+        defer p_m1.deinit(allocator);
+        var p_p1 = try ar_mod.RatPoly.fromSmallInts(allocator, &.{ 1, 0, 1 });
+        defer p_p1.deinit(allocator);
+
+        var r_cell_sat = try ar_mod.solveUnivariateSystem(allocator, &.{
+            .{ .poly = p_m2, .kind = .lt },
+            .{ .poly = p_m1, .kind = .gt },
+        });
+        defer r_cell_sat.deinit(allocator);
+        try testing.expect(r_cell_sat == .sat);
+
+        var r_cell_unsat = try ar_mod.solveUnivariateSystem(allocator, &.{
+            .{ .poly = p_p1, .kind = .le },
+        });
+        defer r_cell_unsat.deinit(allocator);
+        try testing.expect(r_cell_unsat == .unsat);
+
+        const nra_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                // Tangent/multiple root `(x^2 - 2)^2 == 0` where Jacobian J = 0 makes Krawczyk singular!
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* (- (* x x) 2.0) (- (* x x) 2.0)) 0.0))\n(assert (> x 0.0))\n(assert (< (- (* x (* x x)) (* 3.0 x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* (- (* x x) 2.0) (- (* x x) 2.0)) 0.0))\n(assert (> x 0.0))\n(assert (> (- (* x (* x x)) (* 3.0 x)) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // Exact rational substitution reducing multivariate quadratic to univariate contradiction `y^2 == -2^-54`:
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 1.000000007450580596923828125))\n(assert (= (+ (* x x) (* y y)) 1.00000001490116119384765625))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // Decoupled algebraic multivariate `sqrt(2) + sqrt(3) < 3.15` (SAT) vs `> 3.15` (UNSAT):
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x x) 2.0))\n(assert (= (* y y) 3.0))\n(assert (> x 0.0))\n(assert (> y 0.0))\n(assert (< (+ x y) 3.15))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x x) 2.0))\n(assert (= (* y y) 3.0))\n(assert (> x 0.0))\n(assert (> y 0.0))\n(assert (> (+ x y) 3.15))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* 3.0 (* x x)) 1.0))\n(assert (> x 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (/ 1.0 x) 3.0))\n(assert (= (* 3.0 x) 1.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (nra_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // 5. End-to-end CLI subprocess tests (`lemma 1.8.0` version + `QF_LRA`/`QF_LIRA`/`QF_NRA` Sturm queries):
+    {
+        try ensureTestScratchDir();
+        const r_ver = try std.process.run(allocator, testing.io, .{ .argv = &.{ "./zig-out/bin/lemma", "--version" } });
+        defer allocator.free(r_ver.stdout);
+        defer allocator.free(r_ver.stderr);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
+        try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+
+        const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
+            .{
+                .path = ".zig-cache/v180_cli_lra.smt2",
+                .body = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 0.1))\n(assert (= (+ x 0.2) 0.3))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .path = ".zig-cache/v180_cli_lira.smt2",
+                .body = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (> (+ (to_real k) x) 0.5))\n(assert (< x 0.25))\n(assert (<= k 0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .path = ".zig-cache/v180_cli_sturm.smt2",
+                .body = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* (- (* x x) 2.0) (- (* x x) 2.0)) 0.0))\n(assert (> x 0.0))\n(assert (< (- (* x (* x x)) (* 3.0 x)) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (cli_cases) |cc| {
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cc.path, .data = cc.body });
+            defer std.Io.Dir.cwd().deleteFile(testing.io, cc.path) catch {};
+            const rv = try std.process.run(allocator, testing.io, .{ .argv = &.{ "./zig-out/bin/lemma", cc.path } });
+            defer allocator.free(rv.stdout);
+            defer allocator.free(rv.stderr);
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
+            try testing.expectEqualStrings(cc.exp, rv.stdout);
+            try testing.expectEqualStrings("", rv.stderr);
+        }
+    }
+
+    // 6. Exhaustive OOM safety (`checkAllAllocationFailures`) across exact `QF_LRA`, mixed `QF_LIRA`,
+    //    and `AlgebraicReal` Sturm tangent & decoupled multivariate `QF_NRA`!
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= (+ (/ x 3.0) (/ x 6.0)) 0.5))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (> (+ (to_real k) x) 0.5))\n(assert (< x 0.25))\n(assert (<= k 0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LIRA)\n(declare-const x Real)\n(assert (= (to_int x) 2))\n(assert (not (is_int x)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= (* (- (* x x) 2.0) (- (* x x) 2.0)) 0.0))\n(assert (> x 0.0))\n(assert (< (- (* x (* x x)) (* 3.0 x)) 0.0))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x x) 2.0))\n(assert (= (* y y) 3.0))\n(assert (> x 0.0))\n(assert (> y 0.0))\n(assert (< (+ x y) 3.15))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
+}
+
+test "v1.8.0 v2 audit blocker regressions (Blockers 1-7): rat_terms isConst, quantified LIRA, check-sat-assuming isolation, trans intervals, >i128 models & OOM" {
+    const allocator = testing.allocator;
+
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+    const c_huge = "1" ++ ("0" ** 400) ++ ".0";
+    const c_huge3 = "3" ++ ("0" ** 400) ++ ".0";
+
+    // Blocker 1: `LinearReal.isConst()` must never ignore `rat_terms` on `*`, `/`, `log`/`sqrt`, or `to_fp`!
+    {
+        const b1_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (> (* (* " ++ c_tiny ++ " x) 10.0) 0.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (* (* " ++ c_tiny ++ " x) 10.0) 0.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x " ++ c_huge ++ "))\n(assert (= (* (+ 2.0 (* " ++ c_tiny ++ " x)) 2.0) 4.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x " ++ c_huge ++ "))\n(assert (= (* (+ 2.0 (* " ++ c_tiny ++ " x)) 2.0) 6.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                // Underflow * overflow exact cancellation `(* (* 10^-400 x) 10^400) == x` without NaN:
+                .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 7.0))\n(assert (= (* (* " ++ c_tiny ++ " x) " ++ c_huge ++ ") 7.0))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x " ++ c_huge ++ "))\n(assert (= (/ 1.0 (+ 2.0 (* " ++ c_tiny ++ " x))) 0.5))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x " ++ c_huge ++ "))\n(assert (= (/ 1.0 (+ 2.0 (* " ++ c_tiny ++ " x))) (/ 1.0 3.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(assert (= x (- " ++ c_huge3 ++ ")))\n(assert (= (/ 0.0 (+ 3.0 (* " ++ c_tiny ++ " x))) 5.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (log (* " ++ c_tiny ++ " x)) (log (* " ++ c_tiny ++ " x))))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(assert (= x (- 1.0)))\n(assert (= (log (* " ++ c_tiny ++ " x)) (log (* " ++ c_tiny ++ " x))))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // Constant underflowed negative sqrt domain must be false, not `-0.0 >= 0.0`:
+                .scr = "(set-logic QF_NRA_TRANS)\n(assert (= (sqrt (- " ++ c_tiny ++ ")) (sqrt (- " ++ c_tiny ++ "))))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                // Exact constant-constant `(* 10^-400 10^400)` in `to_fp` == 1.0:
+                .scr = "(set-logic ALL)\n(assert (fp.eq ((_ to_fp 11 53) RNE (* " ++ c_tiny ++ " " ++ c_huge ++ ")) ((_ to_fp 11 53) RNE 1.0)))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+        };
+        for (b1_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+        // Symbolic `(* 10^-400 x)` in `to_fp` must fail with `UnsupportedTerm` (NEVER fold to `0.0`!):
+        try testing.expectError(
+            error.UnsupportedTerm,
+            smtlib.SmtLibRunner.runToString(
+                allocator,
+                "(set-logic ALL)\n(declare-const x Real)\n(assert (= x " ++ c_huge ++ "))\n(assert (fp.eq ((_ to_fp 11 53) RNE (* " ++ c_tiny ++ " x)) ((_ to_fp 11 53) RNE 0.0)))\n(check-sat)\n",
+            ),
+        );
+    }
+
+    // Blocker 2: Quantified `LIRA` / `ALL` must never silently overwrite MBQI/quantifier-constrained `Int`s!
+    {
+        const b2_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic ALL)\n(declare-sort U 0)\n(declare-const u0 U)\n(declare-const k Int)\n(declare-const x Real)\n(assert (forall ((u U) (i Int)) (=> (= i 0) (<= (+ k i) 5))))\n(assert (= x (to_real k)))\n(assert (= x 6.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const k Int)\n(declare-const x Real)\n(assert (forall ((i Int) (b (_ BitVec 7))) (=> (= b (_ bv5 7)) (not (= (* 2 i) k)))))\n(assert (= x (to_real k)))\n(assert (= x 6.0))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-sort U 0)\n(declare-const u0 U)\n(declare-const k Int)\n(declare-const x Real)\n(assert (forall ((u U) (i Int)) (=> (= i 0) (<= (+ k i) 10))))\n(assert (= x (to_real k)))\n(assert (= x 6.0))\n(check-sat)\n(get-value (k x))\n",
+                .exp = "sat\n((k 6)\n (x 6.00000000))\n",
+            },
+        };
+        for (b2_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+    }
+
+    // Blocker 5: `check-sat-assuming` full auxiliary state restoration & outward-rounded `BigRat` intervals in `solveNraViaTrans`!
+    {
+        const b5_cases = [_]struct { scr: []const u8, exp: []const u8 }{
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(assert (> x 0.0))\n(assert (< x " ++ c_tiny ++ "))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+            .{
+                .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((is_int x)))\n(assert (= (* x x) 2.0))\n(check-sat)\n",
+                .exp = "sat\nsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (>= (abs y) 0.0))\n(assert (= x 0.1))\n(assert (= (+ x 0.2) 0.3))\n(check-sat)\n",
+                .exp = "sat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (>= (abs y) 0.0))\n(assert (= x 0.1))\n(assert (not (= (+ x 0.2) 0.3)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+            .{
+                .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (>= (abs (+ x y)) 0.0))\n(assert (= x 0.1))\n(assert (not (= (+ x 0.2) 0.3)))\n(check-sat)\n",
+                .exp = "unsat\n",
+            },
+        };
+        for (b5_cases) |tc| {
+            const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+            defer allocator.free(out);
+            try testing.expectEqualStrings(tc.exp, out);
+        }
+        // Coupled `abs(x + y) >= 0 /\ x == 0.1 /\ x + 0.2 == 0.3` must NEVER return false `unsat`:
+        const out_coupled = try smtlib.SmtLibRunner.runToString(
+            allocator,
+            "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (>= (abs (+ x y)) 0.0))\n(assert (= x 0.1))\n(assert (= (+ x 0.2) 0.3))\n(check-sat)\n",
+        );
+        defer allocator.free(out_coupled);
+        try testing.expect(std.mem.eql(u8, out_coupled, "sat\n") or std.mem.eql(u8, out_coupled, "unknown\n"));
+    }
+
+    // Blocker 7a: `> i128` `QF_LIRA` integer & real models formatted with exact arbitrary precision (NEVER `0`!)
+    {
+        const out_gv = try smtlib.SmtLibRunner.runToString(
+            allocator,
+            "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= (to_real k) 10000000000000000000000000000000000000000.0))\n(assert (= x (to_real k)))\n(check-sat)\n(get-value (k (+ k 1) x))\n",
+        );
+        defer allocator.free(out_gv);
+        try testing.expectEqualStrings(
+            "sat\n((k 10000000000000000000000000000000000000000)\n ((+ k 1) 10000000000000000000000000000000000000001)\n (x 10000000000000000000000000000000000000000.0))\n",
+            out_gv,
+        );
+
+        const out_gm = try smtlib.SmtLibRunner.runToString(
+            allocator,
+            "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= (to_real k) (- 10000000000000000000000000000000000000000.0)))\n(assert (= x (to_real k)))\n(check-sat)\n(get-model)\n",
+        );
+        defer allocator.free(out_gm);
+        try testing.expect(std.mem.indexOf(u8, out_gm, "(define-fun k () Int (- 10000000000000000000000000000000000000000))") != null);
+        try testing.expect(std.mem.indexOf(u8, out_gm, "(define-fun x () Real (- 10000000000000000000000000000000000000000.0))") != null);
+    }
+
+    // Exhaustive OOM checks across v2 blocker fixes (`check-sat-assuming` rollback, `> i128` model formatting, trans interval):
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((is_int x)))\n(assert (= (* x x) 2.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LIRA)\n(declare-const k Int)\n(declare-const x Real)\n(assert (= (to_real k) 10000000000000000000000000000000000000000.0))\n(assert (= x (to_real k)))\n(check-sat)\n(get-value (k))\n",
+            .exp = "sat\n((k 10000000000000000000000000000000000000000))\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA_TRANS)\n(declare-const x Real)\n(declare-const y Real)\n(assert (>= (abs y) 0.0))\n(assert (= x 0.1))\n(assert (= (+ x 0.2) 0.3))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
+}
+
+test "v1.8.0 v3 V2-Blocker 1: pending_assumption_nra_snap flush before mutating commands & read-only inspection" {
+    const allocator = testing.allocator;
+
+    // Exact Repro 1a: `declare-const y Real` after `sat` `check-sat-assuming` with `exp` must flush first (0 crash!)
+    {
+        const out = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(check-sat-assuming ((> (exp x) 0.0)))
+            \\(declare-const y Real)
+            \\(assert (= y 1.0))
+            \\(check-sat)
+            \\(get-model)
+            \\
+        );
+        defer allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\nsat\n(model\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "(define-fun y () Real 1.00000000)") != null);
+    }
+
+    // Read-only inspection (`get-value`, `echo`, `get-info`, `get-model`) keeps assumption model alive;
+    // subsequent `declare-const` flushes cleanly without panicking on `(get-model)`!
+    {
+        const out = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const x Real)
+            \\(check-sat-assuming ((= x 3.5) (> (exp x) 0.0)))
+            \\(get-value (x))
+            \\(echo "inspect-ok")
+            \\(get-info :name)
+            \\(get-model)
+            \\(declare-const y Real)
+            \\(get-model)
+            \\
+        );
+        defer allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "sat\n((x 3.5") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"inspect-ok\"\n(:name \"lemma\")\n") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "(define-fun y () Real") != null);
+    }
+
+    // Exact Repro 1b: `define-fun` after `sat` `check-sat-assuming` must NOT poison `init_cache`!
+    {
+        const out = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const p Bool)
+            \\(check-sat-assuming (p))
+            \\(define-fun f () Bool (> 0.0 1.0))
+            \\(assert f)
+            \\(declare-const x Real)
+            \\(assert (= x 0.0))
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out);
+        try testing.expectEqualStrings("sat\nunsat\n", out);
+    }
+
+    // Symbolic `to_real` inside `define-fun` after `check-sat-assuming` must retain its NRA atoms!
+    {
+        const out = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic ALL)
+            \\(declare-const p Bool)
+            \\(declare-const k Int)
+            \\(check-sat-assuming (p))
+            \\(define-fun f () Bool (and (> (to_real k) 1.0) (< (to_real k) 0.0)))
+            \\(assert f)
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out);
+        try testing.expectEqualStrings("sat\nunsat\n", out);
+    }
+
+    // `declare-fun`, `define-fun-rec`, `define-funs-rec`, `assert-soft`, `minimize`, `maximize`, `push`/`pop`, `reset-assertions`
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(declare-fun y () Real)\n(assert (= y 2.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(define-fun-rec g ((n Int)) Int (+ n 1))\n(declare-const y Real)\n(assert (= y 1.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(define-funs-rec ((h ((n Int)) Int)) ((+ n 2)))\n(declare-const y Real)\n(assert (= y 1.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(assert-soft (= x 1.0) :weight 1)\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(push 1)\n(declare-const y Real)\n(assert (= y 3.0))\n(check-sat)\n(pop 1)\n(check-sat)\n",
+            .exp = "sat\nsat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(reset-assertions)\n(declare-const y Real)\n(assert (= y 1.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+}
+
+test "v1.8.0 v3 V2-Blocker 2: exact BigRat -> IEEE-754 SoftFloat rounding in to_fp" {
+    const allocator = testing.allocator;
+    const rat_simplex = @import("rational_simplex.zig");
+
+    const fmax_p1 = "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858369.0";
+    // Exact IEEE-754 binary64 RNE/RNA overflow threshold `2^1024 - 2^970 = floatMax(f64) + 2^970`:
+    const fmax_ov_mid = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792.0";
+    const fmax_ov_below = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791.0";
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        // Exact CLI Repro 2a: `floatMax(f64) + 1` MUST round to finite `floatMax(f64)` under RNE & RNA!
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RNE " ++ fmax_p1 ++ ")))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RNA (- " ++ fmax_p1 ++ "))))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RNE " ++ fmax_ov_below ++ ")))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RNE " ++ fmax_ov_mid ++ ")))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RTZ " ++ fmax_ov_mid ++ ")))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.isInfinite ((_ to_fp 11 53) RTP " ++ fmax_p1 ++ ")))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        // Exact CLI Repro 2b: `Float32` / `Float16` `RTP` / `RTN` underflow MUST round to min subnormal, NEVER 0!
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.eq ((_ to_fp 8 24) RTP " ++ c_tiny ++ ") ((_ to_fp 8 24) RTP 0.0)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 8 24) RTP " ++ c_tiny ++ ") (fp #b0 #b00000000 #b00000000000000000000001)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 5 11) RTP " ++ c_tiny ++ ") (fp #b0 #b00000 #b0000000001)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 8 24) RTN (- " ++ c_tiny ++ ")) (fp #b1 #b00000000 #b00000000000000000000001)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 8 24) RNE (- " ++ c_tiny ++ ")) (_ -zero 8 24)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        // Exact CLI Repro 2c: `Float32` `RNE` double-rounding trap `1 + 3*2^-24 - 2^-60` -> `1 + 2^-23` (NOT `1 + 2^-22`)!
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.eq ((_ to_fp 8 24) RNE 1.0000001788139343252931523055281140841543674468994140625) ((_ to_fp 8 24) RNE 1.00000011920928955078125)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (fp.eq ((_ to_fp 8 24) RNE 1.0000001788139343252931523055281140841543674468994140625) ((_ to_fp 8 24) RNE 1.0000002384185791015625)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        // `Float16` `RNE` double-rounding trap `1 + 3*2^-11 - 2^-60` -> `1 + 2^-10` (`0x3C01`), NOT `1 + 2^-9` (`0x3C02`):
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 5 11) RNE 1.001464843749999999132638262011596452794037759304046630859375) (fp #b0 #b01111 #b0000000001)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+
+    // Direct unit checks on `roundBigRatToFp` across formats & rounding modes at exact midpoints/boundaries:
+    // 1. Half of min subnormal in `f16` (`2^-25`): RNE -> +0.0 (even), RNA -> 2^-24, RTP -> 2^-24, RTN -> +0.0, RTZ -> +0.0.
+    {
+        const pow25 = try rat_simplex.BigInt.shiftLeft(allocator, &rat_simplex.BigInt.one, 25);
+        var half_sub = try rat_simplex.BigRat.fromBigIntsOwned(allocator, rat_simplex.BigInt.one, pow25);
+        defer half_sub.deinit();
+        try testing.expectEqual(@as(u64, 0x0000), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .f16, &half_sub, false));
+        try testing.expectEqual(@as(u64, 0x0001), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rna, .f16, &half_sub, false));
+        try testing.expectEqual(@as(u64, 0x0001), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rtp, .f16, &half_sub, false));
+        try testing.expectEqual(@as(u64, 0x0000), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rtn, .f16, &half_sub, false));
+        try testing.expectEqual(@as(u64, 0x0000), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rtz, .f16, &half_sub, false));
+    }
+    // 2. Subnormal-to-normal carry midpoint in `f16`: `2^-14 - 2^-25` = `(2^11 - 1) / 2^25`.
+    {
+        const num = try rat_simplex.BigInt.fromInt(allocator, (1 << 11) - 1);
+        const den = try rat_simplex.BigInt.shiftLeft(allocator, &rat_simplex.BigInt.one, 25);
+        var r = try rat_simplex.BigRat.fromBigIntsOwned(allocator, num, den);
+        defer r.deinit();
+        try testing.expectEqual(@as(u64, 0x0400), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .f16, &r, false));
+        try testing.expectEqual(@as(u64, 0x03FF), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rtz, .f16, &r, false));
+    }
+    // 3. `f16` overflow boundary: maxFinite = `65504`, threshold = `65520` (`65504 + 16`).
+    {
+        var r_below = rat_simplex.BigRat.fromSmallInt(65519);
+        var r_mid = rat_simplex.BigRat.fromSmallInt(65520);
+        try testing.expectEqual(@as(u64, 0x7BFF), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .f16, &r_below, false));
+        try testing.expectEqual(@as(u64, 0x7C00), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .f16, &r_mid, false));
+        try testing.expectEqual(@as(u64, 0x7BFF), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .f16, &r_mid, true));
+        try testing.expectEqual(@as(u64, 0x7BFF), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rtz, .f16, &r_mid, false));
+    }
+    // 4. `fp8_e4m3fn` (`448` max finite, midpoint `464`) & `fp4_e2m1` (`6.0` max finite):
+    {
+        var r464 = rat_simplex.BigRat.fromSmallInt(464);
+        var r465 = rat_simplex.BigRat.fromSmallInt(465);
+        try testing.expectEqual(@as(u64, 0x7E), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .fp8_e4m3fn, &r464, false));
+        try testing.expectEqual(@as(u64, 0x7F), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rna, .fp8_e4m3fn, &r464, false));
+        try testing.expectEqual(@as(u64, 0x7E), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rna, .fp8_e4m3fn, &r464, true));
+        try testing.expectEqual(@as(u64, 0x7F), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .fp8_e4m3fn, &r465, false));
+        var r100 = rat_simplex.BigRat.fromSmallInt(100);
+        try testing.expectEqual(@as(u64, 0x7), try smtlib.SmtLibRunner.roundBigRatToFp(allocator, .rne, .fp4_e2m1, &r100, false));
+    }
+}
+
+test "v1.8.0 v3 V2-Blocker 3: exact BigRat constant & linear folding in + / - / * before f64 overflow check" {
+    const allocator = testing.allocator;
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+    const c_huge = "1" ++ ("0" ** 400) ++ ".0";
+
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        // Exact Repro 3a: `((_ to_fp 11 53) RNE (- 10^400 10^400))` == `+0.0` (no `UnsupportedTerm`!)
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 11 53) RNE (- " ++ c_huge ++ " " ++ c_huge ++ ")) (_ +zero 11 53)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        // Exact Repro 3b: `(log (+ 1.0 (- 10^400 10^400))) == (log 1.0)` -> `sat`!
+        .{
+            .scr = "(set-logic ALL)\n(assert (= (log (+ 1.0 (- " ++ c_huge ++ " " ++ c_huge ++ "))) (log 1.0)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        // Exact cancellation in `+`, symbolic `(- (+ x 10^400) 10^400)`, and `(* 10^-400 (* 10^400 x))`:
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 11 53) RNE (+ " ++ c_huge ++ " (- " ++ c_huge ++ "))) (_ +zero 11 53)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= (- (+ x " ++ c_huge ++ ") " ++ c_huge ++ ") 4.5))\n(check-sat)\n(get-value (x (- " ++ c_huge ++ " " ++ c_huge ++ ")))\n",
+            .exp = "sat\n((x 4.50000000)\n ((- " ++ c_huge ++ " " ++ c_huge ++ ") 0.00000000))\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= (* " ++ c_tiny ++ " (* " ++ c_huge ++ " x)) 9.0))\n(assert (= x 9.0))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+
+    // Soundness guard: coupled 2-var nonlinear `x*y = 1 + 1e-17 /\ x*y = 1.0` MUST NEVER return false `sat`!
+    {
+        const out = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (* x y) (+ 1.0 0.00000000000000001)))
+            \\(assert (= (* x y) 1.0))
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out);
+        try testing.expect(!std.mem.eql(u8, out, "sat\n"));
+    }
+}
+
+test "v1.8.0 v3 V2-Blocker 4: variable-free Real assertions fold cleanly & never skip solveNraLoop" {
+    const allocator = testing.allocator;
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+    const c_huge = "1" ++ ("0" ** 400) ++ ".0";
+
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        // Exact Repro 4a-d:
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (= (* " ++ c_tiny ++ " " ++ c_huge ++ ") 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (= 1.0 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (< 1.0 1.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (= (* " ++ c_tiny ++ " " ++ c_huge ++ ") 1.0))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        // Additional ground Real comparisons, huge exact rationals, mixed FP, and named unsat cores:
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (> 1.0 1.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (<= 1.0 1.0))\n(assert (>= 1.0 1.0))\n(assert (distinct 1.0 0.0))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (< " ++ c_huge ++ " (+ " ++ c_huge ++ " 1.0)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (> " ++ c_huge ++ " (+ " ++ c_huge ++ " 1.0)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const a Float32)\n(assert (fp.eq a ((_ to_fp 8 24) RNE 1.0)))\n(assert (= 1.0 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(set-option :produce-unsat-cores true)\n(assert (! (= 1.0 0.0) :named bad_ground))\n(check-sat)\n(get-unsat-core)\n",
+            .exp = "unsat\n(bad_ground)\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+}
+
+test "v1.8.0 v3 V2-Blockers 1-4 exhaustive OOM safety" {
+    const allocator = testing.allocator;
+    const rat_simplex = @import("rational_simplex.zig");
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+    const c_huge = "1" ++ ("0" ** 400) ++ ".0";
+
+    // Direct OOM sweep on `roundBigRatToFp` with arbitrary-precision `.big` rationals:
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(alloc: Allocator) !void {
+            var r = try rat_simplex.BigRat.parseDecimal(alloc, "1.0000001788139343252931523055281140841543674468994140625");
+            defer r.deinit();
+            const bits32 = try smtlib.SmtLibRunner.roundBigRatToFp(alloc, .rne, .f32, &r, false);
+            try testing.expectEqual(@as(u64, 0x3F80_0001), bits32);
+        }
+    }.run, .{});
+
+    // End-to-end SMT-LIB2 OOM sweeps across all 4 V2-Blocker fixes:
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(check-sat-assuming ((> (exp x) 0.0)))\n(declare-const y Real)\n(assert (= y 1.0))\n(check-sat)\n",
+            .exp = "sat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp 11 53) RNE (- " ++ c_huge ++ " " ++ c_huge ++ ")) (_ +zero 11 53)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(assert (= (* " ++ c_tiny ++ " " ++ c_huge ++ ") 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
+}
+
+test "v1.8.0 v4 V3-Blocker 1: transcendental terms preserve exact BigRat & mixed-operand defense-in-depth" {
+    const allocator = testing.allocator;
+    const c_tiny = "0." ++ ("0" ** 399) ++ "1";
+
+    // SAT formulas combining transcendental terms with folded exact-BigRat constants MUST NEVER return `unsat`:
+    for ([_][]const u8{
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (> (exp x) 1.0))\n(assert (< (exp x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (> (exp x) 1.0))\n(assert (< (exp x) (/ 100000000000000001.0 100000000000000000.0)))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= (exp x) " ++ c_tiny ++ "))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (> (exp (log (+ 1.0 0.00000000000000001))) 1.0))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expect(std.mem.eql(u8, out, "sat\n") or std.mem.eql(u8, out, "unknown\n"));
+    }
+
+    // UNSAT formulas combining transcendental terms with folded exact-BigRat constants MUST NEVER return `sat`:
+    for ([_][]const u8{
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (exp x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= (exp 0.0) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (* (+ 1.0 0.00000000000000001) (exp x)) 1.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (+ (exp x) (+ 1.0 0.00000000000000001)) 2.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (- (exp x) (+ 1.0 0.00000000000000001)) 0.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (/ (exp x) (+ 1.0 0.00000000000000001)) 1.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (sqrt x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (sin x) " ++ c_tiny ++ "))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 1.0))\n(assert (= (log x) " ++ c_tiny ++ "))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= (exp (log (+ 1.0 0.00000000000000001))) 1.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= x (+ 1.0 0.00000000000000001)))\n(assert (= (exp x) (exp 1.0)))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expect(std.mem.eql(u8, out, "unsat\n") or std.mem.eql(u8, out, "unknown\n"));
+    }
+
+    // Certified UNSAT cases that must prove exact `unsat`:
+    for ([_][]const u8{
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (<= (exp x) 1.0))\n(assert (>= (exp x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(assert (= (exp x) 0.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const y Real)\n(assert (= (log (- 1.0 (+ 1.0 0.00000000000000001))) y))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x (- 0.0 " ++ c_tiny ++ ")))\n(assert (= (rsqrt (+ x " ++ c_tiny ++ ")) y))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+}
+
+test "v1.8.0 v4 V3-Blocker 2: unconditional matchesF64Exact & exact BigRat certification in QF_NRA" {
+    const allocator = testing.allocator;
+
+    // Exact-rational linear relaxation proves certified `unsat` on all 4 V3-Blocker 2 repros + `to_real` > 2^53:
+    for ([_][]const u8{
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) (* 1.000000000931322574615478515625 1.000000000931322574615478515625)))\n(assert (= (* x y) 1.00000000186264514923095703125))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) 1.00000000000000001))\n(assert (= (* x y) 1.0))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* 1.00000000000000001 (* x y)) 1.0))\n(assert (= (* x y) 1.0))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) 1.0))\n(assert (= (/ (* x y) 1.00000000000000001) 1.0))\n(check-sat)\n",
+        "(set-logic ALL)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) (to_real 9007199254740993)))\n(assert (= (* x y) (to_real 9007199254740992)))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings("unsat\n", out);
+    }
+
+    // Nonlinear UNSAT systems whose linear relaxation is SAT MUST NEVER return false `sat`:
+    for ([_][]const u8{
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= x 1.0))\n(assert (= y 1.0))\n(assert (= (* x y) 1.00000000000000001))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (+ (* x x) (* y y)) 2.0))\n(assert (= (* x y) 1.00000000000000001))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* (+ x 1.00000000000000001) (+ y 1.0)) 1.0))\n(assert (= x 0.0))\n(assert (= y 0.0))\n(check-sat)\n",
+        "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* (+ (* x y) 1.0) (+ (* x y) 1.0)) 4.0))\n(assert (= (+ (* x y) 0.00000000000000001) 1.0))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expect(std.mem.eql(u8, out, "unsat\n") or std.mem.eql(u8, out, "unknown\n"));
+    }
+
+    // Exact Krawczyk SAT certification and scoped push/pop + check-sat-assuming restoration stay intact:
+    {
+        const out1 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (+ (* x x) (* y y)) 1.0))
+            \\(assert (= x y))
+            \\(assert (> x 0.0))
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out1);
+        try testing.expectEqualStrings("sat\n", out1);
+
+        const out2 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (* x y) 1.0))
+            \\(check-sat)
+            \\(push 1)
+            \\(assert (= (* x y) 1.00000000000000001))
+            \\(check-sat)
+            \\(pop 1)
+            \\(assert (= (+ (* x x) (* y y)) 2.0))
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out2);
+        try testing.expectEqualStrings("sat\nunsat\nsat\n", out2);
+
+        const out3 = try smtlib.SmtLibRunner.runToString(allocator,
+            \\(set-logic QF_NRA)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(assert (= (* x y) 1.0))
+            \\(check-sat-assuming ((= (* x y) 1.00000000000000001)))
+            \\(check-sat)
+            \\
+        );
+        defer allocator.free(out3);
+        try testing.expectEqualStrings("unsat\nsat\n", out3);
+    }
+}
+
+test "v1.8.0 v4 polish: to_fp_sat honors satfinite on computed .int expressions" {
+    const allocator = testing.allocator;
+    for ([_][]const u8{
+        "(set-logic ALL)\n(assert (= ((_ to_fp_sat 4 4) RNE (- 0 500)) ((_ to_fp 4 4) RNE (- 448.0))))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (fp.isNaN ((_ to_fp 4 4) RNE (- 0 500))))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp_sat 4 4) RTZ (- 0 500)) ((_ to_fp 4 4) RNE (- 448.0))))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp_sat 4 4) RNE (+ 250 250)) ((_ to_fp 4 4) RNE 448.0)))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp_sat 2 2) RNE (- 0 100)) ((_ to_fp 2 2) RNE (- 6.0))))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp_sat 5 3) RNE (- 0 100000)) ((_ to_fp 5 3) RNE (- 57344.0))))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp 11 53) RNE (+ 9007199254740992 1)) ((_ to_fp 11 53) RNE 9007199254740992.0)))\n(check-sat)\n",
+        "(set-logic ALL)\n(assert (= ((_ to_fp 11 53) RNA (+ 9007199254740992 1)) ((_ to_fp 11 53) RNE 9007199254740994.0)))\n(check-sat)\n",
+    }) |scr| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings("sat\n", out);
+    }
+}
+
+test "v1.8.0 v4 V3-Blockers 1-2 & to_fp_sat .int exhaustive OOM safety" {
+    const allocator = testing.allocator;
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (<= (exp x) 1.0))\n(assert (>= (exp x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(declare-const x Real)\n(assert (= x 0.0))\n(assert (= (exp x) (+ 1.0 0.00000000000000001)))\n(check-sat)\n",
             .exp = "unknown\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) (* 1.000000000931322574615478515625 1.000000000931322574615478515625)))\n(assert (= (* x y) 1.00000000186264514923095703125))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_NRA)\n(declare-const x Real)\n(declare-const y Real)\n(assert (= (* x y) 1.0))\n(assert (= (/ (* x y) 1.00000000000000001) 1.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic ALL)\n(assert (= ((_ to_fp_sat 4 4) RNE (- 0 500)) ((_ to_fp 4 4) RNE (- 448.0))))\n(check-sat)\n",
+            .exp = "sat\n",
         },
     }) |oom_tc| {
         try testing.checkAllAllocationFailures(allocator, struct {

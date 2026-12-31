@@ -25,6 +25,8 @@ const qe_mod = @import("qe.zig");
 const chc_mod = @import("chc.zig");
 const simplex_mod = @import("simplex.zig");
 const trans_mod = @import("transcendental.zig");
+const rat_simplex = @import("rational_simplex.zig");
+const alg_real = @import("algebraic_real.zig");
 
 pub const SmtLibError = smt_mod.Error || fp_mod.FpError || error{
     ParseError,
@@ -183,41 +185,202 @@ const EvalVal = union(enum) {
 const LinearReal = struct {
     terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty,
     constant: f64 = 0.0,
+    rat_terms: std.ArrayList(rat_simplex.Term) = .empty,
+    rat_const: rat_simplex.BigRat = rat_simplex.BigRat.zero,
+    has_exact_rat: bool = true,
     def_lit: ?sat.Lit = null,
 
     fn deinit(self: *LinearReal, allocator: Allocator) void {
         self.terms.deinit(allocator);
+        for (self.rat_terms.items) |*t| t.deinit();
+        self.rat_terms.deinit(allocator);
+        self.rat_const.deinit();
     }
 
     fn clone(self: *const LinearReal, allocator: Allocator) Allocator.Error!LinearReal {
-        var copy: LinearReal = .{ .constant = self.constant, .def_lit = self.def_lit };
+        var copy: LinearReal = .{
+            .constant = self.constant,
+            .has_exact_rat = self.has_exact_rat,
+            .def_lit = self.def_lit,
+        };
         errdefer copy.deinit(allocator);
         try copy.terms.appendSlice(allocator, self.terms.items);
+        if (self.has_exact_rat) {
+            copy.rat_const = try self.rat_const.clone(allocator);
+            for (self.rat_terms.items) |*t| {
+                var tc = try t.clone(allocator);
+                errdefer tc.deinit();
+                try copy.rat_terms.append(allocator, tc);
+            }
+        }
         return copy;
     }
 
-    fn addScaled(self: *LinearReal, allocator: Allocator, other: *const LinearReal, scale: f64) Allocator.Error!void {
-        if (scale == 0.0) return;
-        self.constant += other.constant * scale;
-        for (other.terms.items) |t| {
-            const sc = t.coeff * scale;
-            if (sc == 0.0) continue;
+    fn appendRatTerm(self: *LinearReal, allocator: Allocator, var_id: u32, coeff: *const rat_simplex.BigRat) Allocator.Error!void {
+        if (!self.has_exact_rat or coeff.isZero()) return;
+        for (self.rat_terms.items, 0..) |*dst, idx| {
+            if (dst.var_id == var_id) {
+                const sum = try rat_simplex.BigRat.add(allocator, &dst.coeff, coeff);
+                dst.coeff.deinit();
+                if (sum.isZero()) {
+                    _ = self.rat_terms.orderedRemove(idx);
+                } else {
+                    dst.coeff = sum;
+                }
+                return;
+            }
+        }
+        var cc = try coeff.clone(allocator);
+        errdefer cc.deinit();
+        try self.rat_terms.append(allocator, .{ .var_id = var_id, .coeff = cc });
+    }
+
+    fn appendVar(self: *LinearReal, allocator: Allocator, var_id: u32, coeff: f64, rat_coeff: *const rat_simplex.BigRat) Allocator.Error!void {
+        if (coeff != 0.0) {
             var found = false;
             for (self.terms.items, 0..) |*dst, idx| {
-                if (dst.var_id == t.var_id) {
-                    dst.coeff += sc;
-                    if (dst.coeff == 0.0) {
-                        _ = self.terms.orderedRemove(idx);
-                    }
+                if (dst.var_id == var_id) {
+                    dst.coeff += coeff;
+                    if (dst.coeff == 0.0) _ = self.terms.orderedRemove(idx);
                     found = true;
                     break;
                 }
             }
-            if (!found) try self.terms.append(allocator, .{ .var_id = t.var_id, .coeff = sc });
+            if (!found) try self.terms.append(allocator, .{ .var_id = var_id, .coeff = coeff });
+        }
+        try self.appendRatTerm(allocator, var_id, rat_coeff);
+    }
+
+    fn appendUnitVar(self: *LinearReal, allocator: Allocator, var_id: u32) Allocator.Error!void {
+        try self.appendVar(allocator, var_id, 1.0, &rat_simplex.BigRat.one);
+    }
+
+    fn syncF64FromExactRat(self: *LinearReal, allocator: Allocator) Allocator.Error!void {
+        if (!self.has_exact_rat) return;
+        self.constant = self.rat_const.toF64Approx();
+        self.terms.clearRetainingCapacity();
+        for (self.rat_terms.items) |*rt| {
+            const cf = rt.coeff.toF64Approx();
+            if (cf != 0.0) {
+                try self.terms.append(allocator, .{ .var_id = rt.var_id, .coeff = cf });
+            }
         }
     }
 
+    fn bigRatMatchesF64Exact(allocator: Allocator, r: *const rat_simplex.BigRat, f: f64) Allocator.Error!bool {
+        if (!std.math.isFinite(f)) return false;
+        var fr = rat_simplex.BigRat.fromF64Exact(allocator, f) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NonFinite => return false,
+        };
+        defer fr.deinit();
+        return rat_simplex.BigRat.eql(&fr, r);
+    }
+
+    fn linearFormsMatchF64Exact(
+        allocator: Allocator,
+        f64_terms: []const nia_mod.NraSolver.Term,
+        f64_const: f64,
+        rat_terms: []const rat_simplex.Term,
+        rat_const: *const rat_simplex.BigRat,
+    ) Allocator.Error!bool {
+        if (!(try bigRatMatchesF64Exact(allocator, rat_const, f64_const))) return false;
+        var nz_f: usize = 0;
+        for (f64_terms) |ft| {
+            if (!std.math.isFinite(ft.coeff)) return false;
+            if (ft.coeff != 0.0) nz_f += 1;
+        }
+        var nz_r: usize = 0;
+        for (rat_terms) |*rt| {
+            if (!rt.coeff.isZero()) nz_r += 1;
+        }
+        if (nz_f != nz_r) return false;
+        for (rat_terms) |*rt| {
+            if (rt.coeff.isZero()) continue;
+            var matched_cnt: usize = 0;
+            for (f64_terms) |ft| {
+                if (ft.var_id == rt.var_id and ft.coeff != 0.0) {
+                    if (!(try bigRatMatchesF64Exact(allocator, &rt.coeff, ft.coeff))) return false;
+                    matched_cnt += 1;
+                }
+            }
+            if (matched_cnt != 1) return false;
+        }
+        return true;
+    }
+
+    fn matchesF64Exact(self: *const LinearReal, allocator: Allocator) Allocator.Error!bool {
+        if (!self.has_exact_rat) return true;
+        return linearFormsMatchF64Exact(allocator, self.terms.items, self.constant, self.rat_terms.items, &self.rat_const);
+    }
+
+    fn addScaledWithRat(
+        self: *LinearReal,
+        allocator: Allocator,
+        other: *const LinearReal,
+        scale: f64,
+        rat_scale_opt: ?*const rat_simplex.BigRat,
+    ) Allocator.Error!void {
+        if (self.has_exact_rat and other.has_exact_rat and rat_scale_opt != null) {
+            const rs_val = rat_scale_opt.?;
+            if (rs_val.isZero()) return;
+            var cprod = try rat_simplex.BigRat.mul(allocator, &other.rat_const, rs_val);
+            defer cprod.deinit();
+            const nc = try rat_simplex.BigRat.add(allocator, &self.rat_const, &cprod);
+            self.rat_const.deinit();
+            self.rat_const = nc;
+            for (other.rat_terms.items) |*t| {
+                var sc = try rat_simplex.BigRat.mul(allocator, &t.coeff, rs_val);
+                defer sc.deinit();
+                try self.appendRatTerm(allocator, t.var_id, &sc);
+            }
+            // Always recompute `f64` fields from exact `BigRat` so rounded scales (e.g. `1 + 10^-17`),
+            // `+inf - +inf`, underflowed scales, and exact cancellations never leave stale/drifted `f64`!
+            try self.syncF64FromExactRat(allocator);
+            return;
+        }
+        self.has_exact_rat = false;
+        if (scale != 0.0) {
+            self.constant += other.constant * scale;
+            for (other.terms.items) |t| {
+                const sc = t.coeff * scale;
+                if (sc == 0.0) continue;
+                var found = false;
+                for (self.terms.items, 0..) |*dst, idx| {
+                    if (dst.var_id == t.var_id) {
+                        dst.coeff += sc;
+                        if (dst.coeff == 0.0) {
+                            _ = self.terms.orderedRemove(idx);
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) try self.terms.append(allocator, .{ .var_id = t.var_id, .coeff = sc });
+            }
+        }
+    }
+
+    fn addScaled(self: *LinearReal, allocator: Allocator, other: *const LinearReal, scale: f64) Allocator.Error!void {
+        if (scale == 1.0) return self.addScaledWithRat(allocator, other, 1.0, &rat_simplex.BigRat.one);
+        if (scale == -1.0) return self.addScaledWithRat(allocator, other, -1.0, &rat_simplex.BigRat.neg_one);
+        if (scale == 0.0) return;
+        var rs_val = rat_simplex.BigRat.fromF64Exact(allocator, scale) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NonFinite => return self.addScaledWithRat(allocator, other, scale, null),
+        };
+        defer rs_val.deinit();
+        return self.addScaledWithRat(allocator, other, scale, &rs_val);
+    }
+
+    fn isConstRat(self: *const LinearReal) ?*const rat_simplex.BigRat {
+        if (!self.has_exact_rat) return null;
+        for (self.rat_terms.items) |*t| if (!t.coeff.isZero()) return null;
+        return &self.rat_const;
+    }
+
     fn isExactF64Mul(a: f64, b: f64) bool {
+        if (!std.math.isFinite(a) or !std.math.isFinite(b)) return false;
         if (a == 0.0 or b == 0.0) return true;
         const p = a * b;
         // Require `|p| >= 2^-968` so `e_a + e_b >= -1074` (`floatTrueMin(f64)`), guaranteeing
@@ -256,6 +419,9 @@ const LinearReal = struct {
 
     fn isConst(self: *const LinearReal) ?f64 {
         for (self.terms.items) |t| if (t.coeff != 0.0) return null;
+        if (self.has_exact_rat) {
+            for (self.rat_terms.items) |*t| if (!t.coeff.isZero()) return null;
+        }
         return self.constant;
     }
 };
@@ -348,6 +514,8 @@ const DefinedFun = struct {
     ret_sort: Sort,
     body: OwnedSExpr,
     cached_val: ?EvalVal = null,
+    cached_nra_atoms_len: usize = 0,
+    cached_nra_vars_len: usize = 0,
 
     fn deinit(self: *DefinedFun, allocator: Allocator) void {
         if (self.cached_val) |*cv| cv.deinit(allocator);
@@ -386,6 +554,44 @@ const NraAtom = struct {
     strict_neg: bool,
     req_vars: []u32 = &.{},
     branch_guards: []sat.Lit = &.{},
+    rat_terms: []rat_simplex.Term = &.{},
+    rat_rhs: rat_simplex.BigRat = rat_simplex.BigRat.zero,
+    has_exact_rat: bool = false,
+
+    fn matchesF64Exact(self: *const NraAtom, allocator: Allocator) Allocator.Error!bool {
+        if (!self.has_exact_rat) return true;
+        return LinearReal.linearFormsMatchF64Exact(allocator, self.terms, self.rhs, self.rat_terms, &self.rat_rhs);
+    }
+
+    fn deinit(self: *NraAtom, allocator: Allocator) void {
+        allocator.free(self.terms);
+        if (self.req_vars.len > 0) allocator.free(self.req_vars);
+        if (self.branch_guards.len > 0) allocator.free(self.branch_guards);
+        for (self.rat_terms) |*t| t.deinit();
+        if (self.rat_terms.len > 0) allocator.free(self.rat_terms);
+        self.rat_rhs.deinit();
+    }
+};
+
+const ExactLinearEq = struct {
+    owner_var: u32,
+    aux_prod_var: ?u32 = null,
+    terms: []rat_simplex.Term,
+    rhs: rat_simplex.BigRat,
+
+    fn isExactF64(self: *const ExactLinearEq, allocator: Allocator) Allocator.Error!bool {
+        if (!(try LinearReal.bigRatMatchesF64Exact(allocator, &self.rhs, self.rhs.toF64Approx()))) return false;
+        for (self.terms) |*t| {
+            if (!(try LinearReal.bigRatMatchesF64Exact(allocator, &t.coeff, t.coeff.toF64Approx()))) return false;
+        }
+        return true;
+    }
+
+    fn deinit(self: *ExactLinearEq, allocator: Allocator) void {
+        for (self.terms) |*t| t.deinit();
+        if (self.terms.len > 0) allocator.free(self.terms);
+        self.rhs.deinit();
+    }
 };
 
 const NlsatCache = struct {
@@ -568,6 +774,12 @@ pub const SmtLibRunner = struct {
     nra_atoms: std.ArrayList(NraAtom) = .empty,
     nra_prod_cache: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     last_nra_model: ?[]f64 = null,
+    last_exact_real_model: ?[]rat_simplex.BigRat = null,
+    last_exact_int_model: std.AutoHashMapUnmanaged(u32, rat_simplex.BigInt) = .empty,
+    exact_nra_eqs: std.ArrayList(ExactLinearEq) = .empty,
+    exact_nra_valid: bool = true,
+    int_to_real_var: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    real_var_is_int: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     nlsat_cache: ?NlsatCache = null,
 
     fp_engine: fp_mod.FpTheoryEngine,
@@ -590,6 +802,7 @@ pub const SmtLibRunner = struct {
     div_defs: std.ArrayList(DivVarDef) = .empty,
     nra_branch_guards: std.ArrayList(sat.Lit) = .empty,
     retired_assumption_guards: std.ArrayList(sat.Lit) = .empty,
+    pending_assumption_nra_snap: ?NraScopeSnap = null,
     nra_scope_stack: std.ArrayList(NraScopeSnap) = .empty,
     trans_objectives: std.ArrayList(TransObjectiveSpec) = .empty,
     last_trans_obj_bounds: std.ArrayList(trans_mod.RealInterval) = .empty,
@@ -640,9 +853,15 @@ pub const SmtLibRunner = struct {
         op: trans_mod.UnaryOp,
         arg_terms: []nia_mod.NraSolver.Term,
         arg_const: f64,
+        arg_rat_terms: []rat_simplex.Term = &.{},
+        arg_rat_const: rat_simplex.BigRat = rat_simplex.BigRat.zero,
+        has_exact_rat: bool = false,
 
         fn deinit(self: *TransVarDef, allocator: Allocator) void {
             if (self.arg_terms.len > 0) allocator.free(self.arg_terms);
+            for (self.arg_rat_terms) |*t| t.deinit();
+            if (self.arg_rat_terms.len > 0) allocator.free(self.arg_rat_terms);
+            self.arg_rat_const.deinit();
         }
     };
 
@@ -654,10 +873,21 @@ pub const SmtLibRunner = struct {
         num_const: f64,
         den_terms: []nia_mod.NraSolver.Term,
         den_const: f64,
+        num_rat_terms: []rat_simplex.Term = &.{},
+        num_rat_const: rat_simplex.BigRat = rat_simplex.BigRat.zero,
+        den_rat_terms: []rat_simplex.Term = &.{},
+        den_rat_const: rat_simplex.BigRat = rat_simplex.BigRat.zero,
+        has_exact_rat: bool = false,
 
         fn deinit(self: *DivVarDef, allocator: Allocator) void {
             if (self.num_terms.len > 0) allocator.free(self.num_terms);
             if (self.den_terms.len > 0) allocator.free(self.den_terms);
+            for (self.num_rat_terms) |*t| t.deinit();
+            if (self.num_rat_terms.len > 0) allocator.free(self.num_rat_terms);
+            self.num_rat_const.deinit();
+            for (self.den_rat_terms) |*t| t.deinit();
+            if (self.den_rat_terms.len > 0) allocator.free(self.den_rat_terms);
+            self.den_rat_const.deinit();
         }
     };
 
@@ -668,8 +898,16 @@ pub const SmtLibRunner = struct {
         nra_atoms_len: usize,
         trans_defs_len: usize,
         div_defs_len: usize,
+        exact_nra_eqs_len: usize,
+        exact_nra_valid: bool,
         had_inexact_real_split: bool,
     };
+
+    fn clearExactIntModel(self: *SmtLibRunner) void {
+        var it = self.last_exact_int_model.valueIterator();
+        while (it.next()) |vp| vp.deinit();
+        self.last_exact_int_model.clearRetainingCapacity();
+    }
 
     pub fn deinit(self: *SmtLibRunner) void {
         if (self.parallel_pool) |pp| {
@@ -694,11 +932,17 @@ pub const SmtLibRunner = struct {
         self.fp_engine.deinit();
         if (self.nlsat_cache) |*nc| nc.deinit(self.allocator);
         if (self.last_nra_model) |m| self.allocator.free(m);
-        for (self.nra_atoms.items) |na| {
-            self.allocator.free(na.terms);
-            if (na.req_vars.len > 0) self.allocator.free(na.req_vars);
-            if (na.branch_guards.len > 0) self.allocator.free(na.branch_guards);
+        if (self.last_exact_real_model) |em| {
+            for (em) |*v| v.deinit();
+            if (em.len > 0) self.allocator.free(em);
         }
+        self.clearExactIntModel();
+        self.last_exact_int_model.deinit(self.allocator);
+        for (self.exact_nra_eqs.items) |*eq| eq.deinit(self.allocator);
+        self.exact_nra_eqs.deinit(self.allocator);
+        self.int_to_real_var.deinit(self.allocator);
+        self.real_var_is_int.deinit(self.allocator);
+        for (self.nra_atoms.items) |*na| na.deinit(self.allocator);
         self.nra_atoms.deinit(self.allocator);
         self.nra_prod_cache.deinit(self.allocator);
         self.nra_solver.deinit();
@@ -836,19 +1080,112 @@ pub const SmtLibRunner = struct {
         return self.last_unsat_core_names.items.len;
     }
 
+    fn captureNraScopeSnap(self: *const SmtLibRunner) NraScopeSnap {
+        return .{
+            .nra_vars_len = self.nra_solver.vars.items.len,
+            .nra_ineqs_len = self.nra_solver.ineqs.items.len,
+            .nra_prods_len = self.nra_solver.prods.items.len,
+            .nra_atoms_len = self.nra_atoms.items.len,
+            .trans_defs_len = self.trans_defs.items.len,
+            .div_defs_len = self.div_defs.items.len,
+            .exact_nra_eqs_len = self.exact_nra_eqs.items.len,
+            .exact_nra_valid = self.exact_nra_valid,
+            .had_inexact_real_split = self.had_inexact_real_split,
+        };
+    }
+
+    fn restoreNraScopeSnap(self: *SmtLibRunner, snap: NraScopeSnap) void {
+        self.had_inexact_real_split = snap.had_inexact_real_split;
+        self.exact_nra_valid = snap.exact_nra_valid;
+        while (self.exact_nra_eqs.items.len > snap.exact_nra_eqs_len) {
+            var eq = self.exact_nra_eqs.pop().?;
+            eq.deinit(self.allocator);
+        }
+        while (self.div_defs.items.len > snap.div_defs_len) {
+            var dd = self.div_defs.pop().?;
+            dd.deinit(self.allocator);
+        }
+        while (self.trans_defs.items.len > snap.trans_defs_len) {
+            var td = self.trans_defs.pop().?;
+            td.deinit(self.allocator);
+        }
+        const popped_atoms = self.nra_atoms.items.len > snap.nra_atoms_len;
+        const popped_vars = self.nra_solver.vars.items.len > snap.nra_vars_len;
+        while (self.nra_atoms.items.len > snap.nra_atoms_len) {
+            var na = self.nra_atoms.pop().?;
+            na.deinit(self.allocator);
+        }
+        while (self.nra_solver.ineqs.items.len > snap.nra_ineqs_len) {
+            const iq = self.nra_solver.ineqs.pop().?;
+            self.nra_solver.allocator.free(iq.terms);
+        }
+        if (self.nra_solver.prods.items.len > snap.nra_prods_len) {
+            self.nra_solver.prods.shrinkRetainingCapacity(snap.nra_prods_len);
+            var it = self.nra_prod_cache.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* >= snap.nra_vars_len) {
+                    self.nra_prod_cache.removeByPtr(kv.key_ptr);
+                }
+            }
+        }
+        if (popped_vars) {
+            self.nra_solver.vars.shrinkRetainingCapacity(snap.nra_vars_len);
+            if (self.last_nra_model) |m| {
+                if (m.len > snap.nra_vars_len) {
+                    self.allocator.free(m);
+                    self.last_nra_model = null;
+                }
+            }
+            if (self.last_exact_real_model) |em| {
+                if (em.len > snap.nra_vars_len) {
+                    for (em) |*v| v.deinit();
+                    if (em.len > 0) self.allocator.free(em);
+                    self.last_exact_real_model = null;
+                }
+            }
+            var rit = self.real_var_is_int.iterator();
+            while (rit.next()) |kv| {
+                if (kv.key_ptr.* >= snap.nra_vars_len) {
+                    _ = self.int_to_real_var.remove(kv.value_ptr.*);
+                    self.real_var_is_int.removeByPtr(kv.key_ptr);
+                }
+            }
+            for (self.fun_list.items) |*f| {
+                if (f.const_real_var) |rv| {
+                    if (rv >= snap.nra_vars_len) f.const_real_var = null;
+                }
+            }
+        }
+        if (popped_atoms or popped_vars) {
+            for (self.defined_fun_list.items) |*df| {
+                if (df.cached_val != null and (df.cached_nra_atoms_len > snap.nra_atoms_len or df.cached_nra_vars_len > snap.nra_vars_len)) {
+                    df.cached_val.?.deinit(self.allocator);
+                    df.cached_val = null;
+                    df.cached_nra_atoms_len = 0;
+                    df.cached_nra_vars_len = 0;
+                }
+            }
+        }
+        if (self.nlsat_cache) |*nc| {
+            if (nc.synced_vars > snap.nra_vars_len or nc.synced_ineqs > snap.nra_ineqs_len or nc.synced_prods > snap.nra_prods_len) {
+                nc.deinit(self.allocator);
+                self.nlsat_cache = null;
+            }
+        }
+    }
+
+    fn hasNraState(self: *const SmtLibRunner) bool {
+        return self.nra_solver.vars.items.len > 0 or
+            self.nra_atoms.items.len > 0 or
+            self.nra_solver.ineqs.items.len > 0 or
+            self.exact_nra_eqs.items.len > 0;
+    }
+
     pub fn pushScopes(self: *SmtLibRunner, levels: u32) SmtLibError!void {
         self.has_non_horn_cmds = true;
         try self.flushRetiredAssumptionGuards();
         for (0..levels) |_| {
-            const snap: NraScopeSnap = .{
-                .nra_vars_len = self.nra_solver.vars.items.len,
-                .nra_ineqs_len = self.nra_solver.ineqs.items.len,
-                .nra_prods_len = self.nra_solver.prods.items.len,
-                .nra_atoms_len = self.nra_atoms.items.len,
-                .trans_defs_len = self.trans_defs.items.len,
-                .div_defs_len = self.div_defs.items.len,
-                .had_inexact_real_split = self.had_inexact_real_split,
-            };
+            const snap = self.captureNraScopeSnap();
             try self.nra_scope_stack.append(self.allocator, snap);
             errdefer _ = self.nra_scope_stack.pop();
             try self.smt.push();
@@ -865,48 +1202,7 @@ pub const SmtLibRunner = struct {
         if (self.nra_scope_stack.items.len > cur_depth) {
             const snap = self.nra_scope_stack.items[cur_depth];
             self.nra_scope_stack.shrinkRetainingCapacity(cur_depth);
-            self.had_inexact_real_split = snap.had_inexact_real_split;
-            while (self.div_defs.items.len > snap.div_defs_len) {
-                var dd = self.div_defs.pop().?;
-                dd.deinit(self.allocator);
-            }
-            while (self.trans_defs.items.len > snap.trans_defs_len) {
-                var td = self.trans_defs.pop().?;
-                td.deinit(self.allocator);
-            }
-            while (self.nra_atoms.items.len > snap.nra_atoms_len) {
-                const na = self.nra_atoms.pop().?;
-                self.allocator.free(na.terms);
-                if (na.req_vars.len > 0) self.allocator.free(na.req_vars);
-                if (na.branch_guards.len > 0) self.allocator.free(na.branch_guards);
-            }
-            while (self.nra_solver.ineqs.items.len > snap.nra_ineqs_len) {
-                const iq = self.nra_solver.ineqs.pop().?;
-                self.nra_solver.allocator.free(iq.terms);
-            }
-            if (self.nra_solver.prods.items.len > snap.nra_prods_len) {
-                self.nra_solver.prods.shrinkRetainingCapacity(snap.nra_prods_len);
-                var it = self.nra_prod_cache.iterator();
-                while (it.next()) |kv| {
-                    if (kv.value_ptr.* >= snap.nra_vars_len) {
-                        self.nra_prod_cache.removeByPtr(kv.key_ptr);
-                    }
-                }
-            }
-            if (self.nra_solver.vars.items.len > snap.nra_vars_len) {
-                self.nra_solver.vars.shrinkRetainingCapacity(snap.nra_vars_len);
-                for (self.fun_list.items) |*f| {
-                    if (f.const_real_var) |rv| {
-                        if (rv >= snap.nra_vars_len) f.const_real_var = null;
-                    }
-                }
-            }
-            if (self.nlsat_cache) |*nc| {
-                if (nc.synced_vars > snap.nra_vars_len or nc.synced_ineqs > snap.nra_ineqs_len or nc.synced_prods > snap.nra_prods_len) {
-                    nc.deinit(self.allocator);
-                    self.nlsat_cache = null;
-                }
-            }
+            self.restoreNraScopeSnap(snap);
         }
         while (self.named_assertions.items.len > 0 and self.named_assertions.items[self.named_assertions.items.len - 1].scope_depth > cur_depth) {
             const popped = self.named_assertions.pop().?;
@@ -1147,7 +1443,8 @@ pub const SmtLibRunner = struct {
                             return bnd;
                         },
                         .real => |*lr| {
-                            if (lr.terms.items.len == 1 and lr.terms.items[0].coeff == 1.0 and lr.constant == 0.0) {
+                            const rat_unit = !lr.has_exact_rat or (lr.rat_terms.items.len == 1 and lr.rat_terms.items[0].coeff.isOne() and lr.rat_const.isZero() and lr.rat_terms.items[0].var_id == lr.terms.items[0].var_id);
+                            if (lr.terms.items.len == 1 and lr.terms.items[0].coeff == 1.0 and lr.constant == 0.0 and rat_unit) {
                                 try self.setDomain(.real);
                                 const rv = lr.terms.items[0].var_id;
                                 const qv = try self.allocQeVar(name, null, rv);
@@ -1766,13 +2063,23 @@ pub const SmtLibRunner = struct {
             .lra_le => |r| blk: {
                 var terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
                 defer terms.deinit(self.allocator);
+                var rat_terms: std.ArrayList(rat_simplex.Term) = .empty;
+                defer {
+                    for (rat_terms.items) |*rt| rt.deinit();
+                    rat_terms.deinit(self.allocator);
+                }
                 for (r.expr.terms) |t| {
                     const rv = ctx.free_real_vars.items[t.var_id] orelse return error.UnsupportedTerm;
                     try terms.append(self.allocator, .{ .var_id = rv, .coeff = @floatFromInt(t.coeff) });
+                    var rc = try rat_simplex.BigRat.fromInt(self.allocator, t.coeff);
+                    errdefer rc.deinit();
+                    try rat_terms.append(self.allocator, .{ .var_id = rv, .coeff = rc });
                 }
                 const rhs_i = expr.checkedSub(0, r.expr.constant) orelse return error.Overflow;
                 const rhs_f: f64 = @floatFromInt(rhs_i);
-                break :blk try self.mkNraAtom(terms.items, rhs_f, r.strict, !r.strict);
+                var rhs_r = try rat_simplex.BigRat.fromInt(self.allocator, rhs_i);
+                defer rhs_r.deinit();
+                break :blk try self.mkNraAtomWithReqExact(terms.items, rhs_f, r.strict, !r.strict, &.{}, rat_terms.items, &rhs_r, true);
             },
             .not => |c| sat.neg(try self.lowerQeFormulaToLit(ctx, c, memo)),
             .and_ => |ch| blk: {
@@ -2065,6 +2372,21 @@ pub const SmtLibRunner = struct {
         if (cmd != .list or cmd.list.len == 0 or cmd.list[0] != .atom) return error.ParseError;
         const op = cmd.list[0].atom;
 
+        // Only read-only inspection commands may inspect the pending `check-sat-assuming` model
+        // before deferred assumption guards & NRA snapshots are flushed.
+        const is_read_only_inspect = std.mem.eql(u8, op, "get-value") or
+            std.mem.eql(u8, op, "get-model") or
+            std.mem.eql(u8, op, "get-objectives") or
+            std.mem.eql(u8, op, "get-unsat-core") or
+            std.mem.eql(u8, op, "get-proof") or
+            std.mem.eql(u8, op, "get-info") or
+            std.mem.eql(u8, op, "get-option") or
+            std.mem.eql(u8, op, "echo") or
+            std.mem.eql(u8, op, "exit");
+        if (!is_read_only_inspect) {
+            try self.flushRetiredAssumptionGuards();
+        }
+
         if (std.mem.eql(u8, op, "set-logic") or std.mem.eql(u8, op, "set-info")) {
             if (std.mem.eql(u8, op, "set-logic") and cmd.list.len >= 2 and cmd.list[1] == .atom) {
                 const lg = cmd.list[1].atom;
@@ -2125,7 +2447,7 @@ pub const SmtLibRunner = struct {
                 if (std.mem.eql(u8, key, ":name")) {
                     try writer.writeAll("(:name \"lemma\")\n");
                 } else if (std.mem.eql(u8, key, ":version")) {
-                    try writer.writeAll("(:version \"1.7.0\")\n");
+                    try writer.writeAll("(:version \"1.8.0\")\n");
                 } else if (std.mem.eql(u8, key, ":all-statistics")) {
                     try self.writeStats(writer);
                 } else {
@@ -2299,7 +2621,7 @@ pub const SmtLibRunner = struct {
             self.has_non_horn_cmds = true;
             if (cmd.list.len != 2) return error.ParseError;
             const is_max = std.mem.eql(u8, op, "maximize");
-            if (self.nra_solver.vars.items.len == 0) {
+            if (!self.hasNraState()) {
                 if (self.evalInt(cmd.list[1])) |li_val| {
                     var li = li_val;
                     defer li.deinit(self.allocator);
@@ -2728,6 +3050,7 @@ pub const SmtLibRunner = struct {
     }
 
     fn declareFun(self: *SmtLibRunner, name: []const u8, arg_sorts: []const Sort, ret_sort: Sort) SmtLibError!void {
+        try self.flushRetiredAssumptionGuards();
         if (self.funs.contains(name)) return;
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
@@ -2877,7 +3200,30 @@ pub const SmtLibRunner = struct {
                 if (a.len > 0 and a[0] >= '0' and a[0] <= '9') {
                     if (std.mem.indexOfScalar(u8, a, '.') != null) {
                         const fval = std.fmt.parseFloat(f64, a) catch return error.ParseError;
-                        return .{ .real = .{ .constant = fval } };
+                        var lr: LinearReal = .{ .constant = fval };
+                        errdefer lr.deinit(self.allocator);
+                        if (rat_simplex.BigRat.parseDecimal(self.allocator, a)) |rc| {
+                            lr.rat_const = rc;
+                            lr.has_exact_rat = true;
+                            if (!(try lr.matchesF64Exact(self.allocator))) {
+                                self.had_inexact_real_split = true;
+                            }
+                        } else |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.InvalidNumber => {
+                                if (rat_simplex.BigRat.fromF64Exact(self.allocator, fval)) |rc| {
+                                    lr.rat_const = rc;
+                                    lr.has_exact_rat = true;
+                                } else |err2| switch (err2) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    error.NonFinite => {
+                                        lr.has_exact_rat = false;
+                                        self.had_inexact_real_split = true;
+                                    },
+                                }
+                            },
+                        }
+                        return .{ .real = lr };
                     }
                     const num = std.fmt.parseInt(i128, a, 10) catch return error.ParseError;
                     return .{ .int = .{ .constant = num } };
@@ -2908,7 +3254,7 @@ pub const SmtLibRunner = struct {
                     .real => blk: {
                         var lr: LinearReal = .{};
                         errdefer lr.deinit(self.allocator);
-                        try lr.terms.append(self.allocator, .{ .var_id = decl.const_real_var.?, .coeff = 1.0 });
+                        try lr.appendUnitVar(self.allocator, decl.const_real_var.?);
                         break :blk .{ .real = lr };
                     },
                     .bv => if (decl.const_bv) |cbv|
@@ -3226,7 +3572,7 @@ pub const SmtLibRunner = struct {
                             }
                             var lr: LinearReal = .{ .def_lit = ite_def };
                             errdefer lr.deinit(self.allocator);
-                            try lr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+                            try lr.appendUnitVar(self.allocator, rv);
                             break :blk .{ .real = lr };
                         },
                         .bv_wide => |tw| blk: {
@@ -3346,6 +3692,64 @@ pub const SmtLibRunner = struct {
                     defer iv.deinit(self.allocator);
                     return .{ .real = try self.intToReal(&iv) };
                 }
+                if (std.mem.eql(u8, op, "to_int")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    var rv_arg = try self.evalAsReal(args[0]);
+                    defer rv_arg.deinit(self.allocator);
+                    // SMT-LIB2 `to_int(r) = floor(r)`: fresh Int `k` with `to_real(k) <= r < to_real(k) + 1`!
+                    const lv = try self.smt.newIntVar();
+                    const rv_k = try self.getOrCreateRealForInt(lv);
+                    var k_lr: LinearReal = .{};
+                    defer k_lr.deinit(self.allocator);
+                    try k_lr.appendUnitVar(self.allocator, rv_k);
+                    var kp1_lr = try k_lr.clone(self.allocator);
+                    defer kp1_lr.deinit(self.allocator);
+                    kp1_lr.constant = 1.0;
+                    kp1_lr.rat_const.deinit();
+                    kp1_lr.rat_const = rat_simplex.BigRat.one;
+
+                    const false_lit = sat.neg(self.true_lit);
+                    if (rv_arg.def_lit != false_lit) {
+                        const bg_mark = self.nra_branch_guards.items.len;
+                        defer self.nra_branch_guards.shrinkRetainingCapacity(bg_mark);
+                        if (rv_arg.def_lit) |dl| try self.pushUniqueBranchGuard(dl);
+                        const c_le = try self.mkRawRealCmp("<=", &k_lr, &rv_arg);
+                        const c_lt = try self.mkRawRealCmp("<", &rv_arg, &kp1_lr);
+                        try self.assertGuardedByActiveBranches(c_le);
+                        try self.assertGuardedByActiveBranches(c_lt);
+                    }
+                    var out_i: LinearInt = .{ .def_lit = rv_arg.def_lit };
+                    errdefer out_i.deinit(self.allocator);
+                    try out_i.terms.append(self.allocator, .{ .var_id = lv, .coeff = 1 });
+                    return .{ .int = out_i };
+                }
+                if (std.mem.eql(u8, op, "is_int")) {
+                    if (args.len != 1) return error.ArityMismatch;
+                    var rv_arg = try self.evalAsReal(args[0]);
+                    defer rv_arg.deinit(self.allocator);
+                    // SMT-LIB2 `is_int(r) <=> (to_real(floor(r)) == r)` where `k <= r < k + 1`!
+                    const lv = try self.smt.newIntVar();
+                    const rv_k = try self.getOrCreateRealForInt(lv);
+                    var k_lr: LinearReal = .{};
+                    defer k_lr.deinit(self.allocator);
+                    try k_lr.appendUnitVar(self.allocator, rv_k);
+                    var kp1_lr = try k_lr.clone(self.allocator);
+                    defer kp1_lr.deinit(self.allocator);
+                    kp1_lr.constant = 1.0;
+                    kp1_lr.rat_const.deinit();
+                    kp1_lr.rat_const = rat_simplex.BigRat.one;
+
+                    const false_lit = sat.neg(self.true_lit);
+                    if (rv_arg.def_lit == false_lit) return .{ .bool_ = false_lit };
+                    const bg_mark = self.nra_branch_guards.items.len;
+                    defer self.nra_branch_guards.shrinkRetainingCapacity(bg_mark);
+                    if (rv_arg.def_lit) |dl| try self.pushUniqueBranchGuard(dl);
+                    const c_le = try self.mkRawRealCmp("<=", &k_lr, &rv_arg);
+                    const c_lt = try self.mkRawRealCmp("<", &rv_arg, &kp1_lr);
+                    try self.assertGuardedByActiveBranches(c_le);
+                    try self.assertGuardedByActiveBranches(c_lt);
+                    return .{ .bool_ = try self.evalRealEq(&k_lr, &rv_arg) };
+                }
                 if (std.mem.eql(u8, op, "/")) {
                     if (args.len != 2) return error.ArityMismatch;
                     var num = try self.evalAsReal(args[0]);
@@ -3353,36 +3757,95 @@ pub const SmtLibRunner = struct {
                     var den = try self.evalAsReal(args[1]);
                     defer den.deinit(self.allocator);
                     const base_def = try self.combineDefLits(num.def_lit, den.def_lit);
-                    if (den.isConst()) |dc| {
-                        if (dc == 0.0) {
-                            // `num / 0.0` is partial/undefined; record as `DivVarDef` (`den == 0`) with `def_lit = false`!
-                            const qv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
-                            const nt_copy: []nia_mod.NraSolver.Term = if (num.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, num.terms.items) else &.{};
-                            var nt_owned = true;
-                            errdefer if (nt_owned and nt_copy.len > 0) self.allocator.free(nt_copy);
-                            try self.div_defs.append(self.allocator, .{
-                                .out_var = qv,
-                                .eq_iq_idx = std.math.maxInt(usize),
-                                .prod_var = std.math.maxInt(u32),
-                                .num_terms = nt_copy,
-                                .num_const = num.constant,
-                                .den_terms = &.{},
-                                .den_const = 0.0,
-                            });
-                            nt_owned = false;
-                            var out_z: LinearReal = .{ .def_lit = sat.neg(self.true_lit) };
-                            errdefer out_z.deinit(self.allocator);
-                            try out_z.terms.append(self.allocator, .{ .var_id = qv, .coeff = 1.0 });
-                            return .{ .real = out_z };
+                    const den_const_rat = den.isConstRat();
+                    const den_const_f64 = den.isConst();
+                    const den_is_exact_zero = if (den_const_rat) |dr| dr.isZero() else (den_const_f64 != null and den_const_f64.? == 0.0);
+                    if (den_is_exact_zero) {
+                        // `num / 0.0` is partial/undefined; record as `DivVarDef` (`den == 0`) with `def_lit = false`!
+                        const qv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+                        const nt_copy: []nia_mod.NraSolver.Term = if (num.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, num.terms.items) else &.{};
+                        var nt_owned = true;
+                        errdefer if (nt_owned and nt_copy.len > 0) self.allocator.free(nt_copy);
+                        var nrt_copy: []rat_simplex.Term = &.{};
+                        var nrt_built: usize = 0;
+                        errdefer if (nt_owned) {
+                            for (nrt_copy[0..nrt_built]) |*t| t.deinit();
+                            if (nrt_copy.len > 0) self.allocator.free(nrt_copy);
+                        };
+                        var nrc_copy = rat_simplex.BigRat.zero;
+                        errdefer if (nt_owned) nrc_copy.deinit();
+                        if (num.has_exact_rat) {
+                            if (num.rat_terms.items.len > 0) {
+                                nrt_copy = try self.allocator.alloc(rat_simplex.Term, num.rat_terms.items.len);
+                                for (num.rat_terms.items, 0..) |*t, i| {
+                                    nrt_copy[i] = try t.clone(self.allocator);
+                                    nrt_built = i + 1;
+                                }
+                            }
+                            nrc_copy = try num.rat_const.clone(self.allocator);
                         }
-                        const inv = 1.0 / dc;
-                        const inv_exact = LinearReal.isExactF64Mul(dc, inv) and (dc * inv == 1.0);
-                        const empty_lr: LinearReal = .{};
-                        if (inv_exact and empty_lr.canAddScaledExact(&num, inv)) {
-                            var out: LinearReal = .{ .def_lit = base_def };
+                        try self.div_defs.append(self.allocator, .{
+                            .out_var = qv,
+                            .eq_iq_idx = std.math.maxInt(usize),
+                            .prod_var = std.math.maxInt(u32),
+                            .num_terms = nt_copy,
+                            .num_const = num.constant,
+                            .den_terms = &.{},
+                            .den_const = 0.0,
+                            .num_rat_terms = nrt_copy,
+                            .num_rat_const = nrc_copy,
+                            .den_rat_terms = &.{},
+                            .den_rat_const = rat_simplex.BigRat.zero,
+                            .has_exact_rat = num.has_exact_rat,
+                        });
+                        nt_owned = false;
+                        var out_z: LinearReal = .{ .def_lit = sat.neg(self.true_lit) };
+                        errdefer out_z.deinit(self.allocator);
+                        try out_z.appendUnitVar(self.allocator, qv);
+                        return .{ .real = out_z };
+                    }
+                    if (num.isConstRat()) |nr| {
+                        if (den_const_rat) |dr| {
+                            const q = try rat_simplex.BigRat.div(self.allocator, nr, dr);
+                            var out: LinearReal = .{
+                                .constant = q.toF64Approx(),
+                                .rat_const = q,
+                                .has_exact_rat = true,
+                                .def_lit = base_def,
+                            };
                             errdefer out.deinit(self.allocator);
-                            try out.addScaled(self.allocator, &num, inv);
+                            if (!(try out.matchesF64Exact(self.allocator))) {
+                                self.had_inexact_real_split = true;
+                            }
                             return .{ .real = out };
+                        }
+                    }
+                    if (den_const_f64) |dc| {
+                        if (dc != 0.0) {
+                            const inv = 1.0 / dc;
+                            const inv_exact = LinearReal.isExactF64Mul(dc, inv) and (dc * inv == 1.0);
+                            const empty_lr: LinearReal = .{};
+                            if (den_const_rat != null and num.has_exact_rat) {
+                                if (inv_exact and empty_lr.canAddScaledExact(&num, inv)) {
+                                    var out: LinearReal = .{ .def_lit = base_def };
+                                    errdefer out.deinit(self.allocator);
+                                    var inv_r = try den_const_rat.?.inv(self.allocator);
+                                    defer inv_r.deinit();
+                                    try out.addScaledWithRat(self.allocator, &num, inv, &inv_r);
+                                    if (!(try out.matchesF64Exact(self.allocator))) {
+                                        self.had_inexact_real_split = true;
+                                    }
+                                    return .{ .real = out };
+                                }
+                            } else if (inv_exact and empty_lr.canAddScaledExact(&num, inv) and
+                                (try den.matchesF64Exact(self.allocator)) and
+                                (try num.matchesF64Exact(self.allocator)))
+                            {
+                                var out: LinearReal = .{ .def_lit = base_def };
+                                errdefer out.deinit(self.allocator);
+                                try out.addScaled(self.allocator, &num, inv);
+                                return .{ .real = out };
+                            }
                         }
                     }
                     // General symbolic division `q = num / den` <=> `q * den == num` with definedness `den != 0`!
@@ -3392,13 +3855,49 @@ pub const SmtLibRunner = struct {
                     const iq_mark = self.nra_solver.ineqs.items.len;
                     var diff = try num.clone(self.allocator);
                     defer diff.deinit(self.allocator);
-                    try diff.terms.append(self.allocator, .{ .var_id = pv, .coeff = -1.0 });
+                    try diff.appendVar(self.allocator, pv, -1.0, &rat_simplex.BigRat.neg_one);
                     try self.nra_solver.addEq(diff.terms.items, -diff.constant);
+                    try self.recordExactLinearEq(qv, pv, &diff);
                     const nt_copy: []nia_mod.NraSolver.Term = if (num.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, num.terms.items) else &.{};
                     var div_owned = true;
                     errdefer if (div_owned and nt_copy.len > 0) self.allocator.free(nt_copy);
                     const dt_copy: []nia_mod.NraSolver.Term = if (den.terms.items.len > 0) try self.allocator.dupe(nia_mod.NraSolver.Term, den.terms.items) else &.{};
                     errdefer if (div_owned and dt_copy.len > 0) self.allocator.free(dt_copy);
+                    const div_exact = num.has_exact_rat and den.has_exact_rat;
+                    var nrt_copy: []rat_simplex.Term = &.{};
+                    var nrt_built: usize = 0;
+                    errdefer if (div_owned) {
+                        for (nrt_copy[0..nrt_built]) |*t| t.deinit();
+                        if (nrt_copy.len > 0) self.allocator.free(nrt_copy);
+                    };
+                    var nrc_copy = rat_simplex.BigRat.zero;
+                    errdefer if (div_owned) nrc_copy.deinit();
+                    var drt_copy: []rat_simplex.Term = &.{};
+                    var drt_built: usize = 0;
+                    errdefer if (div_owned) {
+                        for (drt_copy[0..drt_built]) |*t| t.deinit();
+                        if (drt_copy.len > 0) self.allocator.free(drt_copy);
+                    };
+                    var drc_copy = rat_simplex.BigRat.zero;
+                    errdefer if (div_owned) drc_copy.deinit();
+                    if (div_exact) {
+                        if (num.rat_terms.items.len > 0) {
+                            nrt_copy = try self.allocator.alloc(rat_simplex.Term, num.rat_terms.items.len);
+                            for (num.rat_terms.items, 0..) |*t, i| {
+                                nrt_copy[i] = try t.clone(self.allocator);
+                                nrt_built = i + 1;
+                            }
+                        }
+                        nrc_copy = try num.rat_const.clone(self.allocator);
+                        if (den.rat_terms.items.len > 0) {
+                            drt_copy = try self.allocator.alloc(rat_simplex.Term, den.rat_terms.items.len);
+                            for (den.rat_terms.items, 0..) |*t, i| {
+                                drt_copy[i] = try t.clone(self.allocator);
+                                drt_built = i + 1;
+                            }
+                        }
+                        drc_copy = try den.rat_const.clone(self.allocator);
+                    }
                     try self.div_defs.append(self.allocator, .{
                         .out_var = qv,
                         .eq_iq_idx = iq_mark,
@@ -3407,12 +3906,17 @@ pub const SmtLibRunner = struct {
                         .num_const = num.constant,
                         .den_terms = dt_copy,
                         .den_const = den.constant,
+                        .num_rat_terms = nrt_copy,
+                        .num_rat_const = nrc_copy,
+                        .den_rat_terms = drt_copy,
+                        .den_rat_const = drc_copy,
+                        .has_exact_rat = div_exact,
                     });
                     div_owned = false;
                     const false_lit = sat.neg(self.true_lit);
                     const out_def: ?sat.Lit = if (base_def == false_lit)
                         false_lit
-                    else if (den.isConst() != null)
+                    else if (den_const_rat != null or den_const_f64 != null)
                         base_def
                     else blk: {
                         const bg_mark = self.nra_branch_guards.items.len;
@@ -3426,7 +3930,7 @@ pub const SmtLibRunner = struct {
                     };
                     var out_q: LinearReal = .{ .def_lit = out_def };
                     errdefer out_q.deinit(self.allocator);
-                    try out_q.terms.append(self.allocator, .{ .var_id = qv, .coeff = 1.0 });
+                    try out_q.appendUnitVar(self.allocator, qv);
                     return .{ .real = out_q };
                 }
 
@@ -3597,7 +4101,7 @@ pub const SmtLibRunner = struct {
                     const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
                     var lr: LinearReal = .{};
                     errdefer lr.deinit(self.allocator);
-                    try lr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+                    try lr.appendUnitVar(self.allocator, rv);
                     break :blk .{ .real = lr };
                 },
                 .array => |asid| blk: {
@@ -4325,8 +4829,10 @@ pub const SmtLibRunner = struct {
             };
 
             if (!is_unsigned and concrete_rm != null) {
-                if (tryParseExactRationalSExpr(args[1])) |rat| {
-                    const raw = fp_mod.SoftFloat.fromRealRatioRm(concrete_rm.?, fmt, rat.num, rat.den, rat.neg);
+                if (try tryParseExactBigRatSExpr(self.allocator, args[1])) |rat_val| {
+                    var rat = rat_val;
+                    defer rat.deinit();
+                    const raw = try roundBigRatToFp(self.allocator, concrete_rm.?, fmt, &rat, is_satfinite);
                     return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw), .def_lit = rm_ev.def_lit } };
                 }
             }
@@ -4375,7 +4881,9 @@ pub const SmtLibRunner = struct {
                     if (is_unsigned) return error.TypeMismatch;
                     if (concrete_rm != null) {
                         if (li.isConst()) |ic| {
-                            const raw = fp_mod.SoftFloat.fromSignedIntRm(concrete_rm.?, fmt, ic);
+                            var rat_c = try rat_simplex.BigRat.fromInt(self.allocator, ic);
+                            defer rat_c.deinit();
+                            const raw = try roundBigRatToFp(self.allocator, concrete_rm.?, fmt, &rat_c, is_satfinite);
                             return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw), .def_lit = comb_def } };
                         }
                     }
@@ -4384,8 +4892,12 @@ pub const SmtLibRunner = struct {
                 .real => |*lr| {
                     if (is_unsigned) return error.TypeMismatch;
                     if (concrete_rm != null) {
-                        if (lr.isConst()) |rc| {
-                            const raw = fp_mod.SoftFloat.castRm(concrete_rm.?, .f64, @bitCast(rc), fmt);
+                        if (lr.isConstRat()) |rat_c| {
+                            const raw = try roundBigRatToFp(self.allocator, concrete_rm.?, fmt, rat_c, is_satfinite);
+                            return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw), .def_lit = comb_def } };
+                        } else if (lr.isConst()) |rc| {
+                            const pol: fp_mod.OverflowPolicy = if (is_satfinite) .satfinite else .ieee_or_nan;
+                            const raw = fp_mod.SoftFloat.castRmPolicy(concrete_rm.?, .f64, @bitCast(rc), fmt, pol);
                             return .{ .fp = .{ .fmt = fmt, .node = try self.fp_engine.mkConst(fmt, raw), .def_lit = comb_def } };
                         }
                     }
@@ -5158,6 +5670,7 @@ pub const SmtLibRunner = struct {
     }
 
     fn handleDefineFun(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        try self.flushRetiredAssumptionGuards();
         if (args.len != 4 or args[0] != .atom or args[1] != .list) return error.ParseError;
         const fname = args[0].atom;
         const binders = args[1].list;
@@ -5186,8 +5699,10 @@ pub const SmtLibRunner = struct {
 
         var init_cache: ?EvalVal = null;
         errdefer if (init_cache) |*ic| ic.deinit(self.allocator);
+        var cached_nra_atoms_len: usize = 0;
+        var cached_nra_vars_len: usize = 0;
         if (binders.len == 0 and self.smt.sat.scope_lits.items.len == 0 and self.let_env.items.len == 0 and
-            self.nra_solver.vars.items.len == 0 and !self.is_trans_logic and ret_s != .real)
+            !self.hasNraState() and self.pending_assumption_nra_snap == null and !self.is_trans_logic and ret_s != .real)
         {
             if (self.evalTerm(args[3])) |ev_raw| {
                 var ev = ev_raw;
@@ -5203,6 +5718,10 @@ pub const SmtLibRunner = struct {
                 } else {
                     init_cache = ev;
                 }
+                if (init_cache != null) {
+                    cached_nra_atoms_len = self.nra_atoms.items.len;
+                    cached_nra_vars_len = self.nra_solver.vars.items.len;
+                }
             } else |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
             }
@@ -5216,6 +5735,8 @@ pub const SmtLibRunner = struct {
             .ret_sort = ret_s,
             .body = body_owned,
             .cached_val = init_cache,
+            .cached_nra_atoms_len = cached_nra_atoms_len,
+            .cached_nra_vars_len = cached_nra_vars_len,
         });
         owns_parts = false;
         init_cache = null;
@@ -5286,6 +5807,7 @@ pub const SmtLibRunner = struct {
 
     /// `(define-fun-rec fname ((x1 S1) ...) Ret body)` -> declares UF `fname` + universal MBQI/E-matching axiom!
     fn handleDefineFunRec(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        try self.flushRetiredAssumptionGuards();
         if (args.len != 4 or args[0] != .atom or args[1] != .list) return error.ParseError;
         const fname = args[0].atom;
         const binders = args[1].list;
@@ -5302,6 +5824,7 @@ pub const SmtLibRunner = struct {
 
     /// `(define-funs-rec ((f1 ((x S)) R) ...) (body1 ...))`
     fn handleDefineFunsRec(self: *SmtLibRunner, args: []const SExpr) SmtLibError!void {
+        try self.flushRetiredAssumptionGuards();
         if (args.len != 2 or args[0] != .list or args[1] != .list) return error.ParseError;
         const decls = args[0].list;
         const bodies = args[1].list;
@@ -5640,12 +6163,72 @@ pub const SmtLibRunner = struct {
 
     // --- Real / QF_NRA Helpers ---
 
-    fn intToReal(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!LinearReal {
-        _ = self;
-        if (li.isConst()) |c| {
-            return .{ .constant = @floatFromInt(c), .def_lit = li.def_lit };
+    fn getOrCreateRealForInt(self: *SmtLibRunner, lia_var: u32) Allocator.Error!u32 {
+        if (self.int_to_real_var.get(lia_var)) |existing| return existing;
+        const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+        try self.int_to_real_var.put(self.allocator, lia_var, rv);
+        errdefer _ = self.int_to_real_var.remove(lia_var);
+        try self.real_var_is_int.put(self.allocator, rv, lia_var);
+        return rv;
+    }
+
+    fn recordExactLinearEq(self: *SmtLibRunner, owner_var: u32, aux_prod_var: ?u32, diff: *const LinearReal) Allocator.Error!void {
+        if (!diff.has_exact_rat) {
+            self.exact_nra_valid = false;
+            return;
         }
-        return error.TypeMismatch;
+        const terms = try self.allocator.alloc(rat_simplex.Term, diff.rat_terms.items.len);
+        var built: usize = 0;
+        var owned = true;
+        errdefer if (owned) {
+            for (terms[0..built]) |*t| t.deinit();
+            if (terms.len > 0) self.allocator.free(terms);
+        };
+        for (diff.rat_terms.items, 0..) |*t, i| {
+            terms[i] = try t.clone(self.allocator);
+            built = i + 1;
+        }
+        var rhs = try diff.rat_const.neg(self.allocator);
+        errdefer rhs.deinit();
+        try self.exact_nra_eqs.append(self.allocator, .{
+            .owner_var = owner_var,
+            .aux_prod_var = aux_prod_var,
+            .terms = terms,
+            .rhs = rhs,
+        });
+        owned = false;
+    }
+
+    /// Returns the exact arbitrary-precision `BigRat` witness value for a declared Real constant
+    /// after an exact `RationalSimplex` SAT result (or `null` if unavailable).
+    pub fn getExactRealModelValue(self: *const SmtLibRunner, name: []const u8) ?*const rat_simplex.BigRat {
+        const em = self.last_exact_real_model orelse return null;
+        const fidx = self.funs.get(name) orelse return null;
+        const decl = self.fun_list.items[fidx];
+        const rv = decl.const_real_var orelse return null;
+        if (rv >= em.len) return null;
+        return &em[rv];
+    }
+
+    fn intToReal(self: *SmtLibRunner, li: *const LinearInt) SmtLibError!LinearReal {
+        var lr: LinearReal = .{
+            .constant = @floatFromInt(li.constant),
+            .rat_const = try rat_simplex.BigRat.fromInt(self.allocator, li.constant),
+            .has_exact_rat = true,
+            .def_lit = li.def_lit,
+        };
+        errdefer lr.deinit(self.allocator);
+        for (li.terms.items) |t| {
+            if (t.coeff == 0) continue;
+            const rv = try self.getOrCreateRealForInt(t.var_id);
+            var rc = try rat_simplex.BigRat.fromInt(self.allocator, t.coeff);
+            defer rc.deinit();
+            try lr.appendVar(self.allocator, rv, @floatFromInt(t.coeff), &rc);
+        }
+        if (!(try lr.matchesF64Exact(self.allocator))) {
+            self.had_inexact_real_split = true;
+        }
+        return lr;
     }
 
     fn evalAsReal(self: *SmtLibRunner, s: SExpr) SmtLibError!LinearReal {
@@ -5657,17 +6240,32 @@ pub const SmtLibRunner = struct {
     }
 
     fn realToFreshVar(self: *SmtLibRunner, lr: *const LinearReal) SmtLibError!u32 {
+        if (!(try lr.matchesF64Exact(self.allocator))) {
+            self.had_inexact_real_split = true;
+        }
         const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
         var eq_t: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
         defer eq_t.deinit(self.allocator);
         try eq_t.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
         for (lr.terms.items) |t| try eq_t.append(self.allocator, .{ .var_id = t.var_id, .coeff = -t.coeff });
         try self.nra_solver.addEq(eq_t.items, lr.constant);
+        if (lr.has_exact_rat) {
+            // `rv - lr == 0` <=> `1*rv - sum(lr.rat_terms) == lr.rat_const`!
+            var eq_lr: LinearReal = .{};
+            defer eq_lr.deinit(self.allocator);
+            try eq_lr.appendUnitVar(self.allocator, rv);
+            try eq_lr.addScaledWithRat(self.allocator, lr, -1.0, &rat_simplex.BigRat.neg_one);
+            try self.recordExactLinearEq(rv, null, &eq_lr);
+        } else {
+            self.exact_nra_valid = false;
+        }
         return rv;
     }
 
     fn realToVar(self: *SmtLibRunner, lr: *const LinearReal) SmtLibError!u32 {
-        if (lr.terms.items.len == 1 and lr.terms.items[0].coeff == 1.0 and lr.constant == 0.0) {
+        const f64_unit = lr.terms.items.len == 1 and lr.terms.items[0].coeff == 1.0 and lr.constant == 0.0;
+        const rat_unit = !lr.has_exact_rat or (lr.rat_terms.items.len == 1 and lr.rat_terms.items[0].coeff.isOne() and lr.rat_const.isZero() and lr.rat_terms.items[0].var_id == lr.terms.items[0].var_id);
+        if (f64_unit and rat_unit) {
             return lr.terms.items[0].var_id;
         }
         return self.realToFreshVar(lr);
@@ -5700,17 +6298,25 @@ pub const SmtLibRunner = struct {
 
         if (any_real) {
             if (std.mem.eql(u8, op, "+")) {
-                var acc: LinearReal = .{};
+                var acc = if (vals[0] == .real) try vals[0].real.clone(self.allocator) else if (vals[0] == .int) try self.intToReal(&vals[0].int) else return error.TypeMismatch;
                 errdefer acc.deinit(self.allocator);
-                for (vals) |*v| {
+                for (vals[1..]) |*v| {
                     var rv = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
                     defer rv.deinit(self.allocator);
-                    if (acc.canAddScaledExact(&rv, 1.0)) {
+                    if (acc.has_exact_rat and rv.has_exact_rat) {
+                        try acc.addScaled(self.allocator, &rv, 1.0);
+                        if (!(try acc.matchesF64Exact(self.allocator))) {
+                            self.had_inexact_real_split = true;
+                        }
+                    } else if (acc.canAddScaledExact(&rv, 1.0) and
+                        (try acc.matchesF64Exact(self.allocator)) and
+                        (try rv.matchesF64Exact(self.allocator)))
+                    {
                         try acc.addScaled(self.allocator, &rv, 1.0);
                     } else {
                         self.had_inexact_real_split = true;
                         const fv = try self.realToFreshVar(&rv);
-                        try acc.terms.append(self.allocator, .{ .var_id = fv, .coeff = 1.0 });
+                        try acc.appendVar(self.allocator, fv, 1.0, &rat_simplex.BigRat.one);
                     }
                     acc.def_lit = try self.combineDefLits(acc.def_lit, rv.def_lit);
                 }
@@ -5723,6 +6329,9 @@ pub const SmtLibRunner = struct {
                     var out: LinearReal = .{ .def_lit = a.def_lit };
                     errdefer out.deinit(self.allocator);
                     try out.addScaled(self.allocator, &a, -1.0);
+                    if (!(try out.matchesF64Exact(self.allocator))) {
+                        self.had_inexact_real_split = true;
+                    }
                     return .{ .real = out };
                 }
                 var acc = if (vals[0] == .real) try vals[0].real.clone(self.allocator) else if (vals[0] == .int) try self.intToReal(&vals[0].int) else return error.TypeMismatch;
@@ -5730,12 +6339,20 @@ pub const SmtLibRunner = struct {
                 for (vals[1..]) |*v| {
                     var rv = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
                     defer rv.deinit(self.allocator);
-                    if (acc.canAddScaledExact(&rv, -1.0)) {
+                    if (acc.has_exact_rat and rv.has_exact_rat) {
+                        try acc.addScaled(self.allocator, &rv, -1.0);
+                        if (!(try acc.matchesF64Exact(self.allocator))) {
+                            self.had_inexact_real_split = true;
+                        }
+                    } else if (acc.canAddScaledExact(&rv, -1.0) and
+                        (try acc.matchesF64Exact(self.allocator)) and
+                        (try rv.matchesF64Exact(self.allocator)))
+                    {
                         try acc.addScaled(self.allocator, &rv, -1.0);
                     } else {
                         self.had_inexact_real_split = true;
                         const fv = try self.realToFreshVar(&rv);
-                        try acc.terms.append(self.allocator, .{ .var_id = fv, .coeff = -1.0 });
+                        try acc.appendVar(self.allocator, fv, -1.0, &rat_simplex.BigRat.neg_one);
                     }
                     acc.def_lit = try self.combineDefLits(acc.def_lit, rv.def_lit);
                 }
@@ -5750,14 +6367,69 @@ pub const SmtLibRunner = struct {
                 var nxt = if (v.* == .real) try v.real.clone(self.allocator) else if (v.* == .int) try self.intToReal(&v.int) else return error.TypeMismatch;
                 defer nxt.deinit(self.allocator);
                 const comb_def = try self.combineDefLits(acc.def_lit, nxt.def_lit);
-                if (acc.isConst()) |ca| {
-                    if (ca == 0.0) {
+                const acc_cr = acc.isConstRat();
+                const nxt_cr = nxt.isConstRat();
+                if (acc_cr != null and nxt_cr != null) {
+                    const prod_r = try rat_simplex.BigRat.mul(self.allocator, acc_cr.?, nxt_cr.?);
+                    acc.deinit(self.allocator);
+                    acc = .{
+                        .constant = prod_r.toF64Approx(),
+                        .rat_const = prod_r,
+                        .has_exact_rat = true,
+                        .def_lit = comb_def,
+                    };
+                    if (!(try acc.matchesF64Exact(self.allocator))) {
+                        self.had_inexact_real_split = true;
+                    }
+                } else if (acc_cr != null and nxt.has_exact_rat) {
+                    const r = acc_cr.?;
+                    if (r.isZero()) {
                         acc.deinit(self.allocator);
                         acc = .{ .constant = 0.0, .def_lit = comb_def };
-                    } else if (empty_lr.canAddScaledExact(&nxt, ca)) {
+                    } else {
+                        const ca = r.toF64Approx();
                         var res: LinearReal = .{ .def_lit = comb_def };
                         errdefer res.deinit(self.allocator);
-                        try res.addScaled(self.allocator, &nxt, ca);
+                        try res.addScaledWithRat(self.allocator, &nxt, ca, r);
+                        if (!(try res.matchesF64Exact(self.allocator))) {
+                            self.had_inexact_real_split = true;
+                        }
+                        acc.deinit(self.allocator);
+                        acc = res;
+                    }
+                } else if (nxt_cr != null and acc.has_exact_rat) {
+                    const r = nxt_cr.?;
+                    if (r.isZero()) {
+                        acc.deinit(self.allocator);
+                        acc = .{ .constant = 0.0, .def_lit = comb_def };
+                    } else {
+                        const cb = r.toF64Approx();
+                        var res: LinearReal = .{ .def_lit = comb_def };
+                        errdefer res.deinit(self.allocator);
+                        try res.addScaledWithRat(self.allocator, &acc, cb, r);
+                        if (!(try res.matchesF64Exact(self.allocator))) {
+                            self.had_inexact_real_split = true;
+                        }
+                        acc.deinit(self.allocator);
+                        acc = res;
+                    }
+                } else if (acc.isConst()) |ca| {
+                    const acc_zero = if (acc_cr) |r| r.isZero() else (ca == 0.0);
+                    const can_scale_underflow = (ca != 0.0) or (acc_cr != null and nxt.has_exact_rat);
+                    if (acc_zero) {
+                        acc.deinit(self.allocator);
+                        acc = .{ .constant = 0.0, .def_lit = comb_def };
+                    } else if (can_scale_underflow and empty_lr.canAddScaledExact(&nxt, ca) and
+                        (try acc.matchesF64Exact(self.allocator)) and
+                        (try nxt.matchesF64Exact(self.allocator)))
+                    {
+                        var res: LinearReal = .{ .def_lit = comb_def };
+                        errdefer res.deinit(self.allocator);
+                        if (acc_cr) |r| {
+                            try res.addScaledWithRat(self.allocator, &nxt, ca, r);
+                        } else {
+                            try res.addScaled(self.allocator, &nxt, ca);
+                        }
                         acc.deinit(self.allocator);
                         acc = res;
                     } else {
@@ -5767,16 +6439,25 @@ pub const SmtLibRunner = struct {
                         const pv = try self.internNraProd(va, vb);
                         acc.deinit(self.allocator);
                         acc = .{ .def_lit = comb_def };
-                        try acc.terms.append(self.allocator, .{ .var_id = pv, .coeff = 1.0 });
+                        try acc.appendUnitVar(self.allocator, pv);
                     }
                 } else if (nxt.isConst()) |cb| {
-                    if (cb == 0.0) {
+                    const nxt_zero = if (nxt_cr) |r| r.isZero() else (cb == 0.0);
+                    const can_scale_underflow = (cb != 0.0) or (nxt_cr != null and acc.has_exact_rat);
+                    if (nxt_zero) {
                         acc.deinit(self.allocator);
                         acc = .{ .constant = 0.0, .def_lit = comb_def };
-                    } else if (empty_lr.canAddScaledExact(&acc, cb)) {
+                    } else if (can_scale_underflow and empty_lr.canAddScaledExact(&acc, cb) and
+                        (try acc.matchesF64Exact(self.allocator)) and
+                        (try nxt.matchesF64Exact(self.allocator)))
+                    {
                         var res: LinearReal = .{ .def_lit = comb_def };
                         errdefer res.deinit(self.allocator);
-                        try res.addScaled(self.allocator, &acc, cb);
+                        if (nxt_cr) |r| {
+                            try res.addScaledWithRat(self.allocator, &acc, cb, r);
+                        } else {
+                            try res.addScaled(self.allocator, &acc, cb);
+                        }
                         acc.deinit(self.allocator);
                         acc = res;
                     } else {
@@ -5786,7 +6467,7 @@ pub const SmtLibRunner = struct {
                         const pv = try self.internNraProd(va, vb);
                         acc.deinit(self.allocator);
                         acc = .{ .def_lit = comb_def };
-                        try acc.terms.append(self.allocator, .{ .var_id = pv, .coeff = 1.0 });
+                        try acc.appendUnitVar(self.allocator, pv);
                     }
                 } else {
                     const va = try self.realToVar(&acc);
@@ -5794,7 +6475,7 @@ pub const SmtLibRunner = struct {
                     const pv = try self.internNraProd(va, vb);
                     acc.deinit(self.allocator);
                     acc = .{ .def_lit = comb_def };
-                    try acc.terms.append(self.allocator, .{ .var_id = pv, .coeff = 1.0 });
+                    try acc.appendUnitVar(self.allocator, pv);
                 }
             }
             return .{ .real = acc };
@@ -5898,17 +6579,42 @@ pub const SmtLibRunner = struct {
         }
     }
 
-    fn flushRetiredAssumptionGuards(self: *SmtLibRunner) SmtLibError!void {
-        if (self.retired_assumption_guards.items.len == 0) return;
-        self.smt.backtrackToRoot();
-        const saved_scopes = self.smt.sat.scope_lits.items.len;
-        self.smt.sat.scope_lits.items.len = 0;
-        defer self.smt.sat.scope_lits.items.len = saved_scopes;
-        while (self.retired_assumption_guards.items.len > 0) {
-            const gl = self.retired_assumption_guards.items[self.retired_assumption_guards.items.len - 1];
-            try self.smt.assertLit(sat.neg(gl));
-            _ = self.retired_assumption_guards.pop();
+    fn assertGuardedByActiveBranches(self: *SmtLibRunner, body_lit: sat.Lit) SmtLibError!void {
+        if (self.nra_branch_guards.items.len == 0) {
+            try self.smt.assertLit(body_lit);
+            return;
         }
+        var cl: std.ArrayList(sat.Lit) = .empty;
+        defer cl.deinit(self.allocator);
+        try cl.ensureTotalCapacity(self.allocator, self.nra_branch_guards.items.len + 1);
+        for (self.nra_branch_guards.items) |gl| {
+            try appendUniqueLit(&cl, self.allocator, sat.neg(gl));
+        }
+        try appendUniqueLit(&cl, self.allocator, body_lit);
+        try self.smt.assertClause(cl.items);
+    }
+
+    fn flushPendingAssumptionNraSnap(self: *SmtLibRunner) void {
+        if (self.pending_assumption_nra_snap) |snap| {
+            self.pending_assumption_nra_snap = null;
+            self.restoreNraScopeSnap(snap);
+        }
+    }
+
+    fn flushRetiredAssumptionGuards(self: *SmtLibRunner) SmtLibError!void {
+        if (self.retired_assumption_guards.items.len == 0 and self.pending_assumption_nra_snap == null) return;
+        if (self.retired_assumption_guards.items.len > 0) {
+            self.smt.backtrackToRoot();
+            const saved_scopes = self.smt.sat.scope_lits.items.len;
+            self.smt.sat.scope_lits.items.len = 0;
+            defer self.smt.sat.scope_lits.items.len = saved_scopes;
+            while (self.retired_assumption_guards.items.len > 0) {
+                const gl = self.retired_assumption_guards.items[self.retired_assumption_guards.items.len - 1];
+                try self.smt.assertLit(sat.neg(gl));
+                _ = self.retired_assumption_guards.pop();
+            }
+        }
+        self.flushPendingAssumptionNraSnap();
     }
 
     fn collectNraReqVars(self: *const SmtLibRunner, a: *const LinearReal, b: *const LinearReal) Allocator.Error![]u32 {
@@ -5916,17 +6622,26 @@ pub const SmtLibRunner = struct {
         errdefer req.deinit(self.allocator);
         for (a.terms.items) |t| try appendUniqueU32(&req, self.allocator, t.var_id);
         for (b.terms.items) |t| try appendUniqueU32(&req, self.allocator, t.var_id);
+        if (a.has_exact_rat) {
+            for (a.rat_terms.items) |t| try appendUniqueU32(&req, self.allocator, t.var_id);
+        }
+        if (b.has_exact_rat) {
+            for (b.rat_terms.items) |t| try appendUniqueU32(&req, self.allocator, t.var_id);
+        }
         if (req.items.len == 0) return &.{};
         return req.toOwnedSlice(self.allocator);
     }
 
-    fn mkNraAtomWithReq(
+    fn mkNraAtomWithReqExact(
         self: *SmtLibRunner,
         terms: []const nia_mod.NraSolver.Term,
         rhs: f64,
         strict_pos: bool,
         strict_neg: bool,
         req_vars: []const u32,
+        rat_terms: []const rat_simplex.Term,
+        rat_rhs: *const rat_simplex.BigRat,
+        has_exact_rat: bool,
     ) SmtLibError!sat.Lit {
         const lit = try self.smt.newBoolVar();
         const copy = try self.allocator.dupe(nia_mod.NraSolver.Term, terms);
@@ -5938,6 +6653,26 @@ pub const SmtLibRunner = struct {
         else
             &.{};
         errdefer if (bg_copy.len > 0) self.allocator.free(bg_copy);
+
+        var rt_copy: []rat_simplex.Term = &.{};
+        var rt_built: usize = 0;
+        var rt_owned = true;
+        errdefer if (rt_owned) {
+            for (rt_copy[0..rt_built]) |*t| t.deinit();
+            if (rt_copy.len > 0) self.allocator.free(rt_copy);
+        };
+        var rr_copy = rat_simplex.BigRat.zero;
+        errdefer rr_copy.deinit();
+        if (has_exact_rat) {
+            if (rat_terms.len > 0) {
+                rt_copy = try self.allocator.alloc(rat_simplex.Term, rat_terms.len);
+                for (rat_terms, 0..) |*t, i| {
+                    rt_copy[i] = try t.clone(self.allocator);
+                    rt_built = i + 1;
+                }
+            }
+            rr_copy = try rat_rhs.clone(self.allocator);
+        }
         try self.nra_atoms.append(self.allocator, .{
             .pos_lit = lit,
             .terms = copy,
@@ -5946,8 +6681,23 @@ pub const SmtLibRunner = struct {
             .strict_neg = strict_neg,
             .req_vars = req_copy,
             .branch_guards = bg_copy,
+            .rat_terms = rt_copy,
+            .rat_rhs = rr_copy,
+            .has_exact_rat = has_exact_rat,
         });
+        rt_owned = false;
         return lit;
+    }
+
+    fn mkNraAtomWithReq(
+        self: *SmtLibRunner,
+        terms: []const nia_mod.NraSolver.Term,
+        rhs: f64,
+        strict_pos: bool,
+        strict_neg: bool,
+        req_vars: []const u32,
+    ) SmtLibError!sat.Lit {
+        return self.mkNraAtomWithReqExact(terms, rhs, strict_pos, strict_neg, req_vars, &.{}, &rat_simplex.BigRat.zero, false);
     }
 
     fn mkNraAtom(self: *SmtLibRunner, terms: []const nia_mod.NraSolver.Term, rhs: f64, strict_pos: bool, strict_neg: bool) SmtLibError!sat.Lit {
@@ -5957,7 +6707,7 @@ pub const SmtLibRunner = struct {
     fn mkRawNraEqVar(self: *SmtLibRunner, lr: *const LinearReal, rv: u32) SmtLibError!sat.Lit {
         var vr: LinearReal = .{};
         defer vr.deinit(self.allocator);
-        try vr.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+        try vr.appendUnitVar(self.allocator, rv);
         const le = try self.mkRawRealCmp("<=", lr, &vr);
         const ge = try self.mkRawRealCmp(">=", lr, &vr);
         return self.smt.mkAnd(le, ge);
@@ -5968,29 +6718,60 @@ pub const SmtLibRunner = struct {
         defer if (req_vars.len > 0) self.allocator.free(req_vars);
         var diff = try a.clone(self.allocator);
         defer diff.deinit(self.allocator);
-        if (diff.canAddScaledExact(b, -1.0)) {
+        if (diff.has_exact_rat and b.has_exact_rat) {
+            try diff.addScaled(self.allocator, b, -1.0); // a - b
+        } else if (diff.canAddScaledExact(b, -1.0) and
+            (try diff.matchesF64Exact(self.allocator)) and
+            (try b.matchesF64Exact(self.allocator)))
+        {
             try diff.addScaled(self.allocator, b, -1.0); // a - b
         } else {
             self.had_inexact_real_split = true;
             const fv = try self.realToFreshVar(b);
-            try diff.terms.append(self.allocator, .{ .var_id = fv, .coeff = -1.0 });
+            try diff.appendVar(self.allocator, fv, -1.0, &rat_simplex.BigRat.neg_one);
         }
-        if (std.mem.eql(u8, op, "<=")) {
-            return self.mkNraAtomWithReq(diff.terms.items, -diff.constant, false, true, req_vars);
+        // Fold variable-free exact-rational (and finite constant) comparisons directly to `true_lit` / `false_lit`!
+        if (diff.isConstRat()) |rc| {
+            const holds = if (std.mem.eql(u8, op, "<="))
+                !rc.isPos()
+            else if (std.mem.eql(u8, op, "<"))
+                rc.isNeg()
+            else if (std.mem.eql(u8, op, ">="))
+                !rc.isNeg()
+            else
+                rc.isPos();
+            return if (holds) self.true_lit else sat.neg(self.true_lit);
+        } else if (diff.isConst()) |c| {
+            if (std.math.isFinite(c)) {
+                const holds = if (std.mem.eql(u8, op, "<="))
+                    c <= 0.0
+                else if (std.mem.eql(u8, op, "<"))
+                    c < 0.0
+                else if (std.mem.eql(u8, op, ">="))
+                    c >= 0.0
+                else
+                    c > 0.0;
+                return if (holds) self.true_lit else sat.neg(self.true_lit);
+            }
         }
-        if (std.mem.eql(u8, op, "<")) {
-            return self.mkNraAtomWithReq(diff.terms.items, -diff.constant, true, false, req_vars);
+        if (!(try diff.matchesF64Exact(self.allocator))) {
+            self.had_inexact_real_split = true;
         }
-        if (std.mem.eql(u8, op, ">=")) {
-            var neg_d: LinearReal = .{};
-            defer neg_d.deinit(self.allocator);
-            try neg_d.addScaled(self.allocator, &diff, -1.0);
-            return self.mkNraAtomWithReq(neg_d.terms.items, -neg_d.constant, false, true, req_vars);
+        if (std.mem.eql(u8, op, "<=") or std.mem.eql(u8, op, "<")) {
+            const eff_exact = diff.has_exact_rat or (diff.terms.items.len == 0 and diff.constant == 0.0);
+            var neg_rc = if (diff.has_exact_rat) try diff.rat_const.neg(self.allocator) else rat_simplex.BigRat.zero;
+            defer neg_rc.deinit();
+            const is_strict = std.mem.eql(u8, op, "<");
+            return self.mkNraAtomWithReqExact(diff.terms.items, -diff.constant, is_strict, !is_strict, req_vars, if (diff.has_exact_rat) diff.rat_terms.items else &.{}, &neg_rc, eff_exact);
         }
         var neg_d: LinearReal = .{};
         defer neg_d.deinit(self.allocator);
         try neg_d.addScaled(self.allocator, &diff, -1.0);
-        return self.mkNraAtomWithReq(neg_d.terms.items, -neg_d.constant, true, false, req_vars);
+        const eff_exact = neg_d.has_exact_rat or (neg_d.terms.items.len == 0 and neg_d.constant == 0.0);
+        var neg_rc = if (neg_d.has_exact_rat) try neg_d.rat_const.neg(self.allocator) else rat_simplex.BigRat.zero;
+        defer neg_rc.deinit();
+        const is_strict = std.mem.eql(u8, op, ">");
+        return self.mkNraAtomWithReqExact(neg_d.terms.items, -neg_d.constant, is_strict, !is_strict, req_vars, if (neg_d.has_exact_rat) neg_d.rat_terms.items else &.{}, &neg_rc, eff_exact);
     }
 
     fn evalRealEq(self: *SmtLibRunner, a: *const LinearReal, b: *const LinearReal) SmtLibError!sat.Lit {
@@ -6033,13 +6814,17 @@ pub const SmtLibRunner = struct {
         try assumps.ensureTotalCapacity(self.allocator, items.len);
         try self.retired_assumption_guards.ensureUnusedCapacity(self.allocator, items.len);
 
+        const assume_snap = self.captureNraScopeSnap();
         var guards_queued = false;
-        errdefer if (!guards_queued) {
-            self.retired_assumption_guards.appendSliceAssumeCapacity(assumps.items);
-        };
-
-        const prev_inexact_split = self.had_inexact_real_split;
-        defer self.had_inexact_real_split = prev_inexact_split;
+        var snap_handed_off = false;
+        errdefer {
+            if (!guards_queued) {
+                self.retired_assumption_guards.appendSliceAssumeCapacity(assumps.items);
+            }
+            if (!snap_handed_off) {
+                self.restoreNraScopeSnap(assume_snap);
+            }
+        }
 
         const bg_mark = self.nra_branch_guards.items.len;
         defer self.nra_branch_guards.shrinkRetainingCapacity(bg_mark);
@@ -6057,6 +6842,8 @@ pub const SmtLibRunner = struct {
 
         const res = try self.runCheckSatOrOptimizeWithSExprAssumptions(assumps.items, items);
         if (res != .unsat or items.len == 0) {
+            self.pending_assumption_nra_snap = assume_snap;
+            snap_handed_off = true;
             self.retired_assumption_guards.appendSliceAssumeCapacity(assumps.items);
             guards_queued = true;
             if (res != .sat) {
@@ -6159,6 +6946,8 @@ pub const SmtLibRunner = struct {
                 self.allocator.free(label);
             }
         }
+        self.pending_assumption_nra_snap = assume_snap;
+        snap_handed_off = true;
         self.retired_assumption_guards.appendSliceAssumeCapacity(assumps.items);
         guards_queued = true;
         try self.flushRetiredAssumptionGuards();
@@ -6173,7 +6962,7 @@ pub const SmtLibRunner = struct {
         if (self.smt.lia_atoms.items.len > 0 or self.smt.shared_int_terms.items.len > 0) return false;
         if (self.smt.quant.hasAxioms() or self.smt.mbqi.hasAxioms()) return false;
         if (self.smt.strings.hasStrings() or self.smt.datatypes.hasDatatypes()) return false;
-        if (self.nra_solver.vars.items.len > 0 or self.smt.bv_prop_atoms.items.len > 0) return false;
+        if (self.hasNraState() or self.smt.bv_prop_atoms.items.len > 0) return false;
         if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) return false;
         return true;
     }
@@ -6331,7 +7120,7 @@ pub const SmtLibRunner = struct {
         if (self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0) {
             return self.solveFpLoop(assumps);
         }
-        if (self.nra_solver.vars.items.len > 0) {
+        if (self.hasNraState()) {
             return self.solveNraLoop(assumps);
         }
         return self.smt.checkSatWithAssumptions(assumps);
@@ -6373,6 +7162,12 @@ pub const SmtLibRunner = struct {
             self.allocator.free(m);
             self.last_nra_model = null;
         }
+        if (self.last_exact_real_model) |em| {
+            for (em) |*v| v.deinit();
+            if (em.len > 0) self.allocator.free(em);
+            self.last_exact_real_model = null;
+        }
+        self.clearExactIntModel();
 
         // Gather tracked `:named` core assumptions + `extra_assumptions`:
         var all_assumps: std.ArrayList(sat.Lit) = .empty;
@@ -6460,7 +7255,7 @@ pub const SmtLibRunner = struct {
         if (self.soft_clauses.items.len == 0 and self.objectives.items.len == 0) {
             if (self.canUsePurePortfolio(all_assumps.items) and
                 self.fp_engine.atoms.items.len == 0 and self.fp_engine.var_nodes.items.len == 0 and
-                self.nra_solver.vars.items.len == 0)
+                !self.hasNraState())
             {
                 return self.runPortfolioCheckSat();
             }
@@ -6611,6 +7406,880 @@ pub const SmtLibRunner = struct {
         try out_core.appendSlice(self.allocator, delta2.items);
     }
 
+    fn hasMixedLiraVars(self: *const SmtLibRunner) bool {
+        return self.real_var_is_int.count() > 0;
+    }
+
+    fn findTransDefForVar(self: *const SmtLibRunner, vid: u32) ?usize {
+        for (self.trans_defs.items, 0..) |td, i| {
+            if (td.out_var == vid) return i;
+        }
+        return null;
+    }
+
+    fn computeReachableNraVarsEx(
+        self: *const SmtLibRunner,
+        active_indices: []const usize,
+        seed_extra_vars: []const u32,
+        include_trans_req_vars: bool,
+    ) Allocator.Error![]bool {
+        const n = self.nra_solver.vars.items.len;
+        const reach = try self.allocator.alloc(bool, n);
+        @memset(reach, false);
+        for (active_indices) |aidx| {
+            const na = self.nra_atoms.items[aidx];
+            for (na.terms) |t| if (t.var_id < n) {
+                reach[t.var_id] = true;
+            };
+            for (na.rat_terms) |t| if (t.var_id < n) {
+                reach[t.var_id] = true;
+            };
+            for (na.req_vars) |rv| if (rv < n) {
+                if (include_trans_req_vars or self.findTransDefForVar(rv) == null) {
+                    reach[rv] = true;
+                }
+            };
+        }
+        for (seed_extra_vars) |sv| if (sv < n) {
+            reach[sv] = true;
+        };
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.exact_nra_eqs.items) |eq| {
+                const triggered = (eq.owner_var < n and reach[eq.owner_var]) or
+                    (eq.aux_prod_var != null and eq.aux_prod_var.? < n and reach[eq.aux_prod_var.?]);
+                if (!triggered) continue;
+                if (eq.owner_var < n and !reach[eq.owner_var]) {
+                    reach[eq.owner_var] = true;
+                    changed = true;
+                }
+                if (eq.aux_prod_var) |pv| {
+                    if (pv < n and !reach[pv]) {
+                        reach[pv] = true;
+                        changed = true;
+                    }
+                }
+                for (eq.terms) |t| {
+                    if (t.var_id < n and !reach[t.var_id]) {
+                        reach[t.var_id] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for (self.nra_solver.prods.items) |p| {
+                if (p.prod < n and reach[p.prod]) {
+                    if (p.lhs < n and !reach[p.lhs]) {
+                        reach[p.lhs] = true;
+                        changed = true;
+                    }
+                    if (p.rhs < n and !reach[p.rhs]) {
+                        reach[p.rhs] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return reach;
+    }
+
+    fn computeReachableNraVars(
+        self: *const SmtLibRunner,
+        active_indices: []const usize,
+        seed_extra_vars: []const u32,
+    ) Allocator.Error![]bool {
+        return self.computeReachableNraVarsEx(active_indices, seed_extra_vars, true);
+    }
+
+    const IntBoundLemma = struct {
+        lia_var: u32,
+        bound: i128,
+        is_lower: bool, // true => lia_var >= bound; false => lia_var <= bound
+    };
+
+    const ExactLinearOutcome = union(enum) {
+        sat: struct { f64_pt: []f64, exact_vals: []rat_simplex.BigRat },
+        unsat,
+        propagate_bounds: []IntBoundLemma,
+    };
+
+    fn verifyExactReqTransDomains(
+        self: *const SmtLibRunner,
+        active_indices: []const usize,
+        w: *const rat_simplex.PrimalWitness,
+    ) Allocator.Error!bool {
+        if (self.trans_defs.items.len == 0) return true;
+        for (active_indices) |aidx| {
+            const na = self.nra_atoms.items[aidx];
+            for (na.req_vars) |rv| {
+                const ti = self.findTransDefForVar(rv) orelse continue;
+                const td = self.trans_defs.items[ti];
+                if (td.op != .log and td.op != .rsqrt and td.op != .sqrt) continue;
+                if (!td.has_exact_rat) return false;
+                var acc = try td.arg_rat_const.clone(self.allocator);
+                defer acc.deinit();
+                for (td.arg_rat_terms) |*t| {
+                    if (t.var_id < w.values.len) {
+                        var prod = try rat_simplex.BigRat.mul(self.allocator, &t.coeff, &w.values[t.var_id]);
+                        defer prod.deinit();
+                        const next = try rat_simplex.BigRat.add(self.allocator, &acc, &prod);
+                        acc.deinit();
+                        acc = next;
+                    }
+                }
+                const ok = if (td.op == .sqrt) !acc.isNeg() else acc.isPos();
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Exact Infinite-Precision Rational Simplex & Mixed-Integer `QF_LIRA` Engine (`v1.8.0`):
+    /// Decides pure linear rational (`QF_LRA`, `QF_RDL`, constant-scaled products/divisions) AND
+    /// mixed `Int`+`Real` (`QF_LIRA`) systems with 100% independently verified primal witnesses & Farkas certificates!
+    fn trySolveExactRationalLinear(
+        self: *SmtLibRunner,
+        active_indices: []const usize,
+        active_signs: []const bool,
+        active_lia_indices: []const usize,
+        active_lia_signs: []const bool,
+    ) Allocator.Error!?ExactLinearOutcome {
+        if (!self.exact_nra_valid) return null;
+        for (active_indices) |aidx| {
+            if (!self.nra_atoms.items[aidx].has_exact_rat) return null;
+        }
+        const n = self.nra_solver.vars.items.len;
+        const mixed = self.hasMixedLiraVars();
+
+        var seed_vars: std.ArrayList(u32) = .empty;
+        defer seed_vars.deinit(self.allocator);
+        if (mixed) {
+            var it = self.real_var_is_int.keyIterator();
+            while (it.next()) |rvp| try seed_vars.append(self.allocator, rvp.*);
+        }
+        const reach = try self.computeReachableNraVarsEx(active_indices, seed_vars.items, false);
+        defer if (n > 0) self.allocator.free(reach);
+
+        // If any transcendental output variable genuinely appears in an active expression, defer to `TransSolver`.
+        for (self.trans_defs.items) |td| {
+            if (td.out_var < n and reach[td.out_var]) return null;
+        }
+        // Any partial `trans_def` referenced only in `req_vars` must carry exact rational arguments so its domain can be verified!
+        if (self.trans_defs.items.len > 0) {
+            for (active_indices) |aidx| {
+                for (self.nra_atoms.items[aidx].req_vars) |rv| {
+                    if (self.findTransDefForVar(rv)) |ti| {
+                        const td = self.trans_defs.items[ti];
+                        if ((td.op == .log or td.op == .rsqrt or td.op == .sqrt) and !td.has_exact_rat) return null;
+                    }
+                }
+            }
+        }
+
+        // Fixpoint constant propagation over reachable `ExactLinearEq`s so constant-scaled `prod`s
+        // (`1e-200 * 1e-200 * x`, `(/ x 3.0)`, 1022-digit dyadic scalars) reduce to pure exact linear equations!
+        const pinned_const = try self.allocator.alloc(?rat_simplex.BigRat, n);
+        defer {
+            for (pinned_const) |*pc| if (pc.*) |*q| q.deinit();
+            if (n > 0) self.allocator.free(pinned_const);
+        }
+        @memset(pinned_const, null);
+
+        var prop_changed = true;
+        while (prop_changed) {
+            prop_changed = false;
+            for (self.exact_nra_eqs.items) |eq| {
+                const triggered = (eq.owner_var < n and reach[eq.owner_var]) or
+                    (eq.aux_prod_var != null and eq.aux_prod_var.? < n and reach[eq.aux_prod_var.?]);
+                if (!triggered) continue;
+                var unknown_var: ?u32 = null;
+                var unknown_coeff: ?*const rat_simplex.BigRat = null;
+                var multiple_unknowns = false;
+                var rhs_acc = try eq.rhs.clone(self.allocator);
+                defer rhs_acc.deinit();
+                for (eq.terms) |*t| {
+                    if (t.var_id < n and pinned_const[t.var_id] != null) {
+                        var p = try rat_simplex.BigRat.mul(self.allocator, &t.coeff, &pinned_const[t.var_id].?);
+                        defer p.deinit();
+                        const next = try rat_simplex.BigRat.sub(self.allocator, &rhs_acc, &p);
+                        rhs_acc.deinit();
+                        rhs_acc = next;
+                    } else if (!t.coeff.isZero()) {
+                        if (unknown_var == null) {
+                            unknown_var = t.var_id;
+                            unknown_coeff = &t.coeff;
+                        } else {
+                            multiple_unknowns = true;
+                            break;
+                        }
+                    }
+                }
+                if (!multiple_unknowns and unknown_var != null) {
+                    const uv = unknown_var.?;
+                    if (uv < n and pinned_const[uv] == null) {
+                        pinned_const[uv] = try rat_simplex.BigRat.div(self.allocator, &rhs_acc, unknown_coeff.?);
+                        prop_changed = true;
+                    }
+                }
+            }
+            for (self.nra_solver.prods.items) |p| {
+                if (p.prod >= n or !reach[p.prod]) continue;
+                if (pinned_const[p.prod] != null) continue;
+                if (p.lhs < n and p.rhs < n and pinned_const[p.lhs] != null and pinned_const[p.rhs] != null) {
+                    pinned_const[p.prod] = try rat_simplex.BigRat.mul(self.allocator, &pinned_const[p.lhs].?, &pinned_const[p.rhs].?);
+                    prop_changed = true;
+                }
+            }
+        }
+
+        // Check whether ANY reachable `prod` is still genuinely nonlinear (both factors non-constant)!
+        for (self.nra_solver.prods.items) |p| {
+            if (p.prod < n and reach[p.prod]) {
+                if ((p.lhs >= n or pinned_const[p.lhs] == null) and (p.rhs >= n or pinned_const[p.rhs] == null)) {
+                    return null;
+                }
+            }
+        }
+
+        // Build exact `RationalSimplex` instance (plus extra columns for unshared `lia_var`s when `mixed`)!
+        var extra_lia_to_col: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer extra_lia_to_col.deinit(self.allocator);
+
+        var rs = rat_simplex.RationalSimplex.init(self.allocator);
+        defer rs.deinit();
+        rs.ensureVars(n);
+
+        // Load active `NraAtom`s:
+        for (active_indices, active_signs) |aidx, is_pos| {
+            const na = self.nra_atoms.items[aidx];
+            if (is_pos) {
+                try rs.addConstraint(na.rat_terms, &na.rat_rhs, na.strict_pos);
+            } else {
+                try rs.addGe(na.rat_terms, &na.rat_rhs);
+                if (na.strict_neg) {
+                    // Replace last constraint's strict flag to exact strictness (`sum > rhs` <=> `-sum < -rhs`):
+                    rs.constraints.items[rs.constraints.items.len - 1].strict = true;
+                }
+            }
+        }
+
+        // Load reachable `ExactLinearEq`s:
+        for (self.exact_nra_eqs.items) |eq| {
+            const triggered = (eq.owner_var < n and reach[eq.owner_var]) or
+                (eq.aux_prod_var != null and eq.aux_prod_var.? < n and reach[eq.aux_prod_var.?]);
+            if (!triggered) continue;
+            try rs.addEq(eq.terms, &eq.rhs);
+        }
+
+        // Load reachable constant-propagated linear `prod`s (`prod == c_lhs * rhs` or `prod == c_rhs * lhs`):
+        for (self.nra_solver.prods.items) |p| {
+            if (p.prod >= n or !reach[p.prod]) continue;
+            if (p.lhs < n and pinned_const[p.lhs] != null) {
+                var neg_c = try pinned_const[p.lhs].?.neg(self.allocator);
+                defer neg_c.deinit();
+                const terms = [_]rat_simplex.Term{
+                    .{ .var_id = p.prod, .coeff = rat_simplex.BigRat.one },
+                    .{ .var_id = p.rhs, .coeff = neg_c },
+                };
+                try rs.addEq(&terms, &rat_simplex.BigRat.zero);
+            } else if (p.rhs < n and pinned_const[p.rhs] != null) {
+                var neg_c = try pinned_const[p.rhs].?.neg(self.allocator);
+                defer neg_c.deinit();
+                const terms = [_]rat_simplex.Term{
+                    .{ .var_id = p.prod, .coeff = rat_simplex.BigRat.one },
+                    .{ .var_id = p.lhs, .coeff = neg_c },
+                };
+                try rs.addEq(&terms, &rat_simplex.BigRat.zero);
+            }
+        }
+
+        // If mixed `QF_LIRA`, load ALL active `smt.lia_atoms` mapped onto shared `nra_var`s (or fresh extra cols)!
+        if (mixed) {
+            for (active_lia_indices, active_lia_signs) |lidx, is_pos| {
+                const la = self.smt.lia_atoms.items[lidx];
+                const terms = try self.allocator.alloc(rat_simplex.Term, la.terms.len);
+                var built: usize = 0;
+                defer {
+                    for (terms[0..built]) |*t| t.deinit();
+                    if (terms.len > 0) self.allocator.free(terms);
+                }
+                for (la.terms, 0..) |lt, i| {
+                    const col: u32 = if (self.int_to_real_var.get(lt.var_id)) |rv| rv else blk_c: {
+                        if (extra_lia_to_col.get(lt.var_id)) |ec| break :blk_c ec;
+                        const nc = rs.addVar();
+                        try extra_lia_to_col.put(self.allocator, lt.var_id, nc);
+                        break :blk_c nc;
+                    };
+                    const eff_c = if (is_pos) lt.coeff else -lt.coeff;
+                    terms[i] = .{ .var_id = col, .coeff = try rat_simplex.BigRat.fromInt(self.allocator, eff_c) };
+                    built = i + 1;
+                }
+                // `la` represents `sum <= rhs` when positive, `sum >= rhs + 1` <=> `-sum <= -(rhs + 1)` when negative!
+                var rhs_r = if (is_pos)
+                    try rat_simplex.BigRat.fromInt(self.allocator, la.rhs)
+                else blk_r: {
+                    var br = try rat_simplex.BigInt.fromInt(self.allocator, la.rhs);
+                    defer br.deinit();
+                    var p1 = try rat_simplex.BigInt.add(self.allocator, &br, &rat_simplex.BigInt.one);
+                    defer p1.deinit();
+                    break :blk_r rat_simplex.BigRat{ .num = try p1.neg(self.allocator), .den = rat_simplex.BigInt.one };
+                };
+                defer rhs_r.deinit();
+                try rs.addLe(terms, &rhs_r);
+            }
+
+            const total_cols = rs.num_vars;
+            const is_int_mask = try self.allocator.alloc(bool, total_cols);
+            defer if (total_cols > 0) self.allocator.free(is_int_mask);
+            @memset(is_int_mask, false);
+            var rit = self.real_var_is_int.keyIterator();
+            while (rit.next()) |rvp| if (rvp.* < total_cols) {
+                is_int_mask[rvp.*] = true;
+            };
+            var eit = extra_lia_to_col.valueIterator();
+            while (eit.next()) |cp| if (cp.* < total_cols) {
+                is_int_mask[cp.*] = true;
+            };
+
+            const has_shared_int_theories = self.smt.euf_atoms.items.len > 0 or
+                self.smt.euf.app_terms.items.len > 0 or
+                self.smt.euf.diseqs.items.len > 0 or
+                self.smt.bv_lia_bridges.items.len > 0 or
+                self.aig_bit_to_lia_var.count() > 0 or
+                self.smt.strings.hasStrings() or
+                self.smt.quant.hasAxioms() or
+                self.smt.mbqi.hasAxioms();
+
+            if (has_shared_int_theories) {
+                // First try pinning every shared `lia_var` to `self.smt.getIntValue(lv)` so EUF/BV/Strings/MBQI/Quant agree 100%!
+                const base_len = rs.constraints.items.len;
+                var pit = self.int_to_real_var.iterator();
+                while (pit.next()) |kv| {
+                    const lv = kv.key_ptr.*;
+                    const rv = kv.value_ptr.*;
+                    var val_r = try rat_simplex.BigRat.fromInt(self.allocator, self.smt.getIntValue(lv));
+                    defer val_r.deinit();
+                    const t = [_]rat_simplex.Term{.{ .var_id = rv, .coeff = rat_simplex.BigRat.one }};
+                    try rs.addEq(&t, &val_r);
+                }
+                var pinned_res = try rs.solveMixedInteger(is_int_mask, 8, 256);
+                while (rs.constraints.items.len > base_len) {
+                    var popped = rs.constraints.pop().?;
+                    popped.deinit(self.allocator);
+                }
+                if (pinned_res == .sat) {
+                    var w = pinned_res.sat;
+                    errdefer w.deinit(self.allocator);
+                    if (!(try self.verifyExactReqTransDomains(active_indices, &w))) {
+                        w.deinit(self.allocator);
+                        return null;
+                    }
+                    return try self.finishExactWitness(n, &w, false, &extra_lia_to_col);
+                }
+                pinned_res.deinit(self.allocator);
+                // Check if unpinned mixed system is globally UNSAT (safe regardless of EUF/BV/Strings/Quant/MBQI!):
+                var unp_res = try rs.solveMixedInteger(is_int_mask, 8, 256);
+                defer unp_res.deinit(self.allocator);
+                if (unp_res == .unsat) return .unsat;
+
+                // When `pinned_res` failed but `unp_res` found an integer witness `w`, extract Farkas-certified
+                // `Int` bound lemmas (`lv >= c` / `lv <= c`) implied by active constraints to feed back to `self.smt`
+                // (enabling MBQI/Quant/EUF/BV/Strings to re-validate or refute on the next CDCL(T) round)!
+                if (unp_res == .sat) {
+                    const uw = &unp_res.sat;
+                    var lemmas: std.ArrayList(IntBoundLemma) = .empty;
+                    errdefer lemmas.deinit(self.allocator);
+                    var excludes_current = false;
+                    const safe_min: i128 = std.math.minInt(i128) + 2;
+                    const safe_max: i128 = std.math.maxInt(i128) - 2;
+
+                    var bit = self.int_to_real_var.iterator();
+                    while (bit.next()) |kv| {
+                        const lv = kv.key_ptr.*;
+                        const rv = kv.value_ptr.*;
+                        if (rv >= uw.values.len or !uw.values[rv].isInt()) continue;
+                        const v0 = self.smt.getIntValue(lv);
+                        const w_int_opt: ?i128 = switch (uw.values[rv].num) {
+                            .small => |sv| sv,
+                            .big => |m| m.toInt(i128) catch null,
+                        };
+                        var excluded_this = false;
+                        if (w_int_opt) |w_int| {
+                            if (w_int >= safe_min and w_int <= safe_max) {
+                                // Test `rv <= w_int - 1` UNSAT => certified `lv >= w_int`:
+                                {
+                                    var rhs_r = try rat_simplex.BigRat.fromInt(self.allocator, w_int - 1);
+                                    defer rhs_r.deinit();
+                                    const t = [_]rat_simplex.Term{.{ .var_id = rv, .coeff = rat_simplex.BigRat.one }};
+                                    try rs.addLe(&t, &rhs_r);
+                                    var chk = try rs.solveMixedInteger(is_int_mask, 4, 128);
+                                    var popped = rs.constraints.pop().?;
+                                    popped.deinit(self.allocator);
+                                    const is_u = (chk == .unsat);
+                                    chk.deinit(self.allocator);
+                                    if (is_u) {
+                                        try lemmas.append(self.allocator, .{ .lia_var = lv, .bound = w_int, .is_lower = true });
+                                        if (w_int > v0) {
+                                            excludes_current = true;
+                                            excluded_this = true;
+                                        }
+                                    }
+                                }
+                                // Test `rv >= w_int + 1` (`-rv <= -(w_int + 1)`) UNSAT => certified `lv <= w_int`:
+                                {
+                                    var rhs_r = try rat_simplex.BigRat.fromInt(self.allocator, -(w_int + 1));
+                                    defer rhs_r.deinit();
+                                    const t = [_]rat_simplex.Term{.{ .var_id = rv, .coeff = rat_simplex.BigRat.neg_one }};
+                                    try rs.addLe(&t, &rhs_r);
+                                    var chk = try rs.solveMixedInteger(is_int_mask, 4, 128);
+                                    var popped = rs.constraints.pop().?;
+                                    popped.deinit(self.allocator);
+                                    const is_u = (chk == .unsat);
+                                    chk.deinit(self.allocator);
+                                    if (is_u) {
+                                        try lemmas.append(self.allocator, .{ .lia_var = lv, .bound = w_int, .is_lower = false });
+                                        if (w_int < v0) {
+                                            excludes_current = true;
+                                            excluded_this = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!excluded_this and v0 >= safe_min and v0 <= safe_max) {
+                            // Fallback: test `rv <= v0` UNSAT => `lv >= v0 + 1`, or `rv >= v0` UNSAT => `lv <= v0 - 1`:
+                            {
+                                var rhs_r = try rat_simplex.BigRat.fromInt(self.allocator, v0);
+                                defer rhs_r.deinit();
+                                const t = [_]rat_simplex.Term{.{ .var_id = rv, .coeff = rat_simplex.BigRat.one }};
+                                try rs.addLe(&t, &rhs_r);
+                                var chk = try rs.solveMixedInteger(is_int_mask, 4, 128);
+                                var popped = rs.constraints.pop().?;
+                                popped.deinit(self.allocator);
+                                const is_u = (chk == .unsat);
+                                chk.deinit(self.allocator);
+                                if (is_u) {
+                                    try lemmas.append(self.allocator, .{ .lia_var = lv, .bound = v0 + 1, .is_lower = true });
+                                    excludes_current = true;
+                                    excluded_this = true;
+                                }
+                            }
+                            if (!excluded_this) {
+                                var rhs_r = try rat_simplex.BigRat.fromInt(self.allocator, -v0);
+                                defer rhs_r.deinit();
+                                const t = [_]rat_simplex.Term{.{ .var_id = rv, .coeff = rat_simplex.BigRat.neg_one }};
+                                try rs.addLe(&t, &rhs_r);
+                                var chk = try rs.solveMixedInteger(is_int_mask, 4, 128);
+                                var popped = rs.constraints.pop().?;
+                                popped.deinit(self.allocator);
+                                const is_u = (chk == .unsat);
+                                chk.deinit(self.allocator);
+                                if (is_u) {
+                                    try lemmas.append(self.allocator, .{ .lia_var = lv, .bound = v0 - 1, .is_lower = false });
+                                    excludes_current = true;
+                                }
+                            }
+                        }
+                    }
+                    if (excludes_current and lemmas.items.len > 0) {
+                        return .{ .propagate_bounds = try lemmas.toOwnedSlice(self.allocator) };
+                    }
+                    lemmas.deinit(self.allocator);
+                }
+                return null;
+            }
+
+            var mres = try rs.solveMixedInteger(is_int_mask, 8, 512);
+            switch (mres) {
+                .unsat => return .unsat,
+                .unknown => return null,
+                .sat => |*w| {
+                    errdefer w.deinit(self.allocator);
+                    if (!(try self.verifyExactReqTransDomains(active_indices, w))) {
+                        w.deinit(self.allocator);
+                        return null;
+                    }
+                    return try self.finishExactWitness(n, w, true, &extra_lia_to_col);
+                },
+            }
+        }
+
+        // Pure Exact Rational Simplex (`QF_LRA`, `QF_RDL`, constant-scaled linear systems):
+        var res = try rs.solve();
+        switch (res) {
+            .unknown => return null,
+            .unsat => {
+                res.deinit(self.allocator);
+                return .unsat;
+            },
+            .sat => |*w| {
+                errdefer w.deinit(self.allocator);
+                if (!(try self.verifyExactReqTransDomains(active_indices, w))) {
+                    w.deinit(self.allocator);
+                    return null;
+                }
+                return try self.finishExactWitness(n, w, false, &extra_lia_to_col);
+            },
+        }
+    }
+
+    fn finishExactWitness(
+        self: *SmtLibRunner,
+        n: usize,
+        w: *rat_simplex.PrimalWitness,
+        sync_lia_model: bool,
+        extra_lia_to_col: *const std.AutoHashMapUnmanaged(u32, u32),
+    ) Allocator.Error!ExactLinearOutcome {
+        if (sync_lia_model) {
+            var new_lm: lia_mod.Model = .{ .allocator = self.allocator };
+            errdefer new_lm.deinit();
+            if (self.smt.last_lia_model) |*old_lm| {
+                var oit = old_lm.values.iterator();
+                while (oit.next()) |kv| try new_lm.values.put(self.allocator, kv.key_ptr.*, kv.value_ptr.*);
+            }
+            var new_exact_ints: std.AutoHashMapUnmanaged(u32, rat_simplex.BigInt) = .empty;
+            errdefer {
+                var it = new_exact_ints.valueIterator();
+                while (it.next()) |vp| vp.deinit();
+                new_exact_ints.deinit(self.allocator);
+            }
+            var rit = self.real_var_is_int.iterator();
+            while (rit.next()) |kv| {
+                const rv = kv.key_ptr.*;
+                const lv = kv.value_ptr.*;
+                if (rv < w.values.len and w.values[rv].isInt()) {
+                    var bi_copy = try w.values[rv].num.clone(self.allocator);
+                    errdefer bi_copy.deinit();
+                    if (new_exact_ints.fetchPut(self.allocator, lv, bi_copy) catch |err| return err) |prev| {
+                        var pv = prev.value;
+                        pv.deinit();
+                    }
+                    const iv_opt: ?i128 = switch (w.values[rv].num) {
+                        .small => |v| v,
+                        .big => |m| m.toInt(i128) catch null,
+                    };
+                    if (iv_opt) |iv| {
+                        try new_lm.values.put(self.allocator, lv, iv);
+                    } else {
+                        _ = new_lm.values.remove(lv);
+                    }
+                }
+            }
+            var eit = extra_lia_to_col.iterator();
+            while (eit.next()) |kv| {
+                const lv = kv.key_ptr.*;
+                const col = kv.value_ptr.*;
+                if (col < w.values.len and w.values[col].isInt()) {
+                    var bi_copy = try w.values[col].num.clone(self.allocator);
+                    errdefer bi_copy.deinit();
+                    if (new_exact_ints.fetchPut(self.allocator, lv, bi_copy) catch |err| return err) |prev| {
+                        var pv = prev.value;
+                        pv.deinit();
+                    }
+                    const iv_opt: ?i128 = switch (w.values[col].num) {
+                        .small => |v| v,
+                        .big => |m| m.toInt(i128) catch null,
+                    };
+                    if (iv_opt) |iv| {
+                        try new_lm.values.put(self.allocator, lv, iv);
+                    } else {
+                        _ = new_lm.values.remove(lv);
+                    }
+                }
+            }
+            if (self.smt.last_lia_model) |*old_lm| old_lm.deinit();
+            self.smt.last_lia_model = new_lm;
+            self.clearExactIntModel();
+            self.last_exact_int_model.deinit(self.allocator);
+            self.last_exact_int_model = new_exact_ints;
+        } else {
+            self.clearExactIntModel();
+        }
+
+        const f64_pt = try self.allocator.alloc(f64, n);
+        errdefer if (n > 0) self.allocator.free(f64_pt);
+        const exact_vals = try self.allocator.alloc(rat_simplex.BigRat, n);
+        var built: usize = 0;
+        errdefer {
+            for (exact_vals[0..built]) |*ev| ev.deinit();
+            if (n > 0) self.allocator.free(exact_vals);
+        }
+        for (0..n) |i| {
+            if (i < w.values.len) {
+                f64_pt[i] = w.values[i].toF64Approx();
+                exact_vals[i] = try w.values[i].clone(self.allocator);
+            } else {
+                f64_pt[i] = 0.0;
+                exact_vals[i] = rat_simplex.BigRat.zero;
+            }
+            built = i + 1;
+        }
+        w.deinit(self.allocator);
+        return .{ .sat = .{ .f64_pt = f64_pt, .exact_vals = exact_vals } };
+    }
+
+    /// Exact Univariate & Decoupled Algebraic `QF_NRA` Engine (`v1.8.0`):
+    /// Uses `algebraic_real` (exact `BigRat` Sturm root isolation + square-free multiplicity deflation +
+    /// exact rational substitution) to decide univariate and decoupled multivariate polynomial systems!
+    fn trySolveExactAlgebraicNra(
+        self: *SmtLibRunner,
+        active_indices: []const usize,
+        active_signs: []const bool,
+    ) Allocator.Error!?nia_mod.NraSolver.Result {
+        if (!self.exact_nra_valid or self.trans_defs.items.len > 0 or self.hasMixedLiraVars()) return null;
+        for (active_indices) |aidx| {
+            if (!self.nra_atoms.items[aidx].has_exact_rat) return null;
+        }
+        const n = self.nra_solver.vars.items.len;
+        if (n == 0) return null;
+
+        const reach = try self.computeReachableNraVars(active_indices, &.{});
+        defer self.allocator.free(reach);
+
+        // Map each variable `0..n-1` to its exact `ExactMultiPoly` over the primary variables:
+        const var_polys = try self.allocator.alloc(alg_real.ExactMultiPoly, n);
+        var vp_built: usize = 0;
+        defer {
+            for (var_polys[0..vp_built]) |*vp| vp.deinit(self.allocator);
+            self.allocator.free(var_polys);
+        }
+        for (0..n) |v| {
+            var_polys[v] = try alg_real.ExactMultiPoly.fromVar(self.allocator, @intCast(v));
+            vp_built = v + 1;
+        }
+
+        // Substitute defining `realToFreshVar` linear equations (`aux_prod_var == null`) and `prods` in ascending var order!
+        var extra_div_eqs: std.ArrayList(usize) = .empty;
+        defer extra_div_eqs.deinit(self.allocator);
+
+        var eq_idx_by_owner = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(eq_idx_by_owner);
+        @memset(eq_idx_by_owner, null);
+        for (self.exact_nra_eqs.items, 0..) |eq, ei| {
+            const triggered = (eq.owner_var < n and reach[eq.owner_var]) or
+                (eq.aux_prod_var != null and eq.aux_prod_var.? < n and reach[eq.aux_prod_var.?]);
+            if (!triggered) continue;
+            if (eq.aux_prod_var == null) {
+                // Verify strictly lower RHS vars (`realToFreshVar` invariant):
+                var all_lower = true;
+                var owner_coeff: ?*const rat_simplex.BigRat = null;
+                for (eq.terms) |*t| {
+                    if (t.var_id == eq.owner_var) {
+                        owner_coeff = &t.coeff;
+                    } else if (t.var_id >= eq.owner_var) {
+                        all_lower = false;
+                        break;
+                    }
+                }
+                if (all_lower and owner_coeff != null and !owner_coeff.?.isZero()) {
+                    eq_idx_by_owner[eq.owner_var] = ei;
+                } else {
+                    try extra_div_eqs.append(self.allocator, ei);
+                }
+            } else {
+                try extra_div_eqs.append(self.allocator, ei);
+            }
+        }
+
+        var prod_by_out = try self.allocator.alloc(?usize, n);
+        defer self.allocator.free(prod_by_out);
+        @memset(prod_by_out, null);
+        for (self.nra_solver.prods.items, 0..) |p, pi| {
+            if (p.prod < n and reach[p.prod] and p.lhs < p.prod and p.rhs < p.prod) {
+                prod_by_out[p.prod] = pi;
+            }
+        }
+
+        const max_poly_terms: usize = 256;
+        for (0..n) |v| {
+            if (!reach[v]) continue;
+            if (eq_idx_by_owner[v]) |ei| {
+                const eq = self.exact_nra_eqs.items[ei];
+                var owner_c: *const rat_simplex.BigRat = &rat_simplex.BigRat.one;
+                for (eq.terms) |*t| if (t.var_id == v) {
+                    owner_c = &t.coeff;
+                    break;
+                };
+                // `owner_c * x_v + sum_{j != v} c_j * x_j == rhs` => `x_v = (rhs - sum c_j * var_polys[j]) / owner_c`
+                var rhs_div = try rat_simplex.BigRat.div(self.allocator, &eq.rhs, owner_c);
+                defer rhs_div.deinit();
+                var acc = try alg_real.ExactMultiPoly.fromRat(self.allocator, &rhs_div);
+                errdefer acc.deinit(self.allocator);
+                for (eq.terms) |*t| {
+                    if (t.var_id == v or t.coeff.isZero()) continue;
+                    var sc = try rat_simplex.BigRat.div(self.allocator, &t.coeff, owner_c);
+                    defer sc.deinit();
+                    sc.negateInPlace();
+                    var scaled = try var_polys[t.var_id].scale(self.allocator, &sc);
+                    defer scaled.deinit(self.allocator);
+                    const next = try alg_real.ExactMultiPoly.add(self.allocator, &acc, &scaled);
+                    acc.deinit(self.allocator);
+                    acc = next;
+                    if (acc.terms.items.len > max_poly_terms) {
+                        acc.deinit(self.allocator);
+                        return null;
+                    }
+                }
+                var_polys[v].deinit(self.allocator);
+                var_polys[v] = acc;
+            } else if (prod_by_out[v]) |pi| {
+                const p = self.nra_solver.prods.items[pi];
+                var prod_poly = try alg_real.ExactMultiPoly.mul(self.allocator, &var_polys[p.lhs], &var_polys[p.rhs]);
+                if (prod_poly.terms.items.len > max_poly_terms) {
+                    prod_poly.deinit(self.allocator);
+                    return null;
+                }
+                var_polys[v].deinit(self.allocator);
+                var_polys[v] = prod_poly;
+            }
+        }
+
+        // Helper: convert linear exact form `sum c_j * x_j - rhs` into `ExactMultiPoly`:
+        var raw_cons: std.ArrayList(alg_real.MultiConstraint) = .empty;
+        defer {
+            for (raw_cons.items) |*c| c.deinit(self.allocator);
+            raw_cons.deinit(self.allocator);
+        }
+
+        for (extra_div_eqs.items) |ei| {
+            const eq = self.exact_nra_eqs.items[ei];
+            var neg_rhs = try eq.rhs.neg(self.allocator);
+            defer neg_rhs.deinit();
+            var poly = try alg_real.ExactMultiPoly.fromRat(self.allocator, &neg_rhs);
+            errdefer poly.deinit(self.allocator);
+            for (eq.terms) |*t| {
+                if (t.coeff.isZero()) continue;
+                var scaled = try var_polys[t.var_id].scale(self.allocator, &t.coeff);
+                defer scaled.deinit(self.allocator);
+                const next = try alg_real.ExactMultiPoly.add(self.allocator, &poly, &scaled);
+                poly.deinit(self.allocator);
+                poly = next;
+                if (poly.terms.items.len > max_poly_terms) {
+                    poly.deinit(self.allocator);
+                    return null;
+                }
+            }
+            try raw_cons.append(self.allocator, .{ .poly = poly, .kind = .eq });
+        }
+
+        for (active_indices, active_signs) |aidx, is_pos| {
+            const na = self.nra_atoms.items[aidx];
+            var neg_rhs = try na.rat_rhs.neg(self.allocator);
+            defer neg_rhs.deinit();
+            var poly = try alg_real.ExactMultiPoly.fromRat(self.allocator, &neg_rhs);
+            errdefer poly.deinit(self.allocator);
+            for (na.rat_terms) |*t| {
+                if (t.coeff.isZero()) continue;
+                var scaled = try var_polys[t.var_id].scale(self.allocator, &t.coeff);
+                defer scaled.deinit(self.allocator);
+                const next = try alg_real.ExactMultiPoly.add(self.allocator, &poly, &scaled);
+                poly.deinit(self.allocator);
+                poly = next;
+                if (poly.terms.items.len > max_poly_terms) {
+                    poly.deinit(self.allocator);
+                    return null;
+                }
+            }
+            // Positive `na`: `poly <= 0` (or `< 0` if `strict_pos`). Negative `na`: `poly >= 0` (or `> 0` if `strict_neg`).
+            const kind: alg_real.SignKind = if (is_pos)
+                (if (na.strict_pos) .lt else .le)
+            else
+                (if (na.strict_neg) .gt else .ge);
+            try raw_cons.append(self.allocator, .{ .poly = poly, .kind = kind });
+        }
+
+        // Merge complementary non-strict pairs (`p <= 0 /\ (-p) <= 0` OR `p <= 0 /\ p >= 0`) into exact `.eq` constraints!
+        const merged_flags = try self.allocator.alloc(bool, raw_cons.items.len);
+        defer if (raw_cons.items.len > 0) self.allocator.free(merged_flags);
+        @memset(merged_flags, false);
+
+        var final_cons: std.ArrayList(alg_real.MultiConstraint) = .empty;
+        defer {
+            for (final_cons.items) |*c| c.deinit(self.allocator);
+            final_cons.deinit(self.allocator);
+        }
+
+        for (raw_cons.items, 0..) |*ci, i| {
+            if (merged_flags[i]) continue;
+            if (ci.kind == .le or ci.kind == .ge) {
+                var paired = false;
+                for (raw_cons.items[i + 1 ..], i + 1..) |*cj, j| {
+                    if (merged_flags[j]) continue;
+                    if (ci.kind == cj.kind) {
+                        // Check `ci.poly + cj.poly == 0`!
+                        var sum_p = try alg_real.ExactMultiPoly.add(self.allocator, &ci.poly, &cj.poly);
+                        const is_neg_pair = (sum_p.terms.items.len == 0);
+                        sum_p.deinit(self.allocator);
+                        if (is_neg_pair) {
+                            merged_flags[j] = true;
+                            paired = true;
+                            break;
+                        }
+                    } else if ((ci.kind == .le and cj.kind == .ge) or (ci.kind == .ge and cj.kind == .le)) {
+                        // Check `ci.poly - cj.poly == 0`!
+                        var diff_p = try alg_real.ExactMultiPoly.sub(self.allocator, &ci.poly, &cj.poly);
+                        const is_same_pair = (diff_p.terms.items.len == 0);
+                        diff_p.deinit(self.allocator);
+                        if (is_same_pair) {
+                            merged_flags[j] = true;
+                            paired = true;
+                            break;
+                        }
+                    }
+                }
+                if (paired) {
+                    var cl = try ci.poly.clone(self.allocator);
+                    errdefer cl.deinit(self.allocator);
+                    try final_cons.append(self.allocator, .{ .poly = cl, .kind = .eq });
+                    continue;
+                }
+            }
+            var cl = try ci.clone(self.allocator);
+            errdefer cl.deinit(self.allocator);
+            try final_cons.append(self.allocator, cl);
+        }
+
+        var mres = try alg_real.solveDecoupledAlgebraicSystem(self.allocator, n, final_cons.items);
+        switch (mres) {
+            .unknown => return null,
+            .unsat => return .unsat,
+            .sat => |vals| {
+                defer mres.deinit(self.allocator);
+                var tol = try rat_simplex.BigRat.fromRatio(self.allocator, 1, 1_000_000_000);
+                defer tol.deinit();
+                const pt = try self.allocator.alloc(f64, n);
+                errdefer self.allocator.free(pt);
+                for (vals, 0..) |*ar, v| {
+                    try ar.refineToWidth(self.allocator, &tol);
+                    pt[v] = ar.toF64Approx();
+                }
+                // Populate auxiliary `eq`/`prod` variables cleanly from their primary variable approximations:
+                for (0..n) |v| {
+                    if (!reach[v]) continue;
+                    if (eq_idx_by_owner[v] != null or prod_by_out[v] != null) {
+                        const box = try self.allocator.alloc(alg_real.RatInterval, n);
+                        var b_built: usize = 0;
+                        defer {
+                            for (box[0..b_built]) |*b| b.deinit();
+                            self.allocator.free(box);
+                        }
+                        for (0..n) |j| {
+                            var lo_c = try vals[j].lo.clone(self.allocator);
+                            errdefer lo_c.deinit();
+                            const hi_c = try vals[j].hi.clone(self.allocator);
+                            box[j] = .{ .lo = lo_c, .hi = hi_c };
+                            b_built = j + 1;
+                        }
+                        var ev = try var_polys[v].evalBox(self.allocator, box);
+                        pt[v] = 0.5 * (ev.lo.toF64Approx() + ev.hi.toF64Approx());
+                        ev.deinit();
+                    }
+                }
+                return .{ .sat = pt };
+            },
+        }
+    }
+
     fn solveNraLoop(self: *SmtLibRunner, assumptions: []const sat.Lit) SmtLibError!smt_mod.SolveResult {
         const strict_delta: f64 = 1e-4;
         var iter: u32 = 0;
@@ -6643,9 +8312,408 @@ pub const SmtLibRunner = struct {
                 }
             }
 
+            var active_lia_indices: std.ArrayList(usize) = .empty;
+            defer active_lia_indices.deinit(self.allocator);
+            var active_lia_signs: std.ArrayList(bool) = .empty;
+            defer active_lia_signs.deinit(self.allocator);
+            const mixed_lira = self.hasMixedLiraVars();
+            if (mixed_lira) {
+                for (self.smt.lia_atoms.items, 0..) |la, idx| {
+                    const lv = self.smt.sat.litVal(sat.posLit(la.sat_var));
+                    if (lv == .true_) {
+                        try active_lia_indices.append(self.allocator, idx);
+                        try active_lia_signs.append(self.allocator, true);
+                    } else if (lv == .false_) {
+                        try active_lia_indices.append(self.allocator, idx);
+                        try active_lia_signs.append(self.allocator, false);
+                    }
+                }
+            }
+
             var certified_unsat = false;
-            const extreme_scale = self.hasExtremeNraScale(active_indices.items);
+            var block_lia_atoms = false;
+
+            // Tier 0 (`v1.8.0`): Exact Infinite-Precision Rational Simplex (`QF_LRA`, `QF_RDL`, `QF_LIRA`)
+            // and Exact Tarski-Sturm Algebraic Real Solver (`QF_NRA` univariate & decoupled multivariate)!
+            var propagated_int_bounds = false;
+            if (try self.trySolveExactRationalLinear(active_indices.items, active_signs.items, active_lia_indices.items, active_lia_signs.items)) |exact_lin| {
+                switch (exact_lin) {
+                    .sat => |s| {
+                        if (self.last_nra_model) |old_pt| self.allocator.free(old_pt);
+                        self.last_nra_model = s.f64_pt;
+                        if (self.last_exact_real_model) |old_em| {
+                            for (old_em) |*v| v.deinit();
+                            if (old_em.len > 0) self.allocator.free(old_em);
+                        }
+                        self.last_exact_real_model = s.exact_vals;
+                        return .sat;
+                    },
+                    .unsat => {
+                        certified_unsat = true;
+                        block_lia_atoms = mixed_lira;
+                    },
+                    .propagate_bounds => |lemmas| {
+                        defer self.allocator.free(lemmas);
+                        self.smt.sat.backtrack(0);
+                        self.smt.backtrack(0);
+                        var base_cl: std.ArrayList(sat.Lit) = .empty;
+                        defer base_cl.deinit(self.allocator);
+                        for (active_indices.items, active_signs.items) |aidx, is_pos| {
+                            const na = self.nra_atoms.items[aidx];
+                            const plit = na.pos_lit;
+                            try appendUniqueLit(&base_cl, self.allocator, if (is_pos) sat.neg(plit) else plit);
+                            for (na.branch_guards) |gl| {
+                                try appendUniqueLit(&base_cl, self.allocator, sat.neg(gl));
+                            }
+                        }
+                        for (active_lia_indices.items, active_lia_signs.items) |lidx, is_pos| {
+                            const plit = sat.posLit(self.smt.lia_atoms.items[lidx].sat_var);
+                            try appendUniqueLit(&base_cl, self.allocator, if (is_pos) sat.neg(plit) else plit);
+                        }
+                        for (assumptions) |al| {
+                            try appendUniqueLit(&base_cl, self.allocator, sat.neg(al));
+                        }
+                        for (lemmas) |lm| {
+                            const b_lit = if (lm.is_lower)
+                                try self.smt.mkLiaGe(&.{.{ .var_id = lm.lia_var, .coeff = 1 }}, lm.bound)
+                            else
+                                try self.smt.mkLiaLe(&.{.{ .var_id = lm.lia_var, .coeff = 1 }}, lm.bound);
+                            const base_len = base_cl.items.len;
+                            try appendUniqueLit(&base_cl, self.allocator, b_lit);
+                            try self.smt.assertClause(base_cl.items);
+                            base_cl.shrinkRetainingCapacity(base_len);
+                        }
+                        propagated_int_bounds = true;
+                    },
+                }
+            } else if (!mixed_lira and self.trans_defs.items.len == 0) {
+                if (try self.trySolveExactAlgebraicNra(active_indices.items, active_signs.items)) |alg_res| {
+                    switch (alg_res) {
+                        .sat => |pt| {
+                            if (self.last_nra_model) |old_pt| self.allocator.free(old_pt);
+                            self.last_nra_model = pt;
+                            return .sat;
+                        },
+                        .unsat => {
+                            certified_unsat = true;
+                        },
+                        .unknown => {},
+                    }
+                }
+            } else if (!mixed_lira and self.trans_defs.items.len > 0) {
+                // Disjoint exact/transcendental connected-component decomposition & exact linear-subset UNSAT check:
+                const nv = self.nra_solver.vars.items.len;
+                const trans_comp = try self.allocator.alloc(bool, nv);
+                defer if (nv > 0) self.allocator.free(trans_comp);
+                @memset(trans_comp, false);
+                for (self.trans_defs.items) |td| {
+                    if (td.out_var < nv) trans_comp[td.out_var] = true;
+                }
+                var tc_changed = true;
+                while (tc_changed) {
+                    tc_changed = false;
+                    for (self.trans_defs.items) |td| {
+                        var hit = (td.out_var < nv and trans_comp[td.out_var]);
+                        if (!hit) {
+                            for (td.arg_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (!hit and td.has_exact_rat) {
+                            for (td.arg_rat_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (hit) {
+                            if (td.out_var < nv and !trans_comp[td.out_var]) {
+                                trans_comp[td.out_var] = true;
+                                tc_changed = true;
+                            }
+                            for (td.arg_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                            if (td.has_exact_rat) {
+                                for (td.arg_rat_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                    trans_comp[t.var_id] = true;
+                                    tc_changed = true;
+                                };
+                            }
+                        }
+                    }
+                    for (self.div_defs.items) |dd| {
+                        var hit = (dd.out_var < nv and trans_comp[dd.out_var]) or (dd.prod_var < nv and trans_comp[dd.prod_var]);
+                        if (!hit) {
+                            for (dd.num_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (!hit) {
+                            for (dd.den_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (!hit and dd.has_exact_rat) {
+                            for (dd.num_rat_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                            for (dd.den_rat_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (hit) {
+                            if (dd.out_var < nv and !trans_comp[dd.out_var]) {
+                                trans_comp[dd.out_var] = true;
+                                tc_changed = true;
+                            }
+                            if (dd.prod_var < nv and !trans_comp[dd.prod_var]) {
+                                trans_comp[dd.prod_var] = true;
+                                tc_changed = true;
+                            }
+                            for (dd.num_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                            for (dd.den_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                            if (dd.has_exact_rat) {
+                                for (dd.num_rat_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                    trans_comp[t.var_id] = true;
+                                    tc_changed = true;
+                                };
+                                for (dd.den_rat_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                    trans_comp[t.var_id] = true;
+                                    tc_changed = true;
+                                };
+                            }
+                        }
+                    }
+                    for (self.nra_solver.prods.items) |pr| {
+                        const hit = (pr.prod < nv and trans_comp[pr.prod]) or
+                            (pr.lhs < nv and trans_comp[pr.lhs]) or
+                            (pr.rhs < nv and trans_comp[pr.rhs]);
+                        if (hit) {
+                            if (pr.prod < nv and !trans_comp[pr.prod]) {
+                                trans_comp[pr.prod] = true;
+                                tc_changed = true;
+                            }
+                            if (pr.lhs < nv and !trans_comp[pr.lhs]) {
+                                trans_comp[pr.lhs] = true;
+                                tc_changed = true;
+                            }
+                            if (pr.rhs < nv and !trans_comp[pr.rhs]) {
+                                trans_comp[pr.rhs] = true;
+                                tc_changed = true;
+                            }
+                        }
+                    }
+                    for (self.exact_nra_eqs.items) |eq| {
+                        var hit = (eq.owner_var < nv and trans_comp[eq.owner_var]) or
+                            (eq.aux_prod_var != null and eq.aux_prod_var.? < nv and trans_comp[eq.aux_prod_var.?]);
+                        if (!hit) {
+                            for (eq.terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (hit) {
+                            if (eq.owner_var < nv and !trans_comp[eq.owner_var]) {
+                                trans_comp[eq.owner_var] = true;
+                                tc_changed = true;
+                            }
+                            if (eq.aux_prod_var) |pv| if (pv < nv and !trans_comp[pv]) {
+                                trans_comp[pv] = true;
+                                tc_changed = true;
+                            };
+                            for (eq.terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                        }
+                    }
+                    for (self.nra_solver.ineqs.items) |iq| {
+                        var hit = false;
+                        for (iq.terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                            hit = true;
+                            break;
+                        };
+                        if (hit) {
+                            for (iq.terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                        }
+                    }
+                    for (active_indices.items) |aidx| {
+                        const na = self.nra_atoms.items[aidx];
+                        var hit = false;
+                        for (na.terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                            hit = true;
+                            break;
+                        };
+                        if (!hit) {
+                            for (na.rat_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (!hit) {
+                            for (na.req_vars) |rv| if (rv < nv and trans_comp[rv]) {
+                                hit = true;
+                                break;
+                            };
+                        }
+                        if (hit) {
+                            for (na.terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                            for (na.rat_terms) |t| if (t.var_id < nv and !trans_comp[t.var_id]) {
+                                trans_comp[t.var_id] = true;
+                                tc_changed = true;
+                            };
+                            for (na.req_vars) |rv| if (rv < nv and !trans_comp[rv]) {
+                                trans_comp[rv] = true;
+                                tc_changed = true;
+                            };
+                        }
+                    }
+                }
+
+                var pure_indices: std.ArrayList(usize) = .empty;
+                defer pure_indices.deinit(self.allocator);
+                var pure_signs: std.ArrayList(bool) = .empty;
+                defer pure_signs.deinit(self.allocator);
+                var trans_indices: std.ArrayList(usize) = .empty;
+                defer trans_indices.deinit(self.allocator);
+                var trans_signs: std.ArrayList(bool) = .empty;
+                defer trans_signs.deinit(self.allocator);
+
+                for (active_indices.items, active_signs.items) |aidx, is_pos| {
+                    const na = self.nra_atoms.items[aidx];
+                    var touches_trans = false;
+                    for (na.terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                        touches_trans = true;
+                        break;
+                    };
+                    if (!touches_trans) {
+                        for (na.rat_terms) |t| if (t.var_id < nv and trans_comp[t.var_id]) {
+                            touches_trans = true;
+                            break;
+                        };
+                    }
+                    if (!touches_trans) {
+                        for (na.req_vars) |rv| if (rv < nv and trans_comp[rv]) {
+                            touches_trans = true;
+                            break;
+                        };
+                    }
+                    if (touches_trans) {
+                        try trans_indices.append(self.allocator, aidx);
+                        try trans_signs.append(self.allocator, is_pos);
+                    } else {
+                        try pure_indices.append(self.allocator, aidx);
+                        try pure_signs.append(self.allocator, is_pos);
+                    }
+                }
+
+                if (pure_indices.items.len > 0) {
+                    if (try self.trySolveExactRationalLinear(pure_indices.items, pure_signs.items, &.{}, &.{})) |pure_lin| {
+                        switch (pure_lin) {
+                            .unsat => certified_unsat = true,
+                            .propagate_bounds => |lemmas| self.allocator.free(lemmas),
+                            .sat => |ps| {
+                                var free_ps = true;
+                                defer if (free_ps) {
+                                    if (ps.f64_pt.len > 0) self.allocator.free(ps.f64_pt);
+                                    for (ps.exact_vals) |*ev| ev.deinit();
+                                    if (ps.exact_vals.len > 0) self.allocator.free(ps.exact_vals);
+                                };
+                                if (trans_indices.items.len == 0) {
+                                    if (self.last_nra_model) |old_pt| self.allocator.free(old_pt);
+                                    self.last_nra_model = ps.f64_pt;
+                                    if (self.last_exact_real_model) |old_em| {
+                                        for (old_em) |*v| v.deinit();
+                                        if (old_em.len > 0) self.allocator.free(old_em);
+                                    }
+                                    self.last_exact_real_model = ps.exact_vals;
+                                    free_ps = false;
+                                    return .sat;
+                                }
+                                const tres = try self.solveNraViaTrans(trans_indices.items, trans_signs.items);
+                                switch (tres) {
+                                    .unsat => certified_unsat = true,
+                                    .unknown => {},
+                                    .sat => |tpt| {
+                                        for (0..nv) |v| {
+                                            if (!trans_comp[v] and v < ps.f64_pt.len and v < tpt.len) {
+                                                tpt[v] = ps.f64_pt[v];
+                                            }
+                                        }
+                                        if (self.last_nra_model) |old_pt| self.allocator.free(old_pt);
+                                        self.last_nra_model = tpt;
+                                        return .sat;
+                                    },
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    // All active atoms lie in a coupled trans component: still check any pure-linear subset for certified UNSAT!
+                    var lin_sub_i: std.ArrayList(usize) = .empty;
+                    defer lin_sub_i.deinit(self.allocator);
+                    var lin_sub_s: std.ArrayList(bool) = .empty;
+                    defer lin_sub_s.deinit(self.allocator);
+                    for (active_indices.items, active_signs.items) |aidx, is_pos| {
+                        const na = self.nra_atoms.items[aidx];
+                        if (!na.has_exact_rat) continue;
+                        var has_td = false;
+                        for (na.rat_terms) |t| if (self.findTransDefForVar(t.var_id) != null) {
+                            has_td = true;
+                            break;
+                        };
+                        if (!has_td) {
+                            try lin_sub_i.append(self.allocator, aidx);
+                            try lin_sub_s.append(self.allocator, is_pos);
+                        }
+                    }
+                    if (lin_sub_i.items.len > 0) {
+                        if (try self.trySolveExactRationalLinear(lin_sub_i.items, lin_sub_s.items, &.{}, &.{})) |sub_lin| {
+                            switch (sub_lin) {
+                                .unsat => certified_unsat = true,
+                                .propagate_bounds => |lemmas| self.allocator.free(lemmas),
+                                .sat => |s| {
+                                    if (s.f64_pt.len > 0) self.allocator.free(s.f64_pt);
+                                    for (s.exact_vals) |*ev| ev.deinit();
+                                    if (s.exact_vals.len > 0) self.allocator.free(s.exact_vals);
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            if (propagated_int_bounds) continue;
+            if (!certified_unsat) {
+                if (try self.tryRefuteViaExactLinearRelaxation(active_indices.items, active_signs.items)) {
+                    certified_unsat = true;
+                }
+            }
+
             const nres: nia_mod.NraSolver.Result = blk: {
+                if (certified_unsat) break :blk .unsat;
+                if (mixed_lira) {
+                    // Mixed `QF_LIRA` nonlinear/transcendental fallback cannot ignore `Int` integrality soundly:
+                    break :blk .unknown;
+                }
+                const extreme_scale = self.hasExtremeNraScale(active_indices.items);
                 if (self.trans_defs.items.len > 0 or self.div_defs.items.len > 0 or self.is_trans_logic or extreme_scale or self.had_inexact_real_split) {
                     const tres = try self.solveNraViaTrans(active_indices.items, active_signs.items);
                     if (tres == .unsat) certified_unsat = true;
@@ -6712,8 +8780,8 @@ pub const SmtLibRunner = struct {
                         // without injecting any SAT conflict clause!
                         return .unknown;
                     }
-                    if (active_indices.items.len == 0) return .unsat;
-                    // Block this certified-inconsistent real theory assignment, guarding by every active
+                    if (active_indices.items.len == 0 and (!block_lia_atoms or active_lia_indices.items.len == 0)) return .unsat;
+                    // Block this certified-inconsistent real/mixed theory assignment, guarding by every active
                     // branch guard, active `check-sat-assuming` assumption literal, and active push/pop scope!
                     self.smt.sat.backtrack(0);
                     self.smt.backtrack(0);
@@ -6726,6 +8794,12 @@ pub const SmtLibRunner = struct {
                         try appendUniqueLit(&block_cl, self.allocator, if (is_pos) sat.neg(plit) else plit);
                         for (na.branch_guards) |gl| {
                             try appendUniqueLit(&block_cl, self.allocator, sat.neg(gl));
+                        }
+                    }
+                    if (block_lia_atoms) {
+                        for (active_lia_indices.items, active_lia_signs.items) |lidx, is_pos| {
+                            const plit = sat.posLit(self.smt.lia_atoms.items[lidx].sat_var);
+                            try appendUniqueLit(&block_cl, self.allocator, if (is_pos) sat.neg(plit) else plit);
                         }
                     }
                     for (assumptions) |al| {
@@ -6943,12 +9017,92 @@ pub const SmtLibRunner = struct {
         return false;
     }
 
+    /// Sound exact-rational linear relaxation UNSAT check: treats all product, division,
+    /// and transcendental output variables as unconstrained reals and checks whether the
+    /// active exact-rational `NraAtom`s + reachable `realToFreshVar` linear defining equations
+    /// are Farkas-inconsistent over `R^n`. NEVER returns `.sat` (only Farkas-verified UNSAT)!
+    fn tryRefuteViaExactLinearRelaxation(
+        self: *const SmtLibRunner,
+        active_indices: []const usize,
+        active_signs: []const bool,
+    ) Allocator.Error!bool {
+        var exact_cnt: usize = 0;
+        for (active_indices) |aidx| {
+            if (self.nra_atoms.items[aidx].has_exact_rat) exact_cnt += 1;
+        }
+        if (exact_cnt == 0) return false;
+        const n = self.nra_solver.vars.items.len;
+        var rs = rat_simplex.RationalSimplex.init(self.allocator);
+        defer rs.deinit();
+        rs.ensureVars(n);
+
+        const reach = try self.allocator.alloc(bool, n);
+        defer if (n > 0) self.allocator.free(reach);
+        @memset(reach, false);
+
+        for (active_indices, active_signs) |aidx, is_pos| {
+            const na = self.nra_atoms.items[aidx];
+            if (!na.has_exact_rat) continue;
+            for (na.rat_terms) |*t| if (t.var_id < n and !t.coeff.isZero()) {
+                reach[t.var_id] = true;
+            };
+            if (is_pos) {
+                try rs.addConstraint(na.rat_terms, &na.rat_rhs, na.strict_pos);
+            } else {
+                try rs.addGe(na.rat_terms, &na.rat_rhs);
+                if (na.strict_neg) {
+                    rs.constraints.items[rs.constraints.items.len - 1].strict = true;
+                }
+            }
+        }
+
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.exact_nra_eqs.items) |eq| {
+                if (eq.aux_prod_var != null) continue;
+                if (eq.owner_var < n and reach[eq.owner_var]) {
+                    for (eq.terms) |*t| if (t.var_id < n and !t.coeff.isZero() and !reach[t.var_id]) {
+                        reach[t.var_id] = true;
+                        changed = true;
+                    };
+                }
+            }
+        }
+        for (self.exact_nra_eqs.items) |eq| {
+            if (eq.aux_prod_var != null) continue;
+            if (eq.owner_var < n and reach[eq.owner_var]) {
+                try rs.addEq(eq.terms, &eq.rhs);
+            }
+        }
+
+        var res = try rs.solve();
+        defer res.deinit(self.allocator);
+        return res == .unsat;
+    }
+
     fn trySolveNraViaNlsat(
         self: *SmtLibRunner,
         idxs: []const usize,
         signs: []const bool,
         scale_unsafe: *bool,
     ) Allocator.Error!?nia_mod.NraSolver.Result {
+        if (self.had_inexact_real_split) {
+            scale_unsafe.* = true;
+            return null;
+        }
+        for (self.exact_nra_eqs.items) |*eq| {
+            if (!(try eq.isExactF64(self.allocator))) {
+                scale_unsafe.* = true;
+                return null;
+            }
+        }
+        for (idxs) |aidx| {
+            if (!(try self.nra_atoms.items[aidx].matchesF64Exact(self.allocator))) {
+                scale_unsafe.* = true;
+                return null;
+            }
+        }
         const nc = (try self.ensureNlsatCache(scale_unsafe)) orelse return null;
         const n = nc.synced_vars;
         for (nc.var_polys) |*vp| {
@@ -7039,11 +9193,39 @@ pub const SmtLibRunner = struct {
         return acc;
     }
 
+    fn evalNraRatLinearInterval(
+        allocator: Allocator,
+        terms: []const rat_simplex.Term,
+        ivs: []const trans_mod.RealInterval,
+    ) Allocator.Error!trans_mod.RealInterval {
+        var acc = trans_mod.RealInterval.exact(0.0);
+        for (terms) |*t| {
+            const c_iv = try t.coeff.toRealInterval(allocator);
+            const p = trans_mod.RealInterval.mul(c_iv, ivs[t.var_id]);
+            acc = trans_mod.RealInterval.add(acc, p);
+        }
+        return acc;
+    }
+
     fn atomDefinitelySatisfiedOnIntervals(
+        allocator: Allocator,
         na: NraAtom,
         is_pos: bool,
         ivs: []const trans_mod.RealInterval,
-    ) bool {
+    ) Allocator.Error!bool {
+        if (na.has_exact_rat) {
+            const rhs_iv = try na.rat_rhs.toRealInterval(allocator);
+            if (rhs_iv.empty or !std.math.isFinite(rhs_iv.lo) or !std.math.isFinite(rhs_iv.hi)) return false;
+            const lhs_iv = try evalNraRatLinearInterval(allocator, na.rat_terms, ivs);
+            if (lhs_iv.empty or !std.math.isFinite(lhs_iv.lo) or !std.math.isFinite(lhs_iv.hi)) return false;
+            const diff_iv = trans_mod.RealInterval.sub(lhs_iv, rhs_iv);
+            if (diff_iv.empty or !std.math.isFinite(diff_iv.lo) or !std.math.isFinite(diff_iv.hi)) return false;
+            if (is_pos) {
+                return if (na.strict_pos) (diff_iv.hi < 0.0) else (diff_iv.hi <= 0.0);
+            }
+            return if (na.strict_neg) (diff_iv.lo > 0.0) else (diff_iv.lo >= 0.0);
+        }
+        if (!std.math.isFinite(na.rhs)) return false;
         const lhs_iv = evalNraLinearInterval(na.terms, ivs);
         if (lhs_iv.empty or !std.math.isFinite(lhs_iv.lo) or !std.math.isFinite(lhs_iv.hi)) return false;
         if (is_pos) {
@@ -7093,8 +9275,23 @@ pub const SmtLibRunner = struct {
         active_indices: []const usize,
         active_signs: []const bool,
     ) Allocator.Error!bool {
+        if (self.had_inexact_real_split) return false;
+        for (self.exact_nra_eqs.items) |*eq| {
+            if (!(try eq.isExactF64(self.allocator))) return false;
+        }
+        for (active_indices) |aidx| {
+            if (!(try self.nra_atoms.items[aidx].matchesF64Exact(self.allocator))) return false;
+        }
         const n = self.nra_solver.vars.items.len;
-        if (n == 0) return true;
+        if (n == 0) {
+            for (self.nra_solver.ineqs.items) |iq| {
+                if (iq.terms.len != 0 or !std.math.isFinite(iq.rhs) or 0.0 > iq.rhs) return false;
+            }
+            for (active_indices, active_signs) |aidx, is_pos| {
+                if (!(try atomDefinitelySatisfiedOnIntervals(self.allocator, self.nra_atoms.items[aidx], is_pos, &.{}))) return false;
+            }
+            return true;
+        }
         if (pt.len != n) return false;
         if (self.trans_defs.items.len > 0 or self.div_defs.items.len > 0) return false;
 
@@ -7149,6 +9346,14 @@ pub const SmtLibRunner = struct {
                         }
                     }
                     if (exact_dag) {
+                        for (self.exact_nra_eqs.items) |*eq| {
+                            if (eq.owner_var == def_v and eq.aux_prod_var == null) {
+                                if (!(try LinearReal.linearFormsMatchF64Exact(self.allocator, iq1.terms, iq1.rhs, eq.terms, &eq.rhs))) {
+                                    return false;
+                                }
+                                break;
+                            }
+                        }
                         var_kind[def_v] = .{ .aff = iq_i };
                         consumed_iq[iq_i] = true;
                         consumed_iq[iq_i + 1] = true;
@@ -7210,7 +9415,7 @@ pub const SmtLibRunner = struct {
             }
             if (all_ok) {
                 for (active_indices, active_signs) |aidx, is_pos| {
-                    if (!atomDefinitelySatisfiedOnIntervals(self.nra_atoms.items[aidx], is_pos, var_ivs)) {
+                    if (!(try atomDefinitelySatisfiedOnIntervals(self.allocator, self.nra_atoms.items[aidx], is_pos, var_ivs))) {
                         all_ok = false;
                         break;
                     }
@@ -7591,7 +9796,7 @@ pub const SmtLibRunner = struct {
             var rem_ok = true;
             for (active_indices, active_signs, 0..) |aidx, is_pos, k| {
                 if (atom_is_eq[k]) continue;
-                if (!atomDefinitelySatisfiedOnIntervals(self.nra_atoms.items[aidx], is_pos, var_ivs)) {
+                if (!(try atomDefinitelySatisfiedOnIntervals(self.allocator, self.nra_atoms.items[aidx], is_pos, var_ivs))) {
                     rem_ok = false;
                     break;
                 }
@@ -7723,18 +9928,62 @@ pub const SmtLibRunner = struct {
         switch (v) {
             .bool_ => |l| try writer.writeAll(if (self.smt.getBoolValue(l)) "true" else "false"),
             .int => |*li| {
-                var sum: i128 = li.constant;
-                for (li.terms.items) |t| sum += t.coeff * self.smt.getIntValue(t.var_id);
-                if (sum < 0) {
-                    try writer.print("(- {d})", .{expr.absU128(sum)});
+                if (self.last_exact_int_model.count() > 0) {
+                    var sum = try rat_simplex.BigInt.fromInt(self.allocator, li.constant);
+                    defer sum.deinit();
+                    for (li.terms.items) |t| {
+                        var c = try rat_simplex.BigInt.fromInt(self.allocator, t.coeff);
+                        defer c.deinit();
+                        var fallback_v: ?rat_simplex.BigInt = null;
+                        defer if (fallback_v) |*fv| fv.deinit();
+                        const vp: *const rat_simplex.BigInt = if (self.last_exact_int_model.getPtr(t.var_id)) |ev|
+                            ev
+                        else blk: {
+                            fallback_v = try rat_simplex.BigInt.fromInt(self.allocator, self.smt.getIntValue(t.var_id));
+                            break :blk &fallback_v.?;
+                        };
+                        var prod = try rat_simplex.BigInt.mul(self.allocator, &c, vp);
+                        defer prod.deinit();
+                        const next = try rat_simplex.BigInt.add(self.allocator, &sum, &prod);
+                        sum.deinit();
+                        sum = next;
+                    }
+                    try writeExactBigInt(self.allocator, writer, &sum);
                 } else {
-                    try writer.print("{d}", .{sum});
+                    var sum: i128 = li.constant;
+                    for (li.terms.items) |t| sum += t.coeff * self.smt.getIntValue(t.var_id);
+                    if (sum < 0) {
+                        try writer.print("(- {d})", .{expr.absU128(sum)});
+                    } else {
+                        try writer.print("{d}", .{sum});
+                    }
                 }
             },
             .real => |*lr| {
                 var sum: f64 = lr.constant;
                 if (self.last_nra_model) |nm| {
                     for (lr.terms.items) |t| sum += t.coeff * self.evalNraModelVar(nm, t.var_id);
+                }
+                if (lr.has_exact_rat and self.last_exact_real_model != null) {
+                    const em = self.last_exact_real_model.?;
+                    var all_in_em = true;
+                    for (lr.rat_terms.items) |t| if (t.var_id >= em.len) {
+                        all_in_em = false;
+                        break;
+                    };
+                    if (all_in_em) {
+                        var rsum = try lr.rat_const.clone(self.allocator);
+                        defer rsum.deinit();
+                        for (lr.rat_terms.items) |*t| {
+                            var prod = try rat_simplex.BigRat.mul(self.allocator, &t.coeff, &em[t.var_id]);
+                            defer prod.deinit();
+                            const next = try rat_simplex.BigRat.add(self.allocator, &rsum, &prod);
+                            rsum.deinit();
+                            rsum = next;
+                        }
+                        try writeExactBigRatOrFormatted(self.allocator, writer, &rsum, sum);
+                        return;
+                    }
                 }
                 try writeFormattedReal(writer, sum);
             },
@@ -8025,6 +10274,42 @@ pub const SmtLibRunner = struct {
         if (neg) try writer.writeAll(")");
     }
 
+    fn writeExactBigInt(allocator: Allocator, writer: anytype, val: *const rat_simplex.BigInt) Allocator.Error!void {
+        if (val.isNeg()) {
+            var abs_v = try val.abs(allocator);
+            defer abs_v.deinit();
+            const s = try abs_v.toString(allocator);
+            defer allocator.free(s);
+            try writer.print("(- {s})", .{s});
+        } else {
+            const s = try val.toString(allocator);
+            defer allocator.free(s);
+            try writer.writeAll(s);
+        }
+    }
+
+    fn writeExactBigRatOrFormatted(
+        allocator: Allocator,
+        writer: anytype,
+        exact_val: *const rat_simplex.BigRat,
+        f64_val: f64,
+    ) Allocator.Error!void {
+        if (std.math.isFinite(f64_val)) {
+            if (rat_simplex.BigRat.fromF64Exact(allocator, f64_val)) |fr_in| {
+                var fr = fr_in;
+                defer fr.deinit();
+                if (rat_simplex.BigRat.eql(exact_val, &fr)) {
+                    try writeFormattedReal(writer, f64_val);
+                    return;
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NonFinite => {},
+            }
+        }
+        try exact_val.writeSmtlib(allocator, writer);
+    }
+
     pub fn writeFormattedReal(writer: anytype, val: f64) Allocator.Error!void {
         if (val == 0.0 or !std.math.isFinite(val)) {
             try writer.writeAll("0.00000000");
@@ -8129,18 +10414,33 @@ pub const SmtLibRunner = struct {
                     try writer.print("  (define-fun {s} () Bool {s})\n", .{ decl.name, if (val) "true" else "false" });
                 },
                 .int => {
-                    const val = self.smt.getIntValue(decl.const_int_var.?);
-                    if (val < 0) {
-                        try writer.print("  (define-fun {s} () Int (- {d}))\n", .{ decl.name, expr.absU128(val) });
+                    const lv = decl.const_int_var.?;
+                    if (self.last_exact_int_model.getPtr(lv)) |ev| {
+                        try writer.print("  (define-fun {s} () Int ", .{decl.name});
+                        try writeExactBigInt(self.allocator, writer, ev);
+                        try writer.writeAll(")\n");
                     } else {
-                        try writer.print("  (define-fun {s} () Int {d})\n", .{ decl.name, val });
+                        const val = self.smt.getIntValue(lv);
+                        if (val < 0) {
+                            try writer.print("  (define-fun {s} () Int (- {d}))\n", .{ decl.name, expr.absU128(val) });
+                        } else {
+                            try writer.print("  (define-fun {s} () Int {d})\n", .{ decl.name, val });
+                        }
                     }
                 },
                 .real => {
                     const rv = decl.const_real_var.?;
                     const val: f64 = if (self.last_nra_model) |nm| (if (rv < nm.len) nm[rv] else 0.0) else 0.0;
                     try writer.print("  (define-fun {s} () Real ", .{decl.name});
-                    try writeFormattedReal(writer, val);
+                    if (self.last_exact_real_model) |em| {
+                        if (rv < em.len) {
+                            try writeExactBigRatOrFormatted(self.allocator, writer, &em[rv], val);
+                        } else {
+                            try writeFormattedReal(writer, val);
+                        }
+                    } else {
+                        try writeFormattedReal(writer, val);
+                    }
                     try writer.writeAll(")\n");
                 },
                 .bv => |w| {
@@ -8209,55 +10509,193 @@ pub const SmtLibRunner = struct {
 
     // --- Phase 10 (`v1.0.0`): Hybrid `QF_FP` Evaluation, Pruning, & Bit-Blast Loop ---
 
-    const ExactRationalLit = struct {
-        num: u128,
-        den: u128,
-        neg: bool,
-    };
+    /// Exact single-step arbitrary-precision `BigRat -> IEEE-754 / OCP SoftFloat` rounder.
+    /// Uses exact `BigInt` binary exponent extraction, single `BigInt.divFloor`, and exact
+    /// remainder/midpoint comparison across ALL `FpFormat`s (`fp4_e2m1`, `fp8_e4m3fn`, `fp8_e5m2`,
+    /// `bf16`, `f16`, `f32`, `f64`) and ALL 5 rounding modes (`RNE`, `RNA`, `RTP`, `RTN`, `RTZ`)
+    /// with zero double-rounding, exact overflow thresholds, and exact subnormal underflow!
+    pub fn roundBigRatToFp(
+        allocator: Allocator,
+        rm: fp_mod.RoundingMode,
+        fmt: fp_mod.FpFormat,
+        rat: *const rat_simplex.BigRat,
+        satfinite: bool,
+    ) Allocator.Error!u64 {
+        const fi = fmt.info();
+        if (rat.isZero()) return fi.pos_zero;
 
-    fn parseDecToRatio(s: []const u8) ?struct { num: u128, den: u128 } {
-        if (s.len == 0) return null;
-        var num: u128 = 0;
-        var den: u128 = 1;
-        var seen_dot = false;
-        var any_digit = false;
-        for (s) |c| {
-            if (c == '.') {
-                if (seen_dot) return null;
-                seen_dot = true;
-                continue;
+        const sign: u1 = if (rat.isNeg()) 1 else 0;
+        const p: i64 = @intCast(fi.sig_bits);
+        const e_min: i64 = 1 - @as(i64, fi.bias);
+        const e_sub: i64 = e_min - (p - 1);
+        const upper_exp_limit: i64 = @as(i64, @intCast(fi.exp_all_ones)) - @as(i64, fi.bias) + 1;
+
+        var abs_num = try rat.num.abs(allocator);
+        defer abs_num.deinit();
+        const den = &rat.den;
+
+        const b_n: i64 = @intCast(abs_num.bitCountAbs());
+        const b_d: i64 = @intCast(den.bitCountAbs());
+        const k0: i64 = b_n - b_d;
+
+        // Early underflow: `0 < |r| < 2^(k0 + 1) <= 2^(e_sub - 1) = 0.5 * min_subnormal`.
+        if (k0 <= e_sub - 2) {
+            const round_up_min = switch (rm) {
+                .rne, .rna, .rtz => false,
+                .rtp => sign == 0,
+                .rtn => sign == 1,
+            };
+            if (round_up_min) {
+                return fp_mod.SoftFloat.packRaw(fmt, sign, 0, 1);
             }
-            if (c < '0' or c > '9') return null;
-            any_digit = true;
-            num = std.math.mul(u128, num, 10) catch return null;
-            num = std.math.add(u128, num, c - '0') catch return null;
-            if (seen_dot) {
-                den = std.math.mul(u128, den, 10) catch return null;
+            return if (sign == 1) fi.neg_zero else fi.pos_zero;
+        }
+
+        // Early overflow: `|r| > 2^(k0 - 1) >= 2^upper_exp_limit > max_finite` (and above RNE/RNA threshold).
+        if (k0 >= upper_exp_limit + 1) {
+            const max_fin = fmt.maxFiniteBits();
+            const signed_max_fin = if (sign == 1)
+                (max_fin | (@as(u64, 1) << @intCast(fi.width - 1)))
+            else
+                max_fin;
+            if (fi.has_inf) {
+                const clamp_max = satfinite or switch (rm) {
+                    .rne, .rna => false,
+                    .rtz => true,
+                    .rtp => sign == 1,
+                    .rtn => sign == 0,
+                };
+                if (clamp_max) return signed_max_fin;
+                return if (sign == 1) fi.neg_inf else fi.pos_inf;
+            }
+            if (fi.has_nan) {
+                if (satfinite) return signed_max_fin;
+                return fp_mod.SoftFloat.packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
+            }
+            return signed_max_fin;
+        }
+
+        // Exact leading binary exponent `e = floor(log2(|r|))` in `{k0 - 1, k0}`:
+        const ge_pow_k0: bool = if (k0 >= 0) blk: {
+            var den_sh = try rat_simplex.BigInt.shiftLeft(allocator, den, @intCast(k0));
+            defer den_sh.deinit();
+            break :blk rat_simplex.BigInt.order(&abs_num, &den_sh) != .lt;
+        } else blk: {
+            var num_sh = try rat_simplex.BigInt.shiftLeft(allocator, &abs_num, @intCast(-k0));
+            defer num_sh.deinit();
+            break :blk rat_simplex.BigInt.order(&num_sh, den) != .lt;
+        };
+        const e: i64 = if (ge_pow_k0) k0 else (k0 - 1);
+
+        // Unified exact ULP exponent: `e - (p - 1)` for normal, `e_sub = e_min - (p - 1)` for subnormal.
+        const ulp_exp: i64 = @max(e, e_min) - (p - 1);
+        const shift: i64 = -ulp_exp;
+
+        var num_eff_owned: ?rat_simplex.BigInt = null;
+        defer if (num_eff_owned) |*v| v.deinit();
+        var den_eff_owned: ?rat_simplex.BigInt = null;
+        defer if (den_eff_owned) |*v| v.deinit();
+
+        const num_eff: *const rat_simplex.BigInt = if (shift > 0) blk: {
+            num_eff_owned = try rat_simplex.BigInt.shiftLeft(allocator, &abs_num, @intCast(shift));
+            break :blk &num_eff_owned.?;
+        } else &abs_num;
+        const den_eff: *const rat_simplex.BigInt = if (shift < 0) blk: {
+            den_eff_owned = try rat_simplex.BigInt.shiftLeft(allocator, den, @intCast(-shift));
+            break :blk &den_eff_owned.?;
+        } else den;
+
+        var div_res = try rat_simplex.BigInt.divFloor(allocator, num_eff, den_eff);
+        defer {
+            div_res.q.deinit();
+            div_res.r.deinit();
+        }
+
+        var sig_p: u64 = switch (div_res.q) {
+            .small => |v| @intCast(v),
+            .big => |m| m.toInt(u64) catch unreachable,
+        };
+        const inexact = !div_res.r.isZero();
+        const round_up: bool = switch (rm) {
+            .rtz => false,
+            .rtp => (sign == 0) and inexact,
+            .rtn => (sign == 1) and inexact,
+            .rne, .rna => blk: {
+                if (!inexact) break :blk false;
+                var two_rem = try rat_simplex.BigInt.shiftLeft(allocator, &div_res.r, 1);
+                defer two_rem.deinit();
+                const mid_cmp = rat_simplex.BigInt.order(&two_rem, den_eff);
+                if (mid_cmp == .gt) break :blk true;
+                if (mid_cmp == .lt) break :blk false;
+                break :blk (rm == .rna) or ((sig_p & 1) == 1);
+            },
+        };
+
+        var biased_exp: i64 = if (e < e_min) 0 else (e - e_min + 1);
+        if (round_up) {
+            sig_p += 1;
+            if (biased_exp == 0) {
+                if ((sig_p >> @intCast(fi.frac_bits)) != 0) biased_exp = 1;
+            } else if ((sig_p >> @intCast(fi.sig_bits)) != 0) {
+                sig_p >>= 1;
+                biased_exp += 1;
             }
         }
-        if (!any_digit) return null;
-        return .{ .num = num, .den = den };
+
+        const frac_out: u64 = sig_p & fi.frac_all_ones;
+        if (fi.has_inf) {
+            if (biased_exp >= @as(i64, @intCast(fi.exp_all_ones))) {
+                const clamp_max = satfinite or switch (rm) {
+                    .rne, .rna => false,
+                    .rtz => true,
+                    .rtp => sign == 1,
+                    .rtn => sign == 0,
+                };
+                if (clamp_max) {
+                    return fp_mod.SoftFloat.packRaw(fmt, sign, fi.exp_all_ones - 1, fi.frac_all_ones);
+                }
+                return if (sign == 1) fi.neg_inf else fi.pos_inf;
+            }
+        } else if (fi.has_nan) {
+            if (biased_exp > @as(i64, @intCast(fi.exp_all_ones)) or
+                (biased_exp == @as(i64, @intCast(fi.exp_all_ones)) and frac_out == fi.frac_all_ones))
+            {
+                if (satfinite) {
+                    return fp_mod.SoftFloat.packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones - 1);
+                }
+                return fp_mod.SoftFloat.packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
+            }
+        } else {
+            if (biased_exp > @as(i64, @intCast(fi.exp_all_ones))) {
+                return fp_mod.SoftFloat.packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
+            }
+        }
+        return fp_mod.SoftFloat.packRaw(fmt, sign, @intCast(@max(0, biased_exp)), frac_out);
     }
 
-    fn tryParseExactRationalSExpr(s: SExpr) ?ExactRationalLit {
+    fn tryParseExactBigRatSExpr(allocator: Allocator, s: SExpr) Allocator.Error!?rat_simplex.BigRat {
         switch (s) {
             .str_lit => return null,
             .atom => |a| {
-                const r = parseDecToRatio(a) orelse return null;
-                return .{ .num = r.num, .den = r.den, .neg = false };
+                if (a.len == 0 or a[0] < '0' or a[0] > '9') return null;
+                return rat_simplex.BigRat.parseDecimal(allocator, a) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidNumber => return null,
+                };
             },
             .list => |items| {
                 if (items.len == 2 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "-")) {
-                    const sub = tryParseExactRationalSExpr(items[1]) orelse return null;
-                    return .{ .num = sub.num, .den = sub.den, .neg = !sub.neg };
+                    var sub = (try tryParseExactBigRatSExpr(allocator, items[1])) orelse return null;
+                    sub.negateInPlace();
+                    return sub;
                 }
                 if (items.len == 3 and items[0] == .atom and std.mem.eql(u8, items[0].atom, "/")) {
-                    const rn = tryParseExactRationalSExpr(items[1]) orelse return null;
-                    const rd = tryParseExactRationalSExpr(items[2]) orelse return null;
-                    if (rd.num == 0) return null;
-                    const num = std.math.mul(u128, rn.num, rd.den) catch return null;
-                    const den = std.math.mul(u128, rn.den, rd.num) catch return null;
-                    return .{ .num = num, .den = den, .neg = rn.neg != rd.neg };
+                    var rn = (try tryParseExactBigRatSExpr(allocator, items[1])) orelse return null;
+                    defer rn.deinit();
+                    var rd = (try tryParseExactBigRatSExpr(allocator, items[2])) orelse return null;
+                    defer rd.deinit();
+                    if (rd.isZero()) return null;
+                    return try rat_simplex.BigRat.div(allocator, &rn, &rd);
                 }
                 return null;
             },
@@ -8576,7 +11014,7 @@ pub const SmtLibRunner = struct {
         const want_proof = self.opt_produce_proofs or self.smt.enable_proof_log;
         var iter: u32 = 0;
         while (iter < 512) : (iter += 1) {
-            const bres = if (self.nra_solver.vars.items.len > 0)
+            const bres = if (self.hasNraState())
                 try self.solveNraLoop(assumptions)
             else
                 try self.smt.checkSatWithAssumptions(assumptions);
@@ -8651,7 +11089,7 @@ pub const SmtLibRunner = struct {
             }
 
             if (self.fp_engine.enable_softfloat_search and !self.has_shared_euf_fp and !self.fp_engine.hasExternalBvNodes() and
-                self.nra_solver.vars.items.len == 0 and self.smt.bv_prop_atoms.items.len == 0 and
+                !self.hasNraState() and self.smt.bv_prop_atoms.items.len == 0 and
                 self.soft_clauses.items.len == 0 and self.objectives.items.len == 0)
             {
                 const node_vals = try self.allocator.alloc(u64, n_nodes);
@@ -9108,27 +11546,113 @@ pub const SmtLibRunner = struct {
         return 0.0;
     }
 
+    fn ratLinearFormsEql(
+        t1: []const rat_simplex.Term,
+        c1: *const rat_simplex.BigRat,
+        t2: []const rat_simplex.Term,
+        c2: *const rat_simplex.BigRat,
+    ) bool {
+        if (!rat_simplex.BigRat.eql(c1, c2)) return false;
+        if (t1.len != t2.len) return false;
+        for (t1) |*a| {
+            var matched = false;
+            for (t2) |*b| {
+                if (a.var_id == b.var_id and rat_simplex.BigRat.eql(&a.coeff, &b.coeff)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    fn f64LinearFormsEql(
+        t1: []const nia_mod.NraSolver.Term,
+        c1: f64,
+        t2: []const nia_mod.NraSolver.Term,
+        c2: f64,
+    ) bool {
+        if (c1 != c2) return false;
+        if (t1.len != t2.len) return false;
+        for (t1) |a| {
+            var matched = false;
+            for (t2) |b| {
+                if (a.var_id == b.var_id and a.coeff == b.coeff) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
     fn mkTransUnaryReal(self: *SmtLibRunner, op: trans_mod.UnaryOp, arg: *const LinearReal) SmtLibError!LinearReal {
-        // Ensure every referenced variable in `arg` has `< rv` topological index (already true since `rv` is appended last).
-        const rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
-        const terms_copy: []nia_mod.NraSolver.Term = if (arg.terms.items.len > 0)
-            try self.allocator.dupe(nia_mod.NraSolver.Term, arg.terms.items)
-        else
-            &.{};
-        var terms_owned = true;
-        errdefer if (terms_owned and terms_copy.len > 0) self.allocator.free(terms_copy);
-        try self.trans_defs.append(self.allocator, .{
-            .out_var = rv,
-            .op = op,
-            .arg_terms = terms_copy,
-            .arg_const = arg.constant,
-        });
-        terms_owned = false;
+        // Hash-cons identical `(op, arg)` definitions within active scopes (functional congruence `f(a) == f(a)`!):
+        var existing_rv: ?u32 = null;
+        for (self.trans_defs.items) |*td| {
+            if (td.op != op) continue;
+            if (arg.has_exact_rat and td.has_exact_rat) {
+                if (ratLinearFormsEql(arg.rat_terms.items, &arg.rat_const, td.arg_rat_terms, &td.arg_rat_const)) {
+                    existing_rv = td.out_var;
+                    break;
+                }
+            } else if (!arg.has_exact_rat and !td.has_exact_rat) {
+                if (f64LinearFormsEql(arg.terms.items, arg.constant, td.arg_terms, td.arg_const)) {
+                    existing_rv = td.out_var;
+                    break;
+                }
+            }
+        }
+
+        const rv: u32 = if (existing_rv) |erv| erv else blk_new: {
+            // Ensure every referenced variable in `arg` has `< rv` topological index (already true since `rv` is appended last).
+            const new_rv = try self.nra_solver.addVar(-1.0e5, 1.0e5);
+            const terms_copy: []nia_mod.NraSolver.Term = if (arg.terms.items.len > 0)
+                try self.allocator.dupe(nia_mod.NraSolver.Term, arg.terms.items)
+            else
+                &.{};
+            var terms_owned = true;
+            errdefer if (terms_owned and terms_copy.len > 0) self.allocator.free(terms_copy);
+            var rt_copy: []rat_simplex.Term = &.{};
+            var rt_built: usize = 0;
+            errdefer if (terms_owned) {
+                for (rt_copy[0..rt_built]) |*t| t.deinit();
+                if (rt_copy.len > 0) self.allocator.free(rt_copy);
+            };
+            var rc_copy = rat_simplex.BigRat.zero;
+            errdefer if (terms_owned) rc_copy.deinit();
+            if (arg.has_exact_rat) {
+                if (arg.rat_terms.items.len > 0) {
+                    rt_copy = try self.allocator.alloc(rat_simplex.Term, arg.rat_terms.items.len);
+                    for (arg.rat_terms.items, 0..) |*t, i| {
+                        rt_copy[i] = try t.clone(self.allocator);
+                        rt_built = i + 1;
+                    }
+                }
+                rc_copy = try arg.rat_const.clone(self.allocator);
+            }
+            try self.trans_defs.append(self.allocator, .{
+                .out_var = new_rv,
+                .op = op,
+                .arg_terms = terms_copy,
+                .arg_const = arg.constant,
+                .arg_rat_terms = rt_copy,
+                .arg_rat_const = rc_copy,
+                .has_exact_rat = arg.has_exact_rat,
+            });
+            terms_owned = false;
+            break :blk_new new_rv;
+        };
         var out_def = arg.def_lit;
         const false_lit = sat.neg(self.true_lit);
         if (out_def != false_lit and (op == .log or op == .rsqrt or op == .sqrt)) {
             const need_strict = (op == .log or op == .rsqrt);
-            const dom_lit: sat.Lit = if (arg.isConst()) |ac| blk: {
+            const dom_lit: sat.Lit = if (arg.isConstRat()) |ar| blk: {
+                const ok = if (need_strict) ar.isPos() else !ar.isNeg();
+                break :blk if (ok) self.true_lit else false_lit;
+            } else if (arg.isConst()) |ac| blk: {
                 const ok = if (need_strict) (ac > 0.0) else (ac >= 0.0);
                 break :blk if (ok) self.true_lit else false_lit;
             } else blk: {
@@ -9142,7 +11666,7 @@ pub const SmtLibRunner = struct {
         }
         var out: LinearReal = .{ .def_lit = out_def };
         errdefer out.deinit(self.allocator);
-        try out.terms.append(self.allocator, .{ .var_id = rv, .coeff = 1.0 });
+        try out.appendUnitVar(self.allocator, rv);
         return out;
     }
 
@@ -9160,6 +11684,50 @@ pub const SmtLibRunner = struct {
             .eq => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .eq),
             .ne => try ts.addUnitAtom(try ts.mkBinary(.sub, lhs, rhs), .ne),
         }
+    }
+
+    fn buildTransRatLinearNode(
+        allocator: Allocator,
+        ts: *trans_mod.TransSolver,
+        var_nodes: []const trans_mod.TransNodeId,
+        terms: []const rat_simplex.Term,
+        constant: *const rat_simplex.BigRat,
+    ) Allocator.Error!trans_mod.TransNodeId {
+        var acc: ?trans_mod.TransNodeId = null;
+        for (terms) |*t| {
+            if (!t.coeff.isPos()) continue;
+            const vn = var_nodes[t.var_id];
+            const term_node = if (t.coeff.isOne())
+                vn
+            else blk: {
+                const civ = try t.coeff.toRealInterval(allocator);
+                break :blk try ts.mkBinary(.mul, try ts.mkConstInterval(civ), vn);
+            };
+            acc = if (acc) |prev| try ts.mkBinary(.add, prev, term_node) else term_node;
+        }
+        for (terms) |*t| {
+            if (!t.coeff.isNeg()) continue;
+            const vn = var_nodes[t.var_id];
+            var abs_c = try t.coeff.abs(allocator);
+            defer abs_c.deinit();
+            const pos_mag = if (abs_c.isOne())
+                vn
+            else blk: {
+                const civ = try abs_c.toRealInterval(allocator);
+                break :blk try ts.mkBinary(.mul, try ts.mkConstInterval(civ), vn);
+            };
+            acc = if (acc) |prev| try ts.mkBinary(.sub, prev, pos_mag) else try ts.mkUnary(.neg, pos_mag);
+        }
+        if (acc) |prev| {
+            if (!constant.isZero()) {
+                const civ = try constant.toRealInterval(allocator);
+                const cn = try ts.mkConstInterval(civ);
+                return ts.mkBinary(.add, prev, cn);
+            }
+            return prev;
+        }
+        const civ = try constant.toRealInterval(allocator);
+        return ts.mkConstInterval(civ);
     }
 
     fn buildTransLinearNode(
@@ -9297,13 +11865,21 @@ pub const SmtLibRunner = struct {
                 if (v >= ctx.seen.len or ctx.seen[v]) return false;
                 ctx.seen[v] = true;
                 if (ctx.trans_idx[v]) |ti| {
-                    for (ctx.runner.trans_defs.items[ti].arg_terms) |t| {
-                        if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
+                    const td = ctx.runner.trans_defs.items[ti];
+                    if (td.has_exact_rat) {
+                        for (td.arg_rat_terms) |*t| if (!t.coeff.isZero() and ctx.reaches(t.var_id, target)) return true;
+                    } else {
+                        for (td.arg_terms) |t| if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
                     }
                 } else if (ctx.div_idx[v]) |di| {
                     const dd = ctx.runner.div_defs.items[di];
-                    for (dd.num_terms) |t| if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
-                    for (dd.den_terms) |t| if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
+                    if (dd.has_exact_rat) {
+                        for (dd.num_rat_terms) |*t| if (!t.coeff.isZero() and ctx.reaches(t.var_id, target)) return true;
+                        for (dd.den_rat_terms) |*t| if (!t.coeff.isZero() and ctx.reaches(t.var_id, target)) return true;
+                    } else {
+                        for (dd.num_terms) |t| if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
+                        for (dd.den_terms) |t| if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
+                    }
                 } else if (ctx.prod_map[v]) |pi| {
                     const pr = ctx.runner.nra_solver.prods.items[pi];
                     if (ctx.reaches(pr.lhs, target) or ctx.reaches(pr.rhs, target)) return true;
@@ -9311,9 +11887,18 @@ pub const SmtLibRunner = struct {
                     for (ctx.runner.nra_solver.ineqs.items[ai].terms[1..]) |t| {
                         if (t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
                     }
+                    for (ctx.runner.exact_nra_eqs.items) |eq| {
+                        if (eq.owner_var == v and eq.aux_prod_var == null) {
+                            for (eq.terms) |*t| if (t.var_id != v and !t.coeff.isZero() and ctx.reaches(t.var_id, target)) return true;
+                            break;
+                        }
+                    }
                 } else if (ctx.active_subst[v]) |asb| {
-                    for (ctx.runner.nra_atoms.items[asb.atom_idx].terms) |t| {
-                        if (t.var_id != v and t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
+                    const na = ctx.runner.nra_atoms.items[asb.atom_idx];
+                    if (na.has_exact_rat) {
+                        for (na.rat_terms) |*t| if (t.var_id != v and !t.coeff.isZero() and ctx.reaches(t.var_id, target)) return true;
+                    } else {
+                        for (na.terms) |t| if (t.var_id != v and t.coeff != 0.0 and ctx.reaches(t.var_id, target)) return true;
                     }
                 }
                 return false;
@@ -9340,39 +11925,92 @@ pub const SmtLibRunner = struct {
             for ((i + 1)..active_indices.len) |j| {
                 if (skip_atom[j] or !active_signs[j]) continue;
                 const na_j = self.nra_atoms.items[active_indices[j]];
-                if (na_j.strict_pos or na_i.terms.len != na_j.terms.len or na_i.rhs != -na_j.rhs) continue;
-                var exact_opp = true;
-                for (na_i.terms, na_j.terms) |t1, t2| {
-                    if (t1.var_id != t2.var_id or t1.coeff != -t2.coeff) {
-                        exact_opp = false;
+                if (na_j.strict_pos or na_i.has_exact_rat != na_j.has_exact_rat) continue;
+                if (na_i.has_exact_rat) {
+                    if (na_i.rat_terms.len != na_j.rat_terms.len) continue;
+                    var neg_rhs_j = try na_j.rat_rhs.neg(self.allocator);
+                    const rhs_ok = rat_simplex.BigRat.eql(&na_i.rat_rhs, &neg_rhs_j);
+                    neg_rhs_j.deinit();
+                    if (!rhs_ok) continue;
+                    var exact_opp = true;
+                    for (na_i.rat_terms, na_j.rat_terms) |*t1, *t2| {
+                        if (t1.var_id != t2.var_id) {
+                            exact_opp = false;
+                            break;
+                        }
+                        var neg_c2 = try t2.coeff.neg(self.allocator);
+                        const cok = rat_simplex.BigRat.eql(&t1.coeff, &neg_c2);
+                        neg_c2.deinit();
+                        if (!cok) {
+                            exact_opp = false;
+                            break;
+                        }
+                    }
+                    if (exact_opp) {
+                        match_j = j;
                         break;
                     }
-                }
-                if (exact_opp) {
-                    match_j = j;
-                    break;
+                } else {
+                    if (na_i.terms.len != na_j.terms.len or na_i.rhs != -na_j.rhs) continue;
+                    var exact_opp = true;
+                    for (na_i.terms, na_j.terms) |t1, t2| {
+                        if (t1.var_id != t2.var_id or t1.coeff != -t2.coeff) {
+                            exact_opp = false;
+                            break;
+                        }
+                    }
+                    if (exact_opp) {
+                        match_j = j;
+                        break;
+                    }
                 }
             }
             const j = match_j orelse continue;
-            for (na_i.terms) |cand| {
-                const dv = cand.var_id;
-                if (dv >= n or @abs(cand.coeff) != 1.0) continue;
-                if (trans_idx[dv] != null or div_idx[dv] != null or skip_prod[dv] or
-                    prod_map[dv] != null or aff_iq_idx[dv] != null or active_subst[dv] != null) continue;
-                var cyclic = false;
-                for (na_i.terms) |ot| {
-                    if (ot.var_id == dv or ot.coeff == 0.0) continue;
-                    @memset(reach_seen, false);
-                    if (rctx.reaches(ot.var_id, dv)) {
-                        cyclic = true;
+            if (na_i.has_exact_rat) {
+                for (na_i.rat_terms) |*cand| {
+                    const dv = cand.var_id;
+                    const is_unit_pos = cand.coeff.isOne();
+                    const is_unit_neg = rat_simplex.BigRat.eql(&cand.coeff, &rat_simplex.BigRat.neg_one);
+                    if (dv >= n or (!is_unit_pos and !is_unit_neg)) continue;
+                    if (trans_idx[dv] != null or div_idx[dv] != null or skip_prod[dv] or
+                        prod_map[dv] != null or aff_iq_idx[dv] != null or active_subst[dv] != null) continue;
+                    var cyclic = false;
+                    for (na_i.rat_terms) |*ot| {
+                        if (ot.var_id == dv or ot.coeff.isZero()) continue;
+                        @memset(reach_seen, false);
+                        if (rctx.reaches(ot.var_id, dv)) {
+                            cyclic = true;
+                            break;
+                        }
+                    }
+                    if (!cyclic) {
+                        active_subst[dv] = .{ .atom_idx = active_indices[i], .sign = if (is_unit_pos) 1.0 else -1.0 };
+                        skip_atom[i] = true;
+                        skip_atom[j] = true;
                         break;
                     }
                 }
-                if (!cyclic) {
-                    active_subst[dv] = .{ .atom_idx = active_indices[i], .sign = if (cand.coeff > 0.0) 1.0 else -1.0 };
-                    skip_atom[i] = true;
-                    skip_atom[j] = true;
-                    break;
+            } else {
+                for (na_i.terms) |cand| {
+                    const dv = cand.var_id;
+                    if (dv >= n or @abs(cand.coeff) != 1.0) continue;
+                    if (trans_idx[dv] != null or div_idx[dv] != null or skip_prod[dv] or
+                        prod_map[dv] != null or aff_iq_idx[dv] != null or active_subst[dv] != null) continue;
+                    var cyclic = false;
+                    for (na_i.terms) |ot| {
+                        if (ot.var_id == dv or ot.coeff == 0.0) continue;
+                        @memset(reach_seen, false);
+                        if (rctx.reaches(ot.var_id, dv)) {
+                            cyclic = true;
+                            break;
+                        }
+                    }
+                    if (!cyclic) {
+                        active_subst[dv] = .{ .atom_idx = active_indices[i], .sign = if (cand.coeff > 0.0) 1.0 else -1.0 };
+                        skip_atom[i] = true;
+                        skip_atom[j] = true;
+                        break;
+                    }
                 }
             }
         }
@@ -9412,22 +12050,43 @@ pub const SmtLibRunner = struct {
                 }
                 b.node_state[v] = 1;
                 if (b.trans_idx[v]) |ti| {
-                    const td = b.runner.trans_defs.items[ti];
-                    for (td.arg_terms) |t| if (t.coeff != 0.0) {
-                        _ = try b.ensure(t.var_id);
+                    const td = &b.runner.trans_defs.items[ti];
+                    const arg_n = if (td.has_exact_rat) blk_tr: {
+                        for (td.arg_rat_terms) |*t| if (!t.coeff.isZero()) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_tr try buildTransRatLinearNode(b.runner.allocator, b.ts, b.var_nodes, td.arg_rat_terms, &td.arg_rat_const);
+                    } else blk_tf: {
+                        for (td.arg_terms) |t| if (t.coeff != 0.0) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_tf try buildTransLinearNode(b.ts, b.var_nodes, td.arg_terms, td.arg_const);
                     };
-                    const arg_n = try buildTransLinearNode(b.ts, b.var_nodes, td.arg_terms, td.arg_const);
                     b.var_nodes[v] = try b.ts.mkUnary(td.op, arg_n);
                 } else if (b.div_idx[v]) |di| {
-                    const dd = b.runner.div_defs.items[di];
-                    for (dd.num_terms) |t| if (t.coeff != 0.0) {
-                        _ = try b.ensure(t.var_id);
+                    const dd = &b.runner.div_defs.items[di];
+                    const num_n = if (dd.has_exact_rat) blk_nr: {
+                        for (dd.num_rat_terms) |*t| if (!t.coeff.isZero()) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_nr try buildTransRatLinearNode(b.runner.allocator, b.ts, b.var_nodes, dd.num_rat_terms, &dd.num_rat_const);
+                    } else blk_nf: {
+                        for (dd.num_terms) |t| if (t.coeff != 0.0) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_nf try buildTransLinearNode(b.ts, b.var_nodes, dd.num_terms, dd.num_const);
                     };
-                    for (dd.den_terms) |t| if (t.coeff != 0.0) {
-                        _ = try b.ensure(t.var_id);
+                    const den_n = if (dd.has_exact_rat) blk_dr: {
+                        for (dd.den_rat_terms) |*t| if (!t.coeff.isZero()) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_dr try buildTransRatLinearNode(b.runner.allocator, b.ts, b.var_nodes, dd.den_rat_terms, &dd.den_rat_const);
+                    } else blk_df: {
+                        for (dd.den_terms) |t| if (t.coeff != 0.0) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        break :blk_df try buildTransLinearNode(b.ts, b.var_nodes, dd.den_terms, dd.den_const);
                     };
-                    const num_n = try buildTransLinearNode(b.ts, b.var_nodes, dd.num_terms, dd.num_const);
-                    const den_n = try buildTransLinearNode(b.ts, b.var_nodes, dd.den_terms, dd.den_const);
                     b.var_nodes[v] = try b.ts.mkBinary(.div, num_n, den_n);
                 } else if (b.skip_prod[v]) {
                     b.var_nodes[v] = try b.ts.mkConst(0.0);
@@ -9444,24 +12103,67 @@ pub const SmtLibRunner = struct {
                         b.var_nodes[v] = try b.ts.mkVar(tv);
                     }
                 } else if (b.aff_iq_idx[v]) |ai| {
-                    const iq = b.runner.nra_solver.ineqs.items[ai];
-                    for (iq.terms[1..]) |t| if (t.coeff != 0.0) {
-                        _ = try b.ensure(t.var_id);
-                    };
-                    var neg_terms = try b.runner.allocator.alloc(nia_mod.NraSolver.Term, iq.terms.len - 1);
-                    defer b.runner.allocator.free(neg_terms);
-                    for (iq.terms[1..], 0..) |t, k| neg_terms[k] = .{ .var_id = t.var_id, .coeff = -t.coeff };
-                    b.var_nodes[v] = try buildTransLinearNode(b.ts, b.var_nodes, neg_terms, iq.rhs);
-                } else if (b.active_subst[v]) |asb| {
-                    const na = b.runner.nra_atoms.items[asb.atom_idx];
-                    var rhs_terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
-                    defer rhs_terms.deinit(b.runner.allocator);
-                    for (na.terms) |t| {
-                        if (t.var_id == v or t.coeff == 0.0) continue;
-                        _ = try b.ensure(t.var_id);
-                        try rhs_terms.append(b.runner.allocator, .{ .var_id = t.var_id, .coeff = -asb.sign * t.coeff });
+                    var exact_eq_opt: ?*const ExactLinearEq = null;
+                    for (b.runner.exact_nra_eqs.items) |*eq| {
+                        if (eq.owner_var == v and eq.aux_prod_var == null) {
+                            exact_eq_opt = eq;
+                            break;
+                        }
                     }
-                    b.var_nodes[v] = try buildTransLinearNode(b.ts, b.var_nodes, rhs_terms.items, asb.sign * na.rhs);
+                    if (exact_eq_opt) |eq| {
+                        // `1*v + sum_{j != v} c_j * x_j == rhs` => `v = rhs - sum c_j * x_j`:
+                        var neg_rt: std.ArrayList(rat_simplex.Term) = .empty;
+                        defer {
+                            for (neg_rt.items) |*t| t.deinit();
+                            neg_rt.deinit(b.runner.allocator);
+                        }
+                        for (eq.terms) |*t| {
+                            if (t.var_id == v or t.coeff.isZero()) continue;
+                            _ = try b.ensure(t.var_id);
+                            var nc = try t.coeff.neg(b.runner.allocator);
+                            errdefer nc.deinit();
+                            try neg_rt.append(b.runner.allocator, .{ .var_id = t.var_id, .coeff = nc });
+                        }
+                        b.var_nodes[v] = try buildTransRatLinearNode(b.runner.allocator, b.ts, b.var_nodes, neg_rt.items, &eq.rhs);
+                    } else {
+                        const iq = b.runner.nra_solver.ineqs.items[ai];
+                        for (iq.terms[1..]) |t| if (t.coeff != 0.0) {
+                            _ = try b.ensure(t.var_id);
+                        };
+                        var neg_terms = try b.runner.allocator.alloc(nia_mod.NraSolver.Term, iq.terms.len - 1);
+                        defer b.runner.allocator.free(neg_terms);
+                        for (iq.terms[1..], 0..) |t, k| neg_terms[k] = .{ .var_id = t.var_id, .coeff = -t.coeff };
+                        b.var_nodes[v] = try buildTransLinearNode(b.ts, b.var_nodes, neg_terms, iq.rhs);
+                    }
+                } else if (b.active_subst[v]) |asb| {
+                    const na = &b.runner.nra_atoms.items[asb.atom_idx];
+                    if (na.has_exact_rat) {
+                        var rhs_rt: std.ArrayList(rat_simplex.Term) = .empty;
+                        defer {
+                            for (rhs_rt.items) |*t| t.deinit();
+                            rhs_rt.deinit(b.runner.allocator);
+                        }
+                        const neg_sign = (asb.sign < 0.0);
+                        for (na.rat_terms) |*t| {
+                            if (t.var_id == v or t.coeff.isZero()) continue;
+                            _ = try b.ensure(t.var_id);
+                            var c = if (neg_sign) try t.coeff.clone(b.runner.allocator) else try t.coeff.neg(b.runner.allocator);
+                            errdefer c.deinit();
+                            try rhs_rt.append(b.runner.allocator, .{ .var_id = t.var_id, .coeff = c });
+                        }
+                        var rhs_c = if (neg_sign) try na.rat_rhs.neg(b.runner.allocator) else try na.rat_rhs.clone(b.runner.allocator);
+                        defer rhs_c.deinit();
+                        b.var_nodes[v] = try buildTransRatLinearNode(b.runner.allocator, b.ts, b.var_nodes, rhs_rt.items, &rhs_c);
+                    } else {
+                        var rhs_terms: std.ArrayList(nia_mod.NraSolver.Term) = .empty;
+                        defer rhs_terms.deinit(b.runner.allocator);
+                        for (na.terms) |t| {
+                            if (t.var_id == v or t.coeff == 0.0) continue;
+                            _ = try b.ensure(t.var_id);
+                            try rhs_terms.append(b.runner.allocator, .{ .var_id = t.var_id, .coeff = -asb.sign * t.coeff });
+                        }
+                        b.var_nodes[v] = try buildTransLinearNode(b.ts, b.var_nodes, rhs_terms.items, asb.sign * na.rhs);
+                    }
                 } else {
                     const vname = std.fmt.bufPrint(&name_buf, "_v{d}", .{v}) catch "_v";
                     const tv = try b.ts.addVar(vname, trans_mod.RealInterval.entire);
@@ -9500,15 +12202,21 @@ pub const SmtLibRunner = struct {
 
         // Active Boolean-controlled `nra_atoms` (and their branch-local `req_vars`):
         for (active_indices, active_signs, 0..) |aidx, is_pos, k| {
-            const na = self.nra_atoms.items[aidx];
+            const na = &self.nra_atoms.items[aidx];
             for (na.req_vars) |rvid| {
                 if (rvid < n) {
                     try ts.addRequiredDefinedNode(var_nodes[rvid]);
                 }
             }
             if (skip_atom[k]) continue;
-            const lhs_n = try buildTransLinearNode(&ts, var_nodes, na.terms, 0.0);
-            const rhs_n = try ts.mkConst(na.rhs);
+            const lhs_n = if (na.has_exact_rat)
+                try buildTransRatLinearNode(self.allocator, &ts, var_nodes, na.rat_terms, &rat_simplex.BigRat.zero)
+            else
+                try buildTransLinearNode(&ts, var_nodes, na.terms, 0.0);
+            const rhs_n = if (na.has_exact_rat)
+                try ts.mkConstInterval(try na.rat_rhs.toRealInterval(self.allocator))
+            else
+                try ts.mkConst(na.rhs);
             if (is_pos) {
                 try addTransRelCmp(&ts, lhs_n, if (na.strict_pos) .lt else .le, rhs_n);
             } else {
@@ -10885,7 +13593,7 @@ pub const SmtLibRunner = struct {
 
         // Run pinned `inc_lia_tab` + 4-model ring + `BvPropSolver` batch pass if no global FP/NRA state is active:
         if (self.fp_engine.atoms.items.len == 0 and self.fp_engine.var_nodes.items.len == 0 and
-            self.nra_solver.vars.items.len == 0 and self.objectives.items.len == 0 and
+            !self.hasNraState() and self.objectives.items.len == 0 and
             self.soft_clauses.items.len == 0)
         {
             var named_active = false;
@@ -11832,9 +14540,10 @@ pub const SmtLibRunner = struct {
             break;
         };
 
+        try self.flushRetiredAssumptionGuards();
         if (named_active or
             self.fp_engine.atoms.items.len > 0 or self.fp_engine.var_nodes.items.len > 0 or
-            self.nra_solver.vars.items.len > 0 or self.objectives.items.len > 0 or
+            self.hasNraState() or self.objectives.items.len > 0 or
             self.trans_objectives.items.len > 0 or self.soft_clauses.items.len > 0 or
             self.defined_fun_list.items.len > 0 or self.let_env.items.len > 0)
         {

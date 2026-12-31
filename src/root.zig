@@ -50,12 +50,14 @@ pub const bv_prop = @import("bv_prop.zig");
 pub const poly = @import("poly.zig");
 pub const nlsat = @import("nlsat.zig");
 
-pub const version = "1.7.0";
+pub const version = "1.8.0";
 
-// Phase 13 Sparse Column-Indexed Rational Simplex (`SparseTableau`)
+// Phase 13–18 Exact Rational Simplex, Algebraic Real Sturm & Transcendental modules
 pub const simplex = @import("simplex.zig");
 pub const qe = @import("qe.zig");
 pub const transcendental = @import("transcendental.zig");
+pub const rational_simplex = @import("rational_simplex.zig");
+pub const algebraic_real = @import("algebraic_real.zig");
 
 pub const ExprArena = expr.ExprArena;
 pub const ExprId = expr.ExprId;
@@ -134,6 +136,16 @@ pub const BvPropSolver = bv_prop.BvPropSolver;
 pub const BvAbsVal = bv_prop.BvAbsVal;
 pub const NlsatSolver = nlsat.NlsatSolver;
 pub const MultiPoly = nlsat.MultiPoly;
+pub const BigInt = rational_simplex.BigInt;
+pub const BigRat = rational_simplex.BigRat;
+pub const DeltaRat = rational_simplex.DeltaRat;
+pub const RationalSimplex = rational_simplex.RationalSimplex;
+pub const FarkasCertificate = rational_simplex.FarkasCertificate;
+pub const PrimalWitness = rational_simplex.PrimalWitness;
+pub const RatPoly = algebraic_real.RatPoly;
+pub const SturmChain = algebraic_real.SturmChain;
+pub const AlgebraicReal = algebraic_real.AlgebraicReal;
+pub const ExactMultiPoly = algebraic_real.ExactMultiPoly;
 
 test {
     _ = @import("tests.zig");

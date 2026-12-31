@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const expr = @import("expr.zig");
 const proof = @import("proof.zig");
 const simplex = @import("simplex.zig");
+const rat_simplex = @import("rational_simplex.zig");
 
 pub const Term = proof.Term;
 pub const LinearConstraint = proof.LinearConstraint;
@@ -2043,7 +2044,36 @@ pub const LiaSolver = struct {
             defer self.allocator.free(remapped);
             try tab.addRow(remapped, c.rhs, @intCast(idx));
         }
-        switch (try tab.checkFeasible(self.max_pivots)) {
+        const feas = tab.checkFeasible(self.max_pivots) catch |err| switch (err) {
+            error.Overflow => {
+                // Automatic arbitrary-precision fallback via `rational_simplex.RationalSimplex` (`v1.8.0`):
+                var rs_res = try self.solveRationalExact();
+                defer rs_res.deinit(self.allocator);
+                return switch (rs_res) {
+                    .unsat => null,
+                    .unknown => error.Overflow,
+                    .sat => |w| blk: {
+                        const out = try self.allocator.alloc(Rat, num_out_vars);
+                        errdefer self.allocator.free(out);
+                        for (0..num_out_vars) |i| {
+                            if (i < w.values.len) {
+                                const br = w.values[i];
+                                if (br.num == .small and br.den == .small) {
+                                    out[i] = Rat.make(br.num.small, br.den.small) catch return error.Overflow;
+                                } else {
+                                    return error.Overflow;
+                                }
+                            } else {
+                                out[i] = Rat.zero;
+                            }
+                        }
+                        break :blk out;
+                    },
+                };
+            },
+            else => return err,
+        };
+        switch (feas) {
             .unsat => |weights| {
                 self.allocator.free(weights);
                 return null;
@@ -2059,6 +2089,29 @@ pub const LiaSolver = struct {
             }
         }
         return out;
+    }
+
+    /// Arbitrary-precision exact rational Simplex feasibility solver (`v1.8.0`) — ZERO `Overflow` bailout!
+    pub fn solveRationalExact(self: *const LiaSolver) Allocator.Error!rat_simplex.SolveResult {
+        var rs_engine = rat_simplex.RationalSimplex.init(self.allocator);
+        defer rs_engine.deinit();
+        rs_engine.max_pivots = self.max_pivots;
+        for (self.ineqs.items) |c| {
+            const terms = try self.allocator.alloc(rat_simplex.Term, c.terms.len);
+            var built: usize = 0;
+            defer {
+                for (terms[0..built]) |*t| t.deinit();
+                if (terms.len > 0) self.allocator.free(terms);
+            }
+            for (c.terms, 0..) |t, i| {
+                terms[i] = .{ .var_id = t.var_id, .coeff = try rat_simplex.BigRat.fromInt(self.allocator, t.coeff) };
+                built = i + 1;
+            }
+            var rhs = try rat_simplex.BigRat.fromInt(self.allocator, c.rhs);
+            defer rhs.deinit();
+            try rs_engine.addLe(terms, &rhs);
+        }
+        return rs_engine.solve();
     }
 };
 

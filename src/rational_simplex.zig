@@ -475,7 +475,9 @@ pub const BigRat = struct {
         return .{ .num = num_base, .den = den };
     }
 
-    /// Exact decimal string (`"0.1"`, `"524288.0"`, `"-12.345"`, `"42"`) -> reduced `BigRat`.
+    /// Exact decimal or scientific-notation string (`"0.1"`, `"524288.0"`, `"-12.345"`, `"42"`,
+    /// `"1.0e-400"`, `"1e-17"`, `"-2.5e350"`, `"+1.25E+10"`) -> reduced arbitrary-precision `BigRat`
+    /// with ZERO lossy `f64` intermediate conversion!
     pub fn parseDecimal(allocator: Allocator, text: []const u8) error{ InvalidNumber, OutOfMemory }!BigRat {
         if (text.len == 0) return error.InvalidNumber;
         var s = text;
@@ -487,49 +489,96 @@ pub const BigRat = struct {
             s = s[1..];
         }
         if (s.len == 0) return error.InvalidNumber;
-        if (std.mem.indexOfScalar(u8, s, '.')) |dot| {
-            const int_part = s[0..dot];
-            const frac_part = s[dot + 1 ..];
-            if (int_part.len == 0 and frac_part.len == 0) return error.InvalidNumber;
-            // Strip trailing zeros from fractional part to keep `10^k` minimal!
-            var frac_len = frac_part.len;
-            while (frac_len > 0 and frac_part[frac_len - 1] == '0') frac_len -= 1;
-            const trimmed_frac = frac_part[0..frac_len];
-            for (int_part) |ch| if (ch < '0' or ch > '9') return error.InvalidNumber;
-            for (frac_part) |ch| if (ch < '0' or ch > '9') return error.InvalidNumber;
 
-            const digits_len = int_part.len + trimmed_frac.len;
-            if (digits_len == 0) return zero;
-            const buf = try allocator.alloc(u8, digits_len + @as(usize, @intFromBool(is_neg)));
-            defer allocator.free(buf);
-            var pos: usize = 0;
-            if (is_neg) {
-                buf[pos] = '-';
-                pos += 1;
+        var mantissa = s;
+        var exp10: i64 = 0;
+        if (std.mem.indexOfAny(u8, s, "eE")) |e_idx| {
+            mantissa = s[0..e_idx];
+            var exp_s = s[e_idx + 1 ..];
+            if (exp_s.len == 0) return error.InvalidNumber;
+            var exp_neg = false;
+            if (exp_s[0] == '-') {
+                exp_neg = true;
+                exp_s = exp_s[1..];
+            } else if (exp_s[0] == '+') {
+                exp_s = exp_s[1..];
             }
-            @memcpy(buf[pos .. pos + int_part.len], int_part);
-            pos += int_part.len;
-            @memcpy(buf[pos .. pos + trimmed_frac.len], trimmed_frac);
-
-            var num = try BigInt.parseDecimal(allocator, buf);
-            if (trimmed_frac.len == 0 or num.isZero()) {
-                if (num.isZero()) {
-                    num.deinit();
-                    return zero;
+            if (exp_s.len == 0) return error.InvalidNumber;
+            var exp_mag: i64 = 0;
+            const max_exp_mag: i64 = 1_000_000;
+            for (exp_s) |ch| {
+                if (ch < '0' or ch > '9') return error.InvalidNumber;
+                if (exp_mag <= max_exp_mag) {
+                    exp_mag = exp_mag * 10 + @as(i64, ch - '0');
                 }
-                return .{ .num = num, .den = BigInt.one };
             }
-            const ten: BigInt = .{ .small = 10 };
-            const den = BigInt.powU32(allocator, &ten, @intCast(trimmed_frac.len)) catch |err| {
-                num.deinit();
-                return err;
-            };
-            return fromBigIntsOwned(allocator, num, den);
+            exp10 = if (exp_neg) -exp_mag else exp_mag;
         }
-        for (s) |ch| if (ch < '0' or ch > '9') return error.InvalidNumber;
-        const num = try BigInt.parseDecimal(allocator, if (is_neg) text else s);
-        if (num.isZero()) return zero;
-        return .{ .num = num, .den = BigInt.one };
+        if (mantissa.len == 0) return error.InvalidNumber;
+
+        const int_part: []const u8, const frac_part: []const u8 = if (std.mem.indexOfScalar(u8, mantissa, '.')) |dot|
+            .{ mantissa[0..dot], mantissa[dot + 1 ..] }
+        else
+            .{ mantissa, "" };
+
+        if (int_part.len == 0 and frac_part.len == 0) return error.InvalidNumber;
+        for (int_part) |ch| if (ch < '0' or ch > '9') return error.InvalidNumber;
+        for (frac_part) |ch| if (ch < '0' or ch > '9') return error.InvalidNumber;
+
+        // Locate significant non-zero digit span `[first_nz .. last_nz]` across `int_part ++ frac_part`:
+        const total_d = int_part.len + frac_part.len;
+        var first_nz: ?usize = null;
+        var last_nz: usize = 0;
+        for (0..total_d) |idx| {
+            const ch = if (idx < int_part.len) int_part[idx] else frac_part[idx - int_part.len];
+            if (ch != '0') {
+                if (first_nz == null) first_nz = idx;
+                last_nz = idx;
+            }
+        }
+        const f_nz = first_nz orelse return zero;
+
+        const sig_len = last_nz - f_nz + 1;
+        const tz = (total_d - 1) - last_nz;
+        const net_exp: i64 = exp10 - @as(i64, @intCast(frac_part.len)) + @as(i64, @intCast(tz));
+        const max_abs_net_exp: i64 = 100_000;
+        if (net_exp > max_abs_net_exp or net_exp < -max_abs_net_exp) return error.InvalidNumber;
+
+        const buf = try allocator.alloc(u8, sig_len + @as(usize, @intFromBool(is_neg)));
+        defer allocator.free(buf);
+        var pos: usize = 0;
+        if (is_neg) {
+            buf[pos] = '-';
+            pos += 1;
+        }
+        var idx = f_nz;
+        while (idx <= last_nz) : (idx += 1) {
+            buf[pos] = if (idx < int_part.len) int_part[idx] else frac_part[idx - int_part.len];
+            pos += 1;
+        }
+
+        var num = try BigInt.parseDecimal(allocator, buf);
+        if (num.isZero()) {
+            num.deinit();
+            return zero;
+        }
+        if (net_exp == 0) {
+            return .{ .num = num, .den = BigInt.one };
+        }
+        const ten: BigInt = .{ .small = 10 };
+        if (net_exp > 0) {
+            errdefer num.deinit();
+            var p10 = try BigInt.powU32(allocator, &ten, @intCast(net_exp));
+            defer p10.deinit();
+            const scaled = try BigInt.mul(allocator, &num, &p10);
+            num.deinit();
+            return .{ .num = scaled, .den = BigInt.one };
+        }
+        const den = BigInt.powU32(allocator, &ten, @intCast(-net_exp)) catch |err| {
+            num.deinit();
+            return err;
+        };
+        return fromBigIntsOwned(allocator, num, den);
     }
 
     pub inline fn isZero(self: *const BigRat) bool {
@@ -1077,6 +1126,37 @@ pub const MixedResult = union(enum) {
     }
 };
 
+/// A sound implied bound on structural variable `var_id` derived via exact-rational tableau bound propagation.
+pub const DerivedBound = struct {
+    var_id: u32,
+    is_upper: bool,
+    bound: BigRat,
+    strict: bool,
+    reasons: []usize,
+
+    pub fn deinit(self: *DerivedBound, allocator: Allocator) void {
+        self.bound.deinit();
+        if (self.reasons.len > 0) allocator.free(self.reasons);
+        self.reasons = &.{};
+    }
+};
+
+pub const PropagateResult = union(enum) {
+    ok: []DerivedBound,
+    conflict: FarkasCertificate,
+
+    pub fn deinit(self: *PropagateResult, allocator: Allocator) void {
+        switch (self.*) {
+            .ok => |bounds| {
+                for (bounds) |*b| b.deinit(allocator);
+                if (bounds.len > 0) allocator.free(bounds);
+            },
+            .conflict => |*cert| cert.deinit(allocator),
+        }
+        self.* = .{ .ok = &.{} };
+    }
+};
+
 /// Independently verifies a concrete `BigRat` primal witness against ALL original constraints (`0` trust in Simplex!).
 pub fn verifyPrimalWitness(
     allocator: Allocator,
@@ -1155,20 +1235,43 @@ pub fn verifyFarkasCertificate(
 }
 
 /// Exact Infinite-Precision Dutertre-de Moura General Simplex with Bland Anti-Cycling,
-/// Verified Concrete Rational Witnesses, Verified Farkas UNSAT Certificates, and Mixed-Integer `LIRA`.
+/// Incremental Push/Pop Warm-Basis Dual Simplex, Row Bound-Tightening Propagation,
+/// Verified Concrete Rational Witnesses, Minimal Farkas UNSAT Core Extraction, and Mixed-Integer `LIRA`.
 pub const RationalSimplex = struct {
     allocator: Allocator,
     num_vars: usize = 0,
     constraints: std.ArrayList(Constraint) = .empty,
     max_pivots: u32 = 131072,
+    scope_marks: std.ArrayList(ScopeMark) = .empty,
+    inc: ?IncTableau = null,
+    inc_pivots: u64 = 0,
+    inc_checks: u64 = 0,
+
+    const ScopeMark = struct {
+        constraints_len: usize,
+        num_vars: usize,
+        has_inc: bool,
+        inc_bound_trail_len: usize,
+        inc_num_tab_vars: usize,
+        inc_num_rows: usize,
+        inc_synced_constraints: usize,
+        inc_had_direct_conflict: bool,
+    };
 
     pub fn init(allocator: Allocator) RationalSimplex {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *RationalSimplex) void {
+        if (self.inc) |*it| it.deinit();
+        self.inc = null;
+        self.scope_marks.deinit(self.allocator);
         for (self.constraints.items) |*c| c.deinit(self.allocator);
         self.constraints.deinit(self.allocator);
+    }
+
+    pub fn scopeDepth(self: *const RationalSimplex) usize {
+        return self.scope_marks.items.len;
     }
 
     pub fn ensureVars(self: *RationalSimplex, count: usize) void {
@@ -1792,6 +1895,1640 @@ pub const RationalSimplex = struct {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Phase 19 (`v1.9.0`): Incremental Push/Pop Exact-Rational Dual Simplex,
+    // Row Bound-Tightening Propagation & Inclusion-Minimal Farkas Extraction
+    // -----------------------------------------------------------------------
+
+    const BoundEntry = struct {
+        val: DeltaRat,
+        constraint_idx: usize,
+        scale: BigRat,
+
+        fn deinit(self: *BoundEntry) void {
+            self.val.deinit();
+            self.scale.deinit();
+        }
+    };
+
+    const BoundUndo = struct {
+        tab_v: u32,
+        is_upper: bool,
+        prev: ?BoundEntry,
+    };
+
+    const RowDef = struct {
+        sv: u32,
+        hash: u64,
+        terms: []Term,
+
+        fn deinit(self: *RowDef, allocator: Allocator) void {
+            for (self.terms) |*t| t.deinit();
+            if (self.terms.len > 0) allocator.free(self.terms);
+            self.terms = &.{};
+        }
+    };
+
+    const DirectConflict = union(enum) {
+        trivial: usize,
+        opposite_bounds: struct {
+            lo_idx: usize,
+            lo_scale: BigRat,
+            hi_idx: usize,
+            hi_scale: BigRat,
+        },
+
+        fn deinit(self: *DirectConflict) void {
+            switch (self.*) {
+                .trivial => {},
+                .opposite_bounds => |*ob| {
+                    ob.lo_scale.deinit();
+                    ob.hi_scale.deinit();
+                },
+            }
+        }
+    };
+
+    const IncTableau = struct {
+        allocator: Allocator,
+        orig_to_tab: std.ArrayList(u32) = .empty,
+        tab_to_orig: std.ArrayList(?u32) = .empty,
+        basic_var: std.ArrayList(u32) = .empty,
+        var_row: std.ArrayList(?usize) = .empty,
+        rows: std.ArrayList(std.ArrayList(RowEntry)) = .empty,
+        col_rows: std.ArrayList(std.ArrayList(usize)) = .empty,
+        pending_prune_tab_vars: usize = std.math.maxInt(usize),
+        pending_prune_rows: usize = std.math.maxInt(usize),
+        pending_prune_orig_vars: usize = std.math.maxInt(usize),
+        vals: std.ArrayList(DeltaRat) = .empty,
+        lower: std.ArrayList(?BoundEntry) = .empty,
+        upper: std.ArrayList(?BoundEntry) = .empty,
+        bound_trail: std.ArrayList(BoundUndo) = .empty,
+        row_defs: std.ArrayList(RowDef) = .empty,
+        synced_constraints: usize = 0,
+        direct_conflict: ?DirectConflict = null,
+
+        fn init(allocator: Allocator) IncTableau {
+            return .{ .allocator = allocator };
+        }
+
+        fn deinit(self: *IncTableau) void {
+            if (self.direct_conflict) |*dc| dc.deinit();
+            self.direct_conflict = null;
+            for (self.bound_trail.items) |*bu| {
+                if (bu.prev) |*p| p.deinit();
+            }
+            self.bound_trail.deinit(self.allocator);
+            for (self.row_defs.items) |*rd| rd.deinit(self.allocator);
+            self.row_defs.deinit(self.allocator);
+            for (self.rows.items) |*row| {
+                for (row.items) |*e| e.coeff.deinit();
+                row.deinit(self.allocator);
+            }
+            self.rows.deinit(self.allocator);
+            for (self.col_rows.items) |*cr| cr.deinit(self.allocator);
+            self.col_rows.deinit(self.allocator);
+            for (self.vals.items) |*v| v.deinit();
+            self.vals.deinit(self.allocator);
+            for (self.lower.items) |*b| if (b.*) |*be| be.deinit();
+            self.lower.deinit(self.allocator);
+            for (self.upper.items) |*b| if (b.*) |*be| be.deinit();
+            self.upper.deinit(self.allocator);
+            self.var_row.deinit(self.allocator);
+            self.basic_var.deinit(self.allocator);
+            self.tab_to_orig.deinit(self.allocator);
+            self.orig_to_tab.deinit(self.allocator);
+        }
+
+        fn ensureOrigVars(self: *IncTableau, count: usize) Allocator.Error!void {
+            if (count <= self.orig_to_tab.items.len) return;
+            const add_cnt = count - self.orig_to_tab.items.len;
+            try self.orig_to_tab.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.tab_to_orig.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.var_row.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.col_rows.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.vals.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.lower.ensureUnusedCapacity(self.allocator, add_cnt);
+            try self.upper.ensureUnusedCapacity(self.allocator, add_cnt);
+
+            while (self.orig_to_tab.items.len < count) {
+                const orig_v: u32 = @intCast(self.orig_to_tab.items.len);
+                const tab_v: u32 = @intCast(self.tab_to_orig.items.len);
+                self.orig_to_tab.appendAssumeCapacity(tab_v);
+                self.tab_to_orig.appendAssumeCapacity(orig_v);
+                self.var_row.appendAssumeCapacity(null);
+                self.col_rows.appendAssumeCapacity(.empty);
+                self.vals.appendAssumeCapacity(DeltaRat.zero);
+                self.lower.appendAssumeCapacity(null);
+                self.upper.appendAssumeCapacity(null);
+            }
+        }
+
+        fn removeColRow(self: *IncTableau, col: u32, r: usize) void {
+            const list = &self.col_rows.items[col];
+            for (list.items, 0..) |existing, idx| {
+                if (existing == r) {
+                    _ = list.swapRemove(idx);
+                    return;
+                }
+            }
+        }
+
+        fn updateNonBasic(self: *IncTableau, col: u32, new_val_in: DeltaRat) Allocator.Error!void {
+            var new_val = new_val_in;
+            errdefer new_val.deinit();
+            var delta = try DeltaRat.sub(self.allocator, &new_val, &self.vals.items[col]);
+            defer delta.deinit();
+            if (delta.q.isZero() and delta.eps.isZero()) {
+                new_val.deinit();
+                return;
+            }
+            const affected = self.col_rows.items[col].items;
+            const next_vals = try self.allocator.alloc(DeltaRat, affected.len);
+            var built: usize = 0;
+            errdefer {
+                for (next_vals[0..built]) |*nv| nv.deinit();
+                if (affected.len > 0) self.allocator.free(next_vals);
+            }
+            for (affected, 0..) |r, idx| {
+                const bv = self.basic_var.items[r];
+                var coeff_ptr: ?*const BigRat = null;
+                for (self.rows.items[r].items) |*e| {
+                    if (e.col == col) {
+                        coeff_ptr = &e.coeff;
+                        break;
+                    }
+                }
+                if (coeff_ptr) |cp| {
+                    next_vals[idx] = try DeltaRat.addMulScalar(self.allocator, &self.vals.items[bv], cp, &delta);
+                } else {
+                    next_vals[idx] = try self.vals.items[bv].clone(self.allocator);
+                }
+                built = idx + 1;
+            }
+            self.vals.items[col].deinit();
+            self.vals.items[col] = new_val;
+            for (affected, 0..) |r, idx| {
+                const bv = self.basic_var.items[r];
+                self.vals.items[bv].deinit();
+                self.vals.items[bv] = next_vals[idx];
+            }
+            if (affected.len > 0) self.allocator.free(next_vals);
+        }
+
+        fn pivotAndUpdate(self: *IncTableau, piv_r: usize, enter_v: u32, target_leave_val: ?*const DeltaRat) Allocator.Error!void {
+            const leave_v = self.basic_var.items[piv_r];
+            var piv_idx: ?usize = null;
+            for (self.rows.items[piv_r].items, 0..) |e, idx| {
+                if (e.col == enter_v) {
+                    piv_idx = idx;
+                    break;
+                }
+            }
+            const pi = piv_idx.?;
+            var a_pe = try self.rows.items[piv_r].items[pi].coeff.clone(self.allocator);
+            defer a_pe.deinit();
+
+            // Build rewritten pivot row and all substituted rows BEFORE mutating values or tableau
+            // so any OOM leaves `vals` and `rows` 100% unchanged!
+            var new_piv_row: std.ArrayList(RowEntry) = .empty;
+            errdefer {
+                for (new_piv_row.items) |*e| e.coeff.deinit();
+                new_piv_row.deinit(self.allocator);
+            }
+            {
+                var inv_ape = try a_pe.inv(self.allocator);
+                errdefer inv_ape.deinit();
+                try new_piv_row.append(self.allocator, .{ .col = leave_v, .coeff = inv_ape });
+            }
+            for (self.rows.items[piv_r].items) |*e| {
+                if (e.col == enter_v) continue;
+                var q = try BigRat.div(self.allocator, &e.coeff, &a_pe);
+                errdefer q.deinit();
+                q.negateInPlace();
+                try new_piv_row.append(self.allocator, .{ .col = e.col, .coeff = q });
+            }
+
+            var other_rows: std.ArrayList(usize) = .empty;
+            defer other_rows.deinit(self.allocator);
+            for (self.col_rows.items[enter_v].items) |r| {
+                if (r != piv_r) try other_rows.append(self.allocator, r);
+            }
+
+            const new_other_rows = try self.allocator.alloc(std.ArrayList(RowEntry), other_rows.items.len);
+            var built_other: usize = 0;
+            errdefer {
+                for (new_other_rows[0..built_other]) |*nr| {
+                    for (nr.items) |*e| e.coeff.deinit();
+                    nr.deinit(self.allocator);
+                }
+                if (other_rows.items.len > 0) self.allocator.free(new_other_rows);
+            }
+            for (other_rows.items, 0..) |r, oi| {
+                var a_re_opt: ?*const BigRat = null;
+                for (self.rows.items[r].items) |*e| {
+                    if (e.col == enter_v) {
+                        a_re_opt = &e.coeff;
+                        break;
+                    }
+                }
+                var dst: std.ArrayList(RowEntry) = .empty;
+                errdefer {
+                    for (dst.items) |*e| e.coeff.deinit();
+                    dst.deinit(self.allocator);
+                }
+                for (self.rows.items[r].items) |*e| {
+                    if (e.col == enter_v) continue;
+                    var ec = try e.coeff.clone(self.allocator);
+                    errdefer ec.deinit();
+                    try dst.append(self.allocator, .{ .col = e.col, .coeff = ec });
+                }
+                if (a_re_opt) |a_re| {
+                    for (new_piv_row.items) |*pe| {
+                        var prod = try BigRat.mul(self.allocator, a_re, &pe.coeff);
+                        var prod_owned = true;
+                        errdefer if (prod_owned) prod.deinit();
+                        if (prod.isZero()) {
+                            prod.deinit();
+                            prod_owned = false;
+                            continue;
+                        }
+                        var merged = false;
+                        for (dst.items, 0..) |*de, didx| {
+                            if (de.col == pe.col) {
+                                const sum = try BigRat.add(self.allocator, &de.coeff, &prod);
+                                prod.deinit();
+                                prod_owned = false;
+                                de.coeff.deinit();
+                                if (sum.isZero()) {
+                                    _ = dst.swapRemove(didx);
+                                } else {
+                                    de.coeff = sum;
+                                }
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            try dst.append(self.allocator, .{ .col = pe.col, .coeff = prod });
+                            prod_owned = false;
+                        }
+                    }
+                }
+                new_other_rows[oi] = dst;
+                built_other = oi + 1;
+            }
+
+            try self.col_rows.items[leave_v].ensureUnusedCapacity(self.allocator, 1 + other_rows.items.len);
+            for (new_piv_row.items) |pe| {
+                try self.col_rows.items[pe.col].ensureUnusedCapacity(self.allocator, other_rows.items.len);
+            }
+
+            // Update variable values BEFORE committing structural pivot so `updateNonBasic` uses current `rows`!
+            if (target_leave_val) |tlv| {
+                var delta_leave = try DeltaRat.sub(self.allocator, tlv, &self.vals.items[leave_v]);
+                defer delta_leave.deinit();
+                var delta_enter = try DeltaRat.divScalar(self.allocator, &delta_leave, &a_pe);
+                defer delta_enter.deinit();
+                const new_enter_val = try DeltaRat.addMulScalar(self.allocator, &self.vals.items[enter_v], &BigRat.one, &delta_enter);
+                try self.updateNonBasic(enter_v, new_enter_val);
+            }
+
+            // Infallible commit phase:
+            self.removeColRow(enter_v, piv_r);
+            for (self.rows.items[piv_r].items) |*e| e.coeff.deinit();
+            self.rows.items[piv_r].deinit(self.allocator);
+            self.rows.items[piv_r] = new_piv_row;
+            self.col_rows.items[leave_v].appendAssumeCapacity(piv_r);
+
+            for (other_rows.items, 0..) |r, oi| {
+                for (self.rows.items[r].items) |*e| {
+                    self.removeColRow(e.col, r);
+                    e.coeff.deinit();
+                }
+                self.rows.items[r].deinit(self.allocator);
+                self.rows.items[r] = new_other_rows[oi];
+                for (self.rows.items[r].items) |e| {
+                    var exists = false;
+                    for (self.col_rows.items[e.col].items) |er| if (er == r) {
+                        exists = true;
+                        break;
+                    };
+                    if (!exists) self.col_rows.items[e.col].appendAssumeCapacity(r);
+                }
+            }
+            if (other_rows.items.len > 0) self.allocator.free(new_other_rows);
+
+            self.basic_var.items[piv_r] = enter_v;
+            self.var_row.items[leave_v] = null;
+            self.var_row.items[enter_v] = piv_r;
+        }
+
+        fn hashNormTerms(terms: []const Term) u64 {
+            var h: u64 = 0xcbf29ce484222325;
+            for (terms) |t| {
+                h = (h ^ @as(u64, t.var_id)) *% 0x100000001b3;
+                const nh: u64 = switch (t.coeff.num) {
+                    .small => |v| @truncate(@as(u128, @bitCast(v))),
+                    .big => |m| if (m.len() > 0) @as(u64, m.toConst().limbs[0]) ^ @as(u64, m.len()) else 0,
+                };
+                const dh: u64 = switch (t.coeff.den) {
+                    .small => |v| @truncate(@as(u128, @bitCast(v))),
+                    .big => |m| if (m.len() > 0) @as(u64, m.toConst().limbs[0]) ^ @as(u64, m.len()) else 1,
+                };
+                h = (h ^ nh) *% 0x100000001b3;
+                h = (h ^ dh) *% 0x100000001b3;
+            }
+            return h;
+        }
+
+        fn termsEqual(a: []const Term, b: []const Term) bool {
+            if (a.len != b.len) return false;
+            for (a, b) |ta, tb| {
+                if (ta.var_id != tb.var_id) return false;
+                if (!BigRat.eql(&ta.coeff, &tb.coeff)) return false;
+            }
+            return true;
+        }
+
+        fn internSlackRow(self: *IncTableau, norm_terms: []const Term) Allocator.Error!u32 {
+            const h = hashNormTerms(norm_terms);
+            for (self.row_defs.items) |rd| {
+                if (rd.hash == h and termsEqual(rd.terms, norm_terms)) return rd.sv;
+            }
+
+            // Build substituted row expressed in current non-basic variables:
+            var new_row: std.ArrayList(RowEntry) = .empty;
+            errdefer {
+                for (new_row.items) |*e| e.coeff.deinit();
+                new_row.deinit(self.allocator);
+            }
+            for (norm_terms) |nt| {
+                const tv = self.orig_to_tab.items[nt.var_id];
+                if (self.var_row.items[tv]) |r_tv| {
+                    for (self.rows.items[r_tv].items) |*re| {
+                        var prod = try BigRat.mul(self.allocator, &nt.coeff, &re.coeff);
+                        var prod_owned = true;
+                        errdefer if (prod_owned) prod.deinit();
+                        if (prod.isZero()) {
+                            prod.deinit();
+                            prod_owned = false;
+                            continue;
+                        }
+                        var merged = false;
+                        for (new_row.items, 0..) |*dst, idx| {
+                            if (dst.col == re.col) {
+                                const sum = try BigRat.add(self.allocator, &dst.coeff, &prod);
+                                prod.deinit();
+                                prod_owned = false;
+                                dst.coeff.deinit();
+                                if (sum.isZero()) {
+                                    _ = new_row.swapRemove(idx);
+                                } else {
+                                    dst.coeff = sum;
+                                }
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (!merged) {
+                            try new_row.append(self.allocator, .{ .col = re.col, .coeff = prod });
+                            prod_owned = false;
+                        }
+                    }
+                } else {
+                    var merged = false;
+                    for (new_row.items, 0..) |*dst, idx| {
+                        if (dst.col == tv) {
+                            const sum = try BigRat.add(self.allocator, &dst.coeff, &nt.coeff);
+                            dst.coeff.deinit();
+                            if (sum.isZero()) {
+                                _ = new_row.swapRemove(idx);
+                            } else {
+                                dst.coeff = sum;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        var cc = try nt.coeff.clone(self.allocator);
+                        errdefer cc.deinit();
+                        try new_row.append(self.allocator, .{ .col = tv, .coeff = cc });
+                    }
+                }
+            }
+
+            // Compute exact initial value `val[sv] = sum_{e in new_row} e.coeff * vals[e.col]`:
+            var sv_val = DeltaRat.zero;
+            errdefer sv_val.deinit();
+            for (new_row.items) |*e| {
+                const next = try DeltaRat.addMulScalar(self.allocator, &sv_val, &e.coeff, &self.vals.items[e.col]);
+                sv_val.deinit();
+                sv_val = next;
+            }
+
+            // Clone normalized terms for `row_defs`:
+            const rd_terms = try self.allocator.alloc(Term, norm_terms.len);
+            var rd_built: usize = 0;
+            errdefer {
+                for (rd_terms[0..rd_built]) |*t| t.deinit();
+                if (norm_terms.len > 0) self.allocator.free(rd_terms);
+            }
+            for (norm_terms, 0..) |nt, idx| {
+                rd_terms[idx] = try nt.clone(self.allocator);
+                rd_built = idx + 1;
+            }
+
+            // Reserve ALL array capacities BEFORE committing so commit is infallible!
+            try self.tab_to_orig.ensureUnusedCapacity(self.allocator, 1);
+            try self.var_row.ensureUnusedCapacity(self.allocator, 1);
+            try self.col_rows.ensureUnusedCapacity(self.allocator, 1);
+            try self.vals.ensureUnusedCapacity(self.allocator, 1);
+            try self.lower.ensureUnusedCapacity(self.allocator, 1);
+            try self.upper.ensureUnusedCapacity(self.allocator, 1);
+            try self.basic_var.ensureUnusedCapacity(self.allocator, 1);
+            try self.rows.ensureUnusedCapacity(self.allocator, 1);
+            try self.row_defs.ensureUnusedCapacity(self.allocator, 1);
+            for (new_row.items) |e| {
+                try self.col_rows.items[e.col].ensureUnusedCapacity(self.allocator, 1);
+            }
+
+            const sv: u32 = @intCast(self.tab_to_orig.items.len);
+            const r_idx: usize = self.rows.items.len;
+            self.tab_to_orig.appendAssumeCapacity(null);
+            self.var_row.appendAssumeCapacity(r_idx);
+            self.col_rows.appendAssumeCapacity(.empty);
+            self.vals.appendAssumeCapacity(sv_val);
+            self.lower.appendAssumeCapacity(null);
+            self.upper.appendAssumeCapacity(null);
+            self.basic_var.appendAssumeCapacity(sv);
+            self.rows.appendAssumeCapacity(new_row);
+            for (self.rows.items[r_idx].items) |e| {
+                self.col_rows.items[e.col].appendAssumeCapacity(r_idx);
+            }
+            self.row_defs.appendAssumeCapacity(.{ .sv = sv, .hash = h, .terms = rd_terms });
+            return sv;
+        }
+
+        fn assertTabBound(
+            self: *IncTableau,
+            tab_v: u32,
+            is_upper: bool,
+            bound_val_in: DeltaRat,
+            constraint_idx: usize,
+            scale_in: BigRat,
+        ) Allocator.Error!void {
+            var bound_val = bound_val_in;
+            var scale = scale_in;
+            var owned = true;
+            errdefer if (owned) {
+                bound_val.deinit();
+                scale.deinit();
+            };
+
+            if (is_upper) {
+                if (self.upper.items[tab_v]) |*prev_u| {
+                    if ((try DeltaRat.order(self.allocator, &prev_u.val, &bound_val)) != .gt) {
+                        bound_val.deinit();
+                        scale.deinit();
+                        owned = false;
+                        return;
+                    }
+                }
+                if (self.lower.items[tab_v]) |*lb| {
+                    if ((try DeltaRat.order(self.allocator, &bound_val, &lb.val)) == .lt) {
+                        if (self.direct_conflict == null) {
+                            var lo_sc = try lb.scale.clone(self.allocator);
+                            errdefer lo_sc.deinit();
+                            self.direct_conflict = .{ .opposite_bounds = .{
+                                .lo_idx = lb.constraint_idx,
+                                .lo_scale = lo_sc,
+                                .hi_idx = constraint_idx,
+                                .hi_scale = scale,
+                            } };
+                            bound_val.deinit();
+                            owned = false;
+                            return;
+                        }
+                        bound_val.deinit();
+                        scale.deinit();
+                        owned = false;
+                        return;
+                    }
+                }
+                // Update non-basic value BEFORE committing bound if needed (so OOM rolls back cleanly!):
+                if (self.var_row.items[tab_v] == null) {
+                    if ((try DeltaRat.order(self.allocator, &self.vals.items[tab_v], &bound_val)) == .gt) {
+                        try self.updateNonBasic(tab_v, try bound_val.clone(self.allocator));
+                    }
+                }
+                try self.bound_trail.ensureUnusedCapacity(self.allocator, 1);
+                const prev = self.upper.items[tab_v];
+                self.bound_trail.appendAssumeCapacity(.{ .tab_v = tab_v, .is_upper = true, .prev = prev });
+                self.upper.items[tab_v] = .{ .val = bound_val, .constraint_idx = constraint_idx, .scale = scale };
+                owned = false;
+            } else {
+                if (self.lower.items[tab_v]) |*prev_l| {
+                    if ((try DeltaRat.order(self.allocator, &prev_l.val, &bound_val)) != .lt) {
+                        bound_val.deinit();
+                        scale.deinit();
+                        owned = false;
+                        return;
+                    }
+                }
+                if (self.upper.items[tab_v]) |*ub| {
+                    if ((try DeltaRat.order(self.allocator, &bound_val, &ub.val)) == .gt) {
+                        if (self.direct_conflict == null) {
+                            var hi_sc = try ub.scale.clone(self.allocator);
+                            errdefer hi_sc.deinit();
+                            self.direct_conflict = .{ .opposite_bounds = .{
+                                .lo_idx = constraint_idx,
+                                .lo_scale = scale,
+                                .hi_idx = ub.constraint_idx,
+                                .hi_scale = hi_sc,
+                            } };
+                            bound_val.deinit();
+                            owned = false;
+                            return;
+                        }
+                        bound_val.deinit();
+                        scale.deinit();
+                        owned = false;
+                        return;
+                    }
+                }
+                if (self.var_row.items[tab_v] == null) {
+                    if ((try DeltaRat.order(self.allocator, &self.vals.items[tab_v], &bound_val)) == .lt) {
+                        try self.updateNonBasic(tab_v, try bound_val.clone(self.allocator));
+                    }
+                }
+                try self.bound_trail.ensureUnusedCapacity(self.allocator, 1);
+                const prev = self.lower.items[tab_v];
+                self.bound_trail.appendAssumeCapacity(.{ .tab_v = tab_v, .is_upper = false, .prev = prev });
+                self.lower.items[tab_v] = .{ .val = bound_val, .constraint_idx = constraint_idx, .scale = scale };
+                owned = false;
+            }
+        }
+
+        fn syncConstraints(self: *IncTableau, num_vars: usize, constraints: []const Constraint) Allocator.Error!void {
+            try self.ensureOrigVars(num_vars);
+            while (self.synced_constraints < constraints.len) {
+                if (self.direct_conflict != null) break;
+                const ci = self.synced_constraints;
+                const c = constraints[ci];
+                if (c.terms.len == 0) {
+                    const violated = if (c.strict) !c.rhs.isPos() else c.rhs.isNeg();
+                    if (violated and self.direct_conflict == null) {
+                        self.direct_conflict = .{ .trivial = ci };
+                    }
+                    self.synced_constraints += 1;
+                    continue;
+                }
+                if (c.terms.len == 1) {
+                    const t = c.terms[0];
+                    const tab_v = self.orig_to_tab.items[t.var_id];
+                    const is_upper = t.coeff.isPos();
+                    var q = try BigRat.div(self.allocator, &c.rhs, &t.coeff);
+                    var q_owned = true;
+                    errdefer if (q_owned) q.deinit();
+                    const eps = if (!c.strict) BigRat.zero else if (is_upper) BigRat.neg_one else BigRat.one;
+                    var abs_c = try t.coeff.abs(self.allocator);
+                    defer abs_c.deinit();
+                    const scale = try abs_c.inv(self.allocator);
+                    q_owned = false;
+                    try self.assertTabBound(tab_v, is_upper, .{ .q = q, .eps = eps }, ci, scale);
+                    self.synced_constraints += 1;
+                    continue;
+                }
+
+                // Multi-term constraint: normalize by `lead = c.terms[0].coeff` so `norm_terms[0].coeff == 1`!
+                const lead = &c.terms[0].coeff;
+                const norm_terms = try self.allocator.alloc(Term, c.terms.len);
+                var built: usize = 0;
+                defer {
+                    for (norm_terms[0..built]) |*nt| nt.deinit();
+                    self.allocator.free(norm_terms);
+                }
+                for (c.terms, 0..) |t, i| {
+                    norm_terms[i] = .{
+                        .var_id = t.var_id,
+                        .coeff = if (i == 0) BigRat.one else try BigRat.div(self.allocator, &t.coeff, lead),
+                    };
+                    built = i + 1;
+                }
+                const sv = try self.internSlackRow(norm_terms);
+                const is_upper = lead.isPos();
+                var q = try BigRat.div(self.allocator, &c.rhs, lead);
+                var q_owned = true;
+                errdefer if (q_owned) q.deinit();
+                const eps = if (!c.strict) BigRat.zero else if (is_upper) BigRat.neg_one else BigRat.one;
+                var abs_l = try lead.abs(self.allocator);
+                defer abs_l.deinit();
+                const scale = try abs_l.inv(self.allocator);
+                q_owned = false;
+                try self.assertTabBound(sv, is_upper, .{ .q = q, .eps = eps }, ci, scale);
+                self.synced_constraints += 1;
+            }
+        }
+
+        const SimplexOutcome = union(enum) {
+            sat,
+            unsat: struct { conflict_r: usize, violated_upper: bool },
+            unknown,
+        };
+
+        fn runSimplex(self: *IncTableau, max_pivots: u32, pivot_counter: *u64) Allocator.Error!SimplexOutcome {
+            var pivots: u32 = 0;
+            while (pivots < max_pivots) : (pivots += 1) {
+                var leave_r: ?usize = null;
+                var best_bv: u32 = std.math.maxInt(u32);
+                var violated_upper = true;
+                for (0..self.rows.items.len) |r| {
+                    const bv = self.basic_var.items[r];
+                    if (self.upper.items[bv]) |*ub| {
+                        if ((try DeltaRat.order(self.allocator, &self.vals.items[bv], &ub.val)) == .gt) {
+                            if (bv < best_bv) {
+                                best_bv = bv;
+                                leave_r = r;
+                                violated_upper = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if (self.lower.items[bv]) |*lb| {
+                        if ((try DeltaRat.order(self.allocator, &self.vals.items[bv], &lb.val)) == .lt) {
+                            if (bv < best_bv) {
+                                best_bv = bv;
+                                leave_r = r;
+                                violated_upper = false;
+                            }
+                        }
+                    }
+                }
+                const piv_r = leave_r orelse return .sat;
+
+                var enter_col: ?u32 = null;
+                for (self.rows.items[piv_r].items) |*e| {
+                    if (e.coeff.isZero()) continue;
+                    const need_inc_col = if (violated_upper) e.coeff.isNeg() else e.coeff.isPos();
+                    const can_enter = blk: {
+                        if (need_inc_col) {
+                            if (self.upper.items[e.col]) |*ub| {
+                                break :blk (try DeltaRat.order(self.allocator, &self.vals.items[e.col], &ub.val)) == .lt;
+                            }
+                            break :blk true;
+                        } else {
+                            if (self.lower.items[e.col]) |*lb| {
+                                break :blk (try DeltaRat.order(self.allocator, &self.vals.items[e.col], &lb.val)) == .gt;
+                            }
+                            break :blk true;
+                        }
+                    };
+                    if (can_enter) {
+                        if (enter_col == null or e.col < enter_col.?) {
+                            enter_col = e.col;
+                        }
+                    }
+                }
+                const ev = enter_col orelse return .{ .unsat = .{ .conflict_r = piv_r, .violated_upper = violated_upper } };
+                const bv = self.basic_var.items[piv_r];
+                const target = if (violated_upper) &self.upper.items[bv].?.val else &self.lower.items[bv].?.val;
+                try self.pivotAndUpdate(piv_r, ev, target);
+                pivot_counter.* += 1;
+            }
+            return .unknown;
+        }
+
+        fn addFarkasWeight(allocator: Allocator, list: *std.ArrayList(FarkasEntry), ci: usize, w_in: BigRat) Allocator.Error!void {
+            var w = w_in;
+            var owned = true;
+            errdefer if (owned) w.deinit();
+            if (w.isZero()) {
+                w.deinit();
+                owned = false;
+                return;
+            }
+            for (list.items) |*fe| {
+                if (fe.constraint_idx == ci) {
+                    const sum = try BigRat.add(allocator, &fe.coeff, &w);
+                    w.deinit();
+                    owned = false;
+                    fe.coeff.deinit();
+                    fe.coeff = sum;
+                    return;
+                }
+            }
+            try list.append(allocator, .{ .constraint_idx = ci, .coeff = w });
+            owned = false;
+        }
+
+        fn extractDirectFarkas(self: *const IncTableau, dc: *const DirectConflict) Allocator.Error!FarkasCertificate {
+            var entries: std.ArrayList(FarkasEntry) = .empty;
+            errdefer {
+                for (entries.items) |*fe| fe.deinit();
+                entries.deinit(self.allocator);
+            }
+            switch (dc.*) {
+                .trivial => |ci| {
+                    try addFarkasWeight(self.allocator, &entries, ci, BigRat.one);
+                },
+                .opposite_bounds => |*ob| {
+                    try addFarkasWeight(self.allocator, &entries, ob.lo_idx, try ob.lo_scale.clone(self.allocator));
+                    try addFarkasWeight(self.allocator, &entries, ob.hi_idx, try ob.hi_scale.clone(self.allocator));
+                },
+            }
+            return .{ .entries = try entries.toOwnedSlice(self.allocator) };
+        }
+
+        fn extractRowFarkas(self: *const IncTableau, conflict_r: usize, violated_upper: bool) Allocator.Error!FarkasCertificate {
+            const bv = self.basic_var.items[conflict_r];
+            var entries: std.ArrayList(FarkasEntry) = .empty;
+            errdefer {
+                for (entries.items) |*fe| fe.deinit();
+                entries.deinit(self.allocator);
+            }
+            const bv_bound = if (violated_upper) &self.upper.items[bv].? else &self.lower.items[bv].?;
+            try addFarkasWeight(self.allocator, &entries, bv_bound.constraint_idx, try bv_bound.scale.clone(self.allocator));
+
+            for (self.rows.items[conflict_r].items) |*e| {
+                if (e.coeff.isZero()) continue;
+                const uses_lower = if (violated_upper) e.coeff.isPos() else e.coeff.isNeg();
+                const col_bound = if (uses_lower) &self.lower.items[e.col].? else &self.upper.items[e.col].?;
+                var abs_a = try e.coeff.abs(self.allocator);
+                defer abs_a.deinit();
+                const w = try BigRat.mul(self.allocator, &abs_a, &col_bound.scale);
+                try addFarkasWeight(self.allocator, &entries, col_bound.constraint_idx, w);
+            }
+            return .{ .entries = try entries.toOwnedSlice(self.allocator) };
+        }
+
+        fn materializeWitness(self: *const IncTableau) Allocator.Error!PrimalWitness {
+            var best_delta = BigRat.one;
+            defer best_delta.deinit();
+
+            const total = self.tab_to_orig.items.len;
+            for (0..total) |v| {
+                if (self.upper.items[v]) |*ub| {
+                    const cq = try BigRat.order(self.allocator, &self.vals.items[v].q, &ub.val.q);
+                    if (cq == .lt) {
+                        const ce = try BigRat.order(self.allocator, &self.vals.items[v].eps, &ub.val.eps);
+                        if (ce == .gt) {
+                            var num = try BigRat.sub(self.allocator, &ub.val.q, &self.vals.items[v].q);
+                            defer num.deinit();
+                            var den = try BigRat.sub(self.allocator, &self.vals.items[v].eps, &ub.val.eps);
+                            defer den.deinit();
+                            var ratio = try BigRat.div(self.allocator, &num, &den);
+                            defer ratio.deinit();
+                            var two = BigRat.fromSmallInt(2);
+                            var cand = try BigRat.div(self.allocator, &ratio, &two);
+                            errdefer cand.deinit();
+                            if ((try BigRat.order(self.allocator, &cand, &best_delta)) == .lt) {
+                                best_delta.deinit();
+                                best_delta = cand;
+                            } else {
+                                cand.deinit();
+                            }
+                        }
+                    }
+                }
+                if (self.lower.items[v]) |*lb| {
+                    const cq = try BigRat.order(self.allocator, &self.vals.items[v].q, &lb.val.q);
+                    if (cq == .gt) {
+                        const ce = try BigRat.order(self.allocator, &self.vals.items[v].eps, &lb.val.eps);
+                        if (ce == .lt) {
+                            var num = try BigRat.sub(self.allocator, &self.vals.items[v].q, &lb.val.q);
+                            defer num.deinit();
+                            var den = try BigRat.sub(self.allocator, &lb.val.eps, &self.vals.items[v].eps);
+                            defer den.deinit();
+                            var ratio = try BigRat.div(self.allocator, &num, &den);
+                            defer ratio.deinit();
+                            var two = BigRat.fromSmallInt(2);
+                            var cand = try BigRat.div(self.allocator, &ratio, &two);
+                            errdefer cand.deinit();
+                            if ((try BigRat.order(self.allocator, &cand, &best_delta)) == .lt) {
+                                best_delta.deinit();
+                                best_delta = cand;
+                            } else {
+                                cand.deinit();
+                            }
+                        }
+                    }
+                }
+            }
+
+            const n = self.orig_to_tab.items.len;
+            const out = try self.allocator.alloc(BigRat, n);
+            var built: usize = 0;
+            errdefer {
+                for (out[0..built]) |*w| w.deinit();
+                if (n > 0) self.allocator.free(out);
+            }
+            for (0..n) |j| {
+                const tv = self.orig_to_tab.items[j];
+                var prod = try BigRat.mul(self.allocator, &best_delta, &self.vals.items[tv].eps);
+                defer prod.deinit();
+                out[j] = try BigRat.add(self.allocator, &self.vals.items[tv].q, &prod);
+                built = j + 1;
+            }
+            return .{ .values = out };
+        }
+
+        fn unwindBounds(self: *IncTableau, target_len: usize) void {
+            while (self.bound_trail.items.len > target_len) {
+                const undo = self.bound_trail.pop().?;
+                if (undo.is_upper) {
+                    if (self.upper.items[undo.tab_v]) |*cur| cur.deinit();
+                    self.upper.items[undo.tab_v] = undo.prev;
+                } else {
+                    if (self.lower.items[undo.tab_v]) |*cur| cur.deinit();
+                    self.lower.items[undo.tab_v] = undo.prev;
+                }
+            }
+        }
+
+        fn swapRows(self: *IncTableau, r1: usize, r2: usize) void {
+            if (r1 == r2) return;
+            for (self.rows.items[r1].items) |e| {
+                for (self.col_rows.items[e.col].items) |*rp| {
+                    if (rp.* == r1) {
+                        rp.* = std.math.maxInt(usize);
+                        break;
+                    }
+                }
+            }
+            for (self.rows.items[r2].items) |e| {
+                for (self.col_rows.items[e.col].items) |*rp| {
+                    if (rp.* == r2) {
+                        rp.* = r1;
+                        break;
+                    }
+                }
+            }
+            for (self.rows.items[r1].items) |e| {
+                for (self.col_rows.items[e.col].items) |*rp| {
+                    if (rp.* == std.math.maxInt(usize)) {
+                        rp.* = r2;
+                        break;
+                    }
+                }
+            }
+            const bv1 = self.basic_var.items[r1];
+            const bv2 = self.basic_var.items[r2];
+            self.basic_var.items[r1] = bv2;
+            self.basic_var.items[r2] = bv1;
+            self.var_row.items[bv1] = r2;
+            self.var_row.items[bv2] = r1;
+            const tmp = self.rows.items[r1];
+            self.rows.items[r1] = self.rows.items[r2];
+            self.rows.items[r2] = tmp;
+        }
+
+        fn isTransientSlack(self: *const IncTableau, tab_v: u32, mark_tab_vars: usize) bool {
+            return tab_v >= mark_tab_vars and self.tab_to_orig.items[tab_v] == null;
+        }
+
+        /// Zero-allocation scope unwind (`pop()`): restores exact bound trail & records lazy Steinitz prune!
+        fn popScopeZeroAlloc(self: *IncTableau, mark: ScopeMark) void {
+            self.unwindBounds(mark.inc_bound_trail_len);
+            if (!mark.inc_had_direct_conflict) {
+                if (self.direct_conflict) |*dc| dc.deinit();
+                self.direct_conflict = null;
+            }
+            if (self.synced_constraints > mark.constraints_len) {
+                self.synced_constraints = mark.constraints_len;
+            }
+            if (mark.inc_num_tab_vars < self.pending_prune_tab_vars) {
+                self.pending_prune_tab_vars = mark.inc_num_tab_vars;
+                self.pending_prune_rows = mark.inc_num_rows;
+                self.pending_prune_orig_vars = mark.num_vars;
+            }
+        }
+
+        /// Flushes any pending transient slack-row Steinitz exchange & pruning (propagates `OutOfMemory` cleanly!).
+        fn flushPendingPrune(self: *IncTableau) Allocator.Error!void {
+            if (self.pending_prune_tab_vars >= self.tab_to_orig.items.len) {
+                self.pending_prune_tab_vars = std.math.maxInt(usize);
+                self.pending_prune_rows = std.math.maxInt(usize);
+                self.pending_prune_orig_vars = std.math.maxInt(usize);
+                return;
+            }
+            const target_tab_vars = self.pending_prune_tab_vars;
+            const target_rows = self.pending_prune_rows;
+            const target_orig_vars = self.pending_prune_orig_vars;
+
+            // Steinitz exchange: pivot every non-basic transient slack back into the basis
+            // with zero delta (`target = null`) so all permanent rows & values remain exact!
+            while (true) {
+                var pair: ?struct { r: usize, sv: u32 } = null;
+                var v: usize = target_tab_vars;
+                outer: while (v < self.tab_to_orig.items.len) : (v += 1) {
+                    const sv: u32 = @intCast(v);
+                    if (!self.isTransientSlack(sv, target_tab_vars)) continue;
+                    if (self.var_row.items[sv] != null) continue;
+                    for (self.col_rows.items[sv].items) |r| {
+                        if (!self.isTransientSlack(self.basic_var.items[r], target_tab_vars)) {
+                            pair = .{ .r = r, .sv = sv };
+                            break :outer;
+                        }
+                    }
+                }
+                if (pair) |pp| {
+                    try self.pivotAndUpdate(pp.r, pp.sv, null);
+                } else {
+                    break;
+                }
+            }
+
+            // Move all transient-slack rows into `target_rows .. self.rows.items.len`:
+            var back = self.rows.items.len;
+            var front: usize = 0;
+            while (front < target_rows) : (front += 1) {
+                if (self.isTransientSlack(self.basic_var.items[front], target_tab_vars)) {
+                    while (back > target_rows and self.isTransientSlack(self.basic_var.items[back - 1], target_tab_vars)) {
+                        back -= 1;
+                    }
+                    if (back > target_rows) {
+                        back -= 1;
+                        self.swapRows(front, back);
+                    }
+                }
+            }
+
+            // Drop all transient rows from the tail:
+            while (self.rows.items.len > target_rows) {
+                const r = self.rows.items.len - 1;
+                const bv = self.basic_var.pop().?;
+                self.var_row.items[bv] = null;
+                var row = self.rows.pop().?;
+                for (row.items) |*e| {
+                    self.removeColRow(e.col, r);
+                    e.coeff.deinit();
+                }
+                row.deinit(self.allocator);
+            }
+
+            // Drop transient `row_defs`:
+            while (self.row_defs.items.len > 0 and self.row_defs.items[self.row_defs.items.len - 1].sv >= target_tab_vars) {
+                var rd = self.row_defs.pop().?;
+                rd.deinit(self.allocator);
+            }
+
+            // Shrink transient tableau variables:
+            while (self.tab_to_orig.items.len > target_tab_vars) {
+                _ = self.tab_to_orig.pop();
+                _ = self.var_row.pop();
+                var cr = self.col_rows.pop().?;
+                cr.deinit(self.allocator);
+                var val = self.vals.pop().?;
+                val.deinit();
+                var popped_lo = self.lower.pop().?;
+                if (popped_lo) |*lb| lb.deinit();
+                var popped_hi = self.upper.pop().?;
+                if (popped_hi) |*ub| ub.deinit();
+            }
+            self.orig_to_tab.shrinkRetainingCapacity(target_orig_vars);
+            self.pending_prune_tab_vars = std.math.maxInt(usize);
+            self.pending_prune_rows = std.math.maxInt(usize);
+            self.pending_prune_orig_vars = std.math.maxInt(usize);
+
+            // Restore the Dutertre-de Moura invariant: every non-basic variable must lie within its bounds!
+            for (0..self.tab_to_orig.items.len) |v_idx| {
+                const tv: u32 = @intCast(v_idx);
+                if (self.var_row.items[tv] != null) continue;
+                if (self.lower.items[tv]) |*lb| {
+                    if ((try DeltaRat.order(self.allocator, &self.vals.items[tv], &lb.val)) == .lt) {
+                        try self.updateNonBasic(tv, try lb.val.clone(self.allocator));
+                    }
+                }
+                if (self.upper.items[tv]) |*ub| {
+                    if ((try DeltaRat.order(self.allocator, &self.vals.items[tv], &ub.val)) == .gt) {
+                        try self.updateNonBasic(tv, try ub.val.clone(self.allocator));
+                    }
+                }
+            }
+        }
+    };
+
+    /// Saves an incremental checkpoint (`push()`), preserving the warm factored Dual Simplex basis
+    /// and bound trail so subsequent `push`/`assert`/`checkIncremental`/`pop` reuse the basis in `O(Δ)`!
+    pub fn push(self: *RationalSimplex) Allocator.Error!void {
+        // Lazily initialize & sync outer-scope constraints into `self.inc` BEFORE capturing the
+        // checkpoint so outer constraints remain permanently factored across repeated inner `push`/`pop` cycles!
+        const it = try self.ensureIncSynced();
+        try self.scope_marks.append(self.allocator, .{
+            .constraints_len = self.constraints.items.len,
+            .num_vars = self.num_vars,
+            .has_inc = true,
+            .inc_bound_trail_len = it.bound_trail.items.len,
+            .inc_num_tab_vars = it.tab_to_orig.items.len,
+            .inc_num_rows = it.rows.items.len,
+            .inc_synced_constraints = it.synced_constraints,
+            .inc_had_direct_conflict = it.direct_conflict != null,
+        });
+    }
+
+    /// Restores the most recent incremental checkpoint (`pop()`) with ZERO heap allocations,
+    /// unwinding the bound trail and scheduling lazy Steinitz exchange on the next synced call!
+    pub fn pop(self: *RationalSimplex) void {
+        const mark = self.scope_marks.pop() orelse return;
+        while (self.constraints.items.len > mark.constraints_len) {
+            var popped = self.constraints.pop().?;
+            popped.deinit(self.allocator);
+        }
+        self.num_vars = mark.num_vars;
+        if (self.inc) |*it| {
+            if (!mark.has_inc) {
+                it.deinit();
+                self.inc = null;
+            } else {
+                it.popScopeZeroAlloc(mark);
+            }
+        }
+    }
+
+    fn ensureIncSynced(self: *RationalSimplex) Allocator.Error!*IncTableau {
+        if (self.inc == null) {
+            self.inc = IncTableau.init(self.allocator);
+        }
+        const it = &self.inc.?;
+        it.flushPendingPrune() catch |err| {
+            it.deinit();
+            self.inc = null;
+            return err;
+        };
+        try it.syncConstraints(self.num_vars, self.constraints.items);
+        return it;
+    }
+
+    /// Incremental exact-rational Dual Simplex check reusing the persistent warm basis across
+    /// `push()`/`pop()` and new constraint assertions, independently verifying every SAT witness & Farkas proof!
+    pub fn checkIncremental(self: *RationalSimplex) Allocator.Error!SolveResult {
+        self.inc_checks += 1;
+        if (self.constraints.items.len == 0) {
+            const vals = try self.allocator.alloc(BigRat, self.num_vars);
+            for (vals) |*v| v.* = BigRat.zero;
+            return .{ .sat = .{ .values = vals } };
+        }
+        const it = try self.ensureIncSynced();
+        if (it.direct_conflict) |*dc| {
+            var cert = try it.extractDirectFarkas(dc);
+            errdefer cert.deinit(self.allocator);
+            const ok = try verifyFarkasCertificate(self.allocator, self.constraints.items, self.num_vars, &cert);
+            if (!ok) {
+                cert.deinit(self.allocator);
+                return .unknown;
+            }
+            return .{ .unsat = cert };
+        }
+
+        const outcome = try it.runSimplex(self.max_pivots, &self.inc_pivots);
+        switch (outcome) {
+            .sat => {
+                var witness = try it.materializeWitness();
+                errdefer witness.deinit(self.allocator);
+                const ok = try verifyPrimalWitness(self.allocator, self.constraints.items, &witness);
+                if (!ok) {
+                    witness.deinit(self.allocator);
+                    return .unknown;
+                }
+                return .{ .sat = witness };
+            },
+            .unsat => |u| {
+                var cert = try it.extractRowFarkas(u.conflict_r, u.violated_upper);
+                errdefer cert.deinit(self.allocator);
+                const ok = try verifyFarkasCertificate(self.allocator, self.constraints.items, self.num_vars, &cert);
+                if (!ok) {
+                    cert.deinit(self.allocator);
+                    return .unknown;
+                }
+                return .{ .unsat = cert };
+            },
+            .unknown => return .unknown,
+        }
+    }
+
+    fn appendUniqueReason(allocator: Allocator, list: *std.ArrayList(usize), ci: usize) Allocator.Error!void {
+        for (list.items) |existing| if (existing == ci) return;
+        try list.append(allocator, ci);
+    }
+
+    fn mergeReasonLists(allocator: Allocator, dst: *std.ArrayList(usize), src: []const usize) Allocator.Error!void {
+        for (src) |ci| try appendUniqueReason(allocator, dst, ci);
+    }
+
+    /// Exact-rational row-level bound-tightening theory propagation (FBBT over the incremental Simplex tableau).
+    /// Returns either newly tightened `DerivedBound`s (with exact original constraint reasons) or a verified
+    /// `FarkasCertificate` if propagation detects infeasibility!
+    pub fn propagateBounds(self: *RationalSimplex, max_rounds: u32) Allocator.Error!PropagateResult {
+        const it = try self.ensureIncSynced();
+        if (it.direct_conflict) |*dc| {
+            var cert = try it.extractDirectFarkas(dc);
+            errdefer cert.deinit(self.allocator);
+            if (try verifyFarkasCertificate(self.allocator, self.constraints.items, self.num_vars, &cert)) {
+                return .{ .conflict = cert };
+            }
+            cert.deinit(self.allocator);
+        }
+
+        const total = it.tab_to_orig.items.len;
+        if (total == 0 or it.rows.items.len == 0) return .{ .ok = &.{} };
+
+        const prop_lo = try self.allocator.alloc(?DeltaRat, total);
+        defer {
+            for (prop_lo) |*v| if (v.*) |*dr| dr.deinit();
+            self.allocator.free(prop_lo);
+        }
+        @memset(prop_lo, null);
+
+        const prop_hi = try self.allocator.alloc(?DeltaRat, total);
+        defer {
+            for (prop_hi) |*v| if (v.*) |*dr| dr.deinit();
+            self.allocator.free(prop_hi);
+        }
+        @memset(prop_hi, null);
+
+        const lo_reasons = try self.allocator.alloc(std.ArrayList(usize), total);
+        defer {
+            for (lo_reasons) |*r| r.deinit(self.allocator);
+            self.allocator.free(lo_reasons);
+        }
+        for (lo_reasons) |*r| r.* = .empty;
+
+        const hi_reasons = try self.allocator.alloc(std.ArrayList(usize), total);
+        defer {
+            for (hi_reasons) |*r| r.deinit(self.allocator);
+            self.allocator.free(hi_reasons);
+        }
+        for (hi_reasons) |*r| r.* = .empty;
+
+        for (0..total) |v| {
+            if (it.lower.items[v]) |*lb| {
+                prop_lo[v] = try lb.val.clone(self.allocator);
+                try lo_reasons[v].append(self.allocator, lb.constraint_idx);
+            }
+            if (it.upper.items[v]) |*ub| {
+                prop_hi[v] = try ub.val.clone(self.allocator);
+                try hi_reasons[v].append(self.allocator, ub.constraint_idx);
+            }
+        }
+
+        var round: u32 = 0;
+        var detected_conflict = false;
+        while (round < max_rounds and !detected_conflict) : (round += 1) {
+            var changed = false;
+            for (0..it.rows.items.len) |r| {
+                const bv = it.basic_var.items[r];
+                const row = it.rows.items[r].items;
+                if (row.len == 0) continue;
+
+                // 1. Forward propagation onto basic var `x_bv = sum_j a_j x_j`:
+                {
+                    var all_hi = true;
+                    for (row) |e| {
+                        const need_hi = e.coeff.isPos();
+                        if ((need_hi and prop_hi[e.col] == null) or (!need_hi and prop_lo[e.col] == null)) {
+                            all_hi = false;
+                            break;
+                        }
+                    }
+                    if (all_hi) {
+                        var sum = DeltaRat.zero;
+                        defer sum.deinit();
+                        for (row) |*e| {
+                            const bnd = if (e.coeff.isPos()) &prop_hi[e.col].? else &prop_lo[e.col].?;
+                            const nxt = try DeltaRat.addMulScalar(self.allocator, &sum, &e.coeff, bnd);
+                            sum.deinit();
+                            sum = nxt;
+                        }
+                        const tighter = if (prop_hi[bv]) |*cur|
+                            (try DeltaRat.order(self.allocator, &sum, cur)) == .lt
+                        else
+                            true;
+                        if (tighter) {
+                            var new_r: std.ArrayList(usize) = .empty;
+                            errdefer new_r.deinit(self.allocator);
+                            for (row) |e| {
+                                const src = if (e.coeff.isPos()) hi_reasons[e.col].items else lo_reasons[e.col].items;
+                                try mergeReasonLists(self.allocator, &new_r, src);
+                            }
+                            const cloned = try sum.clone(self.allocator);
+                            if (prop_hi[bv]) |*old| old.deinit();
+                            prop_hi[bv] = cloned;
+                            hi_reasons[bv].deinit(self.allocator);
+                            hi_reasons[bv] = new_r;
+                            changed = true;
+                            if (prop_lo[bv]) |*lb| {
+                                if ((try DeltaRat.order(self.allocator, &prop_hi[bv].?, lb)) == .lt) {
+                                    detected_conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    var all_lo = true;
+                    for (row) |e| {
+                        const need_lo = e.coeff.isPos();
+                        if ((need_lo and prop_lo[e.col] == null) or (!need_lo and prop_hi[e.col] == null)) {
+                            all_lo = false;
+                            break;
+                        }
+                    }
+                    if (all_lo) {
+                        var sum = DeltaRat.zero;
+                        defer sum.deinit();
+                        for (row) |*e| {
+                            const bnd = if (e.coeff.isPos()) &prop_lo[e.col].? else &prop_hi[e.col].?;
+                            const nxt = try DeltaRat.addMulScalar(self.allocator, &sum, &e.coeff, bnd);
+                            sum.deinit();
+                            sum = nxt;
+                        }
+                        const tighter = if (prop_lo[bv]) |*cur|
+                            (try DeltaRat.order(self.allocator, &sum, cur)) == .gt
+                        else
+                            true;
+                        if (tighter) {
+                            var new_r: std.ArrayList(usize) = .empty;
+                            errdefer new_r.deinit(self.allocator);
+                            for (row) |e| {
+                                const src = if (e.coeff.isPos()) lo_reasons[e.col].items else hi_reasons[e.col].items;
+                                try mergeReasonLists(self.allocator, &new_r, src);
+                            }
+                            const cloned = try sum.clone(self.allocator);
+                            if (prop_lo[bv]) |*old| old.deinit();
+                            prop_lo[bv] = cloned;
+                            lo_reasons[bv].deinit(self.allocator);
+                            lo_reasons[bv] = new_r;
+                            changed = true;
+                            if (prop_hi[bv]) |*ub| {
+                                if ((try DeltaRat.order(self.allocator, &prop_lo[bv].?, ub)) == .gt) {
+                                    detected_conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Backward propagation onto each non-basic `x_k` in `row`:
+                //    `a_k * x_k = x_bv - sum_{j != k} a_j * x_j`
+                if (prop_hi[bv] != null) {
+                    // Upper bound on `a_k * x_k`: needs `prop_hi[bv]` and minimizing bound on every `j != k`!
+                    var miss_cnt: usize = 0;
+                    var miss_idx: usize = 0;
+                    for (row, 0..) |e, ei| {
+                        const need_lo = e.coeff.isPos();
+                        if ((need_lo and prop_lo[e.col] == null) or (!need_lo and prop_hi[e.col] == null)) {
+                            miss_cnt += 1;
+                            miss_idx = ei;
+                            if (miss_cnt > 1) break;
+                        }
+                    }
+                    if (miss_cnt <= 1) {
+                        const start_i = if (miss_cnt == 1) miss_idx else 0;
+                        const end_i = if (miss_cnt == 1) miss_idx + 1 else row.len;
+                        for (start_i..end_i) |ki| {
+                            const ek = &row[ki];
+                            var rhs_acc = try prop_hi[bv].?.clone(self.allocator);
+                            defer rhs_acc.deinit();
+                            for (row, 0..) |*ej, ji| {
+                                if (ji == ki) continue;
+                                var neg_aj = try ej.coeff.neg(self.allocator);
+                                defer neg_aj.deinit();
+                                const bnd = if (ej.coeff.isPos()) &prop_lo[ej.col].? else &prop_hi[ej.col].?;
+                                const nxt = try DeltaRat.addMulScalar(self.allocator, &rhs_acc, &neg_aj, bnd);
+                                rhs_acc.deinit();
+                                rhs_acc = nxt;
+                            }
+                            // `ek.coeff * x_k <= rhs_acc`:
+                            var cand = try DeltaRat.divScalar(self.allocator, &rhs_acc, &ek.coeff);
+                            var cand_owned = true;
+                            defer if (cand_owned) cand.deinit();
+                            const derives_upper = ek.coeff.isPos();
+                            if (derives_upper) {
+                                const tighter = if (prop_hi[ek.col]) |*cur|
+                                    (try DeltaRat.order(self.allocator, &cand, cur)) == .lt
+                                else
+                                    true;
+                                if (tighter) {
+                                    var new_r: std.ArrayList(usize) = .empty;
+                                    errdefer new_r.deinit(self.allocator);
+                                    try mergeReasonLists(self.allocator, &new_r, hi_reasons[bv].items);
+                                    for (row, 0..) |ej, ji| {
+                                        if (ji == ki) continue;
+                                        const src = if (ej.coeff.isPos()) lo_reasons[ej.col].items else hi_reasons[ej.col].items;
+                                        try mergeReasonLists(self.allocator, &new_r, src);
+                                    }
+                                    if (prop_hi[ek.col]) |*old| old.deinit();
+                                    prop_hi[ek.col] = cand;
+                                    cand_owned = false;
+                                    hi_reasons[ek.col].deinit(self.allocator);
+                                    hi_reasons[ek.col] = new_r;
+                                    changed = true;
+                                    if (prop_lo[ek.col]) |*lb| {
+                                        if ((try DeltaRat.order(self.allocator, &prop_hi[ek.col].?, lb)) == .lt) {
+                                            detected_conflict = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const tighter = if (prop_lo[ek.col]) |*cur|
+                                    (try DeltaRat.order(self.allocator, &cand, cur)) == .gt
+                                else
+                                    true;
+                                if (tighter) {
+                                    var new_r: std.ArrayList(usize) = .empty;
+                                    errdefer new_r.deinit(self.allocator);
+                                    try mergeReasonLists(self.allocator, &new_r, hi_reasons[bv].items);
+                                    for (row, 0..) |ej, ji| {
+                                        if (ji == ki) continue;
+                                        const src = if (ej.coeff.isPos()) lo_reasons[ej.col].items else hi_reasons[ej.col].items;
+                                        try mergeReasonLists(self.allocator, &new_r, src);
+                                    }
+                                    if (prop_lo[ek.col]) |*old| old.deinit();
+                                    prop_lo[ek.col] = cand;
+                                    cand_owned = false;
+                                    lo_reasons[ek.col].deinit(self.allocator);
+                                    lo_reasons[ek.col] = new_r;
+                                    changed = true;
+                                    if (prop_hi[ek.col]) |*ub| {
+                                        if ((try DeltaRat.order(self.allocator, &prop_lo[ek.col].?, ub)) == .gt) {
+                                            detected_conflict = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (detected_conflict) break;
+
+                if (prop_lo[bv] != null) {
+                    // Lower bound on `a_k * x_k`: needs `prop_lo[bv]` and maximizing bound on every `j != k`!
+                    var miss_cnt: usize = 0;
+                    var miss_idx: usize = 0;
+                    for (row, 0..) |e, ei| {
+                        const need_hi = e.coeff.isPos();
+                        if ((need_hi and prop_hi[e.col] == null) or (!need_hi and prop_lo[e.col] == null)) {
+                            miss_cnt += 1;
+                            miss_idx = ei;
+                            if (miss_cnt > 1) break;
+                        }
+                    }
+                    if (miss_cnt <= 1) {
+                        const start_i = if (miss_cnt == 1) miss_idx else 0;
+                        const end_i = if (miss_cnt == 1) miss_idx + 1 else row.len;
+                        for (start_i..end_i) |ki| {
+                            const ek = &row[ki];
+                            var rhs_acc = try prop_lo[bv].?.clone(self.allocator);
+                            defer rhs_acc.deinit();
+                            for (row, 0..) |*ej, ji| {
+                                if (ji == ki) continue;
+                                var neg_aj = try ej.coeff.neg(self.allocator);
+                                defer neg_aj.deinit();
+                                const bnd = if (ej.coeff.isPos()) &prop_hi[ej.col].? else &prop_lo[ej.col].?;
+                                const nxt = try DeltaRat.addMulScalar(self.allocator, &rhs_acc, &neg_aj, bnd);
+                                rhs_acc.deinit();
+                                rhs_acc = nxt;
+                            }
+                            // `ek.coeff * x_k >= rhs_acc`:
+                            var cand = try DeltaRat.divScalar(self.allocator, &rhs_acc, &ek.coeff);
+                            var cand_owned = true;
+                            defer if (cand_owned) cand.deinit();
+                            const derives_lower = ek.coeff.isPos();
+                            if (derives_lower) {
+                                const tighter = if (prop_lo[ek.col]) |*cur|
+                                    (try DeltaRat.order(self.allocator, &cand, cur)) == .gt
+                                else
+                                    true;
+                                if (tighter) {
+                                    var new_r: std.ArrayList(usize) = .empty;
+                                    errdefer new_r.deinit(self.allocator);
+                                    try mergeReasonLists(self.allocator, &new_r, lo_reasons[bv].items);
+                                    for (row, 0..) |ej, ji| {
+                                        if (ji == ki) continue;
+                                        const src = if (ej.coeff.isPos()) hi_reasons[ej.col].items else lo_reasons[ej.col].items;
+                                        try mergeReasonLists(self.allocator, &new_r, src);
+                                    }
+                                    if (prop_lo[ek.col]) |*old| old.deinit();
+                                    prop_lo[ek.col] = cand;
+                                    cand_owned = false;
+                                    lo_reasons[ek.col].deinit(self.allocator);
+                                    lo_reasons[ek.col] = new_r;
+                                    changed = true;
+                                    if (prop_hi[ek.col]) |*ub| {
+                                        if ((try DeltaRat.order(self.allocator, &prop_lo[ek.col].?, ub)) == .gt) {
+                                            detected_conflict = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const tighter = if (prop_hi[ek.col]) |*cur|
+                                    (try DeltaRat.order(self.allocator, &cand, cur)) == .lt
+                                else
+                                    true;
+                                if (tighter) {
+                                    var new_r: std.ArrayList(usize) = .empty;
+                                    errdefer new_r.deinit(self.allocator);
+                                    try mergeReasonLists(self.allocator, &new_r, lo_reasons[bv].items);
+                                    for (row, 0..) |ej, ji| {
+                                        if (ji == ki) continue;
+                                        const src = if (ej.coeff.isPos()) hi_reasons[ej.col].items else lo_reasons[ej.col].items;
+                                        try mergeReasonLists(self.allocator, &new_r, src);
+                                    }
+                                    if (prop_hi[ek.col]) |*old| old.deinit();
+                                    prop_hi[ek.col] = cand;
+                                    cand_owned = false;
+                                    hi_reasons[ek.col].deinit(self.allocator);
+                                    hi_reasons[ek.col] = new_r;
+                                    changed = true;
+                                    if (prop_lo[ek.col]) |*lb| {
+                                        if ((try DeltaRat.order(self.allocator, &prop_hi[ek.col].?, lb)) == .lt) {
+                                            detected_conflict = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (detected_conflict) break;
+            }
+            if (!changed) break;
+        }
+
+        if (detected_conflict) {
+            if (try self.extractMinimalFarkasConflict()) |cert| {
+                return .{ .conflict = cert };
+            }
+        }
+
+        // Collect all newly tightened bounds on structural variables `0..num_vars`:
+        var out: std.ArrayList(DerivedBound) = .empty;
+        errdefer {
+            for (out.items) |*b| b.deinit(self.allocator);
+            out.deinit(self.allocator);
+        }
+        for (0..it.orig_to_tab.items.len) |orig_v| {
+            const tv = it.orig_to_tab.items[orig_v];
+            if (prop_hi[tv]) |*ph| {
+                const strictly_new = if (it.upper.items[tv]) |*old_u|
+                    (try DeltaRat.order(self.allocator, ph, &old_u.val)) == .lt
+                else
+                    true;
+                if (strictly_new) {
+                    var b_copy = try ph.q.clone(self.allocator);
+                    errdefer b_copy.deinit();
+                    const r_copy = try self.allocator.dupe(usize, hi_reasons[tv].items);
+                    errdefer self.allocator.free(r_copy);
+                    try out.append(self.allocator, .{
+                        .var_id = @intCast(orig_v),
+                        .is_upper = true,
+                        .bound = b_copy,
+                        .strict = ph.eps.isNeg(),
+                        .reasons = r_copy,
+                    });
+                }
+            }
+            if (prop_lo[tv]) |*pl| {
+                const strictly_new = if (it.lower.items[tv]) |*old_l|
+                    (try DeltaRat.order(self.allocator, pl, &old_l.val)) == .gt
+                else
+                    true;
+                if (strictly_new) {
+                    var b_copy = try pl.q.clone(self.allocator);
+                    errdefer b_copy.deinit();
+                    const r_copy = try self.allocator.dupe(usize, lo_reasons[tv].items);
+                    errdefer self.allocator.free(r_copy);
+                    try out.append(self.allocator, .{
+                        .var_id = @intCast(orig_v),
+                        .is_upper = false,
+                        .bound = b_copy,
+                        .strict = pl.eps.isPos(),
+                        .reasons = r_copy,
+                    });
+                }
+            }
+        }
+        return .{ .ok = try out.toOwnedSlice(self.allocator) };
+    }
+
+    /// Extracts an inclusion-minimal (IIS) Farkas UNSAT core strictly verified via exact `BigRat`
+    /// `verifyFarkasCertificate` (`y > 0`, `y^T A = 0`, `y^T b < 0` or `y^T b == 0` with strict).
+    /// Returns `null` if the current constraint set is satisfiable or unknown.
+    pub fn extractMinimalFarkasConflict(self: *RationalSimplex) Allocator.Error!?FarkasCertificate {
+        var init_res = try self.checkIncremental();
+        switch (init_res) {
+            .sat, .unknown => {
+                init_res.deinit(self.allocator);
+                return null;
+            },
+            .unsat => {},
+        }
+        var best_cert = init_res.unsat;
+        errdefer best_cert.deinit(self.allocator);
+
+        if (best_cert.entries.len <= 1) return best_cert;
+
+        // Check if any constraint in `best_cert` is trivially UNSAT by itself:
+        for (best_cert.entries) |fe| {
+            const c = self.constraints.items[fe.constraint_idx];
+            if (c.terms.len == 0) {
+                const violated = if (c.strict) !c.rhs.isPos() else c.rhs.isNeg();
+                if (violated) {
+                    const one_e = try self.allocator.alloc(FarkasEntry, 1);
+                    one_e[0] = .{ .constraint_idx = fe.constraint_idx, .coeff = BigRat.one };
+                    best_cert.deinit(self.allocator);
+                    best_cert = .{ .entries = one_e };
+                    return best_cert;
+                }
+            }
+        }
+        if (best_cert.entries.len == 2) return best_cert;
+
+        // Deletion-based IIS minimization over ONLY the small Farkas support (`<= dim + 1` constraints):
+        var support: std.ArrayList(usize) = .empty;
+        defer support.deinit(self.allocator);
+        for (best_cert.entries) |fe| {
+            try appendUniqueReason(self.allocator, &support, fe.constraint_idx);
+        }
+        const kept = try self.allocator.alloc(bool, support.items.len);
+        defer self.allocator.free(kept);
+        @memset(kept, true);
+
+        for (0..support.items.len) |drop_i| {
+            if (!kept[drop_i]) continue;
+            kept[drop_i] = false;
+
+            var sub = RationalSimplex.init(self.allocator);
+            defer sub.deinit();
+            sub.max_pivots = self.max_pivots;
+            sub.ensureVars(self.num_vars);
+
+            var sub_to_pos: std.ArrayList(usize) = .empty;
+            defer sub_to_pos.deinit(self.allocator);
+            for (support.items, 0..) |orig_ci, pos| {
+                if (!kept[pos]) continue;
+                const c = self.constraints.items[orig_ci];
+                try sub.addConstraint(c.terms, &c.rhs, c.strict);
+                try sub_to_pos.append(self.allocator, pos);
+            }
+            if (sub_to_pos.items.len == 0) {
+                kept[drop_i] = true;
+                continue;
+            }
+
+            var sub_res = try sub.solve();
+            switch (sub_res) {
+                .unsat => |*sub_cert| {
+                    defer sub_cert.deinit(self.allocator);
+                    // Remap `sub_cert` back to original constraint indices and shrink `kept` to its exact support!
+                    const remapped = try self.allocator.alloc(FarkasEntry, sub_cert.entries.len);
+                    var built: usize = 0;
+                    errdefer {
+                        for (remapped[0..built]) |*re| re.deinit();
+                        if (sub_cert.entries.len > 0) self.allocator.free(remapped);
+                    }
+                    for (sub_cert.entries, 0..) |se, idx| {
+                        const orig_pos = sub_to_pos.items[se.constraint_idx];
+                        remapped[idx] = .{
+                            .constraint_idx = support.items[orig_pos],
+                            .coeff = try se.coeff.clone(self.allocator),
+                        };
+                        built = idx + 1;
+                    }
+                    var cand_cert: FarkasCertificate = .{ .entries = remapped };
+                    if (try verifyFarkasCertificate(self.allocator, self.constraints.items, self.num_vars, &cand_cert)) {
+                        @memset(kept, false);
+                        for (sub_cert.entries) |se| {
+                            kept[sub_to_pos.items[se.constraint_idx]] = true;
+                        }
+                        best_cert.deinit(self.allocator);
+                        best_cert = cand_cert;
+                    } else {
+                        cand_cert.deinit(self.allocator);
+                        kept[drop_i] = true;
+                    }
+                },
+                .sat, .unknown => {
+                    sub_res.deinit(self.allocator);
+                    kept[drop_i] = true;
+                },
+            }
+        }
+
+        if (!(try verifyFarkasCertificate(self.allocator, self.constraints.items, self.num_vars, &best_cert))) {
+            best_cert.deinit(self.allocator);
+            return null;
+        }
+        return best_cert;
+    }
+
     /// Generates an exact Gomory Mixed-Integer (GMI) cut from basic integer row `r` when ALL non-basic
     /// variables in `rows[r]` are slack variables currently at their upper bounds (`y_k = u_k - s_k >= 0`)!
     /// Returns `true` and appends the valid cut to `cuts_out` if a strict cutting plane was generated.
@@ -2014,14 +3751,9 @@ pub const RationalSimplex = struct {
             defer cur.deinit(self.allocator);
             nodes_explored += 1;
 
-            // Append branch bounds temporarily to `work.constraints` and truncate back via `defer`:
-            const base_len = work.constraints.items.len;
-            defer {
-                while (work.constraints.items.len > base_len) {
-                    var popped = work.constraints.pop().?;
-                    popped.deinit(self.allocator);
-                }
-            }
+            // Push branch bounds incrementally onto `work`'s warm Dual Simplex basis and pop via `defer`:
+            try work.push();
+            defer work.pop();
             for (cur.bounds) |b| {
                 const coeff = if (b.is_upper) BigRat.one else BigRat.neg_one;
                 const t = [_]Term{.{ .var_id = b.var_id, .coeff = coeff }};
@@ -2033,7 +3765,7 @@ pub const RationalSimplex = struct {
                 try work.addLe(&t, &rhs);
             }
 
-            var lp_res = try work.solve();
+            var lp_res = try work.checkIncremental();
             switch (lp_res) {
                 .unsat => {
                     lp_res.deinit(self.allocator);
@@ -2461,4 +4193,135 @@ test "rational_simplex v2 audit fixes: toRealInterval enclosure & OOM, toString/
             try std.testing.expectError(error.InvalidNumber, BigInt.parseDecimal(alloc, bad_i));
         }
     }
+}
+
+test "v1.9.0 rational_simplex: scientific BigRat, incremental push/pop dual simplex, propagateBounds, minimal Farkas IIS & exhaustive OOM" {
+    const alloc = std.testing.allocator;
+
+    // 1. Exact scientific-notation BigRat parsing (`1.0e-400`, `1e-17`, `-2.5e350`):
+    {
+        var tiny = try BigRat.parseDecimal(alloc, "1.0e-400");
+        defer tiny.deinit();
+        try std.testing.expect(tiny.isPos());
+        try std.testing.expect(BigInt.eql(&tiny.num, &BigInt.one));
+
+        var e17 = try BigRat.parseDecimal(alloc, "1e-17");
+        defer e17.deinit();
+        var one_plus = try BigRat.add(alloc, &BigRat.one, &e17);
+        defer one_plus.deinit();
+        try std.testing.expect((try BigRat.order(alloc, &one_plus, &BigRat.one)) == .gt);
+
+        var neg_huge = try BigRat.parseDecimal(alloc, "-2.5e350");
+        defer neg_huge.deinit();
+        try std.testing.expect(neg_huge.isNeg());
+        try std.testing.expect(BigInt.eql(&neg_huge.den, &BigInt.one));
+
+        for ([_][]const u8{ "1e", "1e+", "1e-", "1e1.5", "e5", ".e5", "1e9999999" }) |bad| {
+            try std.testing.expectError(error.InvalidNumber, BigRat.parseDecimal(alloc, bad));
+        }
+    }
+
+    // 2. Incremental `push`/`pop` warm-basis Dual Simplex + `propagateBounds` + `extractMinimalFarkasConflict`:
+    {
+        var rs = RationalSimplex.init(alloc);
+        defer rs.deinit();
+        const x = rs.addVar();
+        const y = rs.addVar();
+        const z = rs.addVar();
+        const w = rs.addVar();
+
+        var c0 = BigRat.zero;
+        var c10 = try BigRat.fromInt(alloc, 10);
+        defer c10.deinit();
+        var c30 = try BigRat.fromInt(alloc, 30);
+        defer c30.deinit();
+        var c100 = try BigRat.fromInt(alloc, 100);
+        defer c100.deinit();
+        var cm1 = try BigRat.fromInt(alloc, -1);
+        defer cm1.deinit();
+        var cm2 = try BigRat.fromInt(alloc, -2);
+        defer cm2.deinit();
+
+        try rs.addGe(&.{.{ .var_id = x, .coeff = BigRat.one }}, &c0);
+        try rs.addLe(&.{.{ .var_id = x, .coeff = BigRat.one }}, &c10);
+        try rs.addGe(&.{.{ .var_id = y, .coeff = BigRat.one }}, &c0);
+        try rs.addLe(&.{.{ .var_id = y, .coeff = BigRat.one }}, &c10);
+        try rs.addEq(&.{ .{ .var_id = z, .coeff = BigRat.one }, .{ .var_id = x, .coeff = cm1 }, .{ .var_id = y, .coeff = cm2 } }, &c0);
+        try rs.addGe(&.{.{ .var_id = w, .coeff = BigRat.one }}, &c0);
+        try rs.addLe(&.{.{ .var_id = w, .coeff = BigRat.one }}, &c100);
+
+        // Bound-tightening propagation infers `z <= 30`!
+        var prop = try rs.propagateBounds(8);
+        defer prop.deinit(alloc);
+        try std.testing.expect(prop == .ok);
+        var found_z_ub = false;
+        for (prop.ok) |db| {
+            if (db.var_id == z and db.is_upper and BigRat.eql(&db.bound, &c30)) found_z_ub = true;
+        }
+        try std.testing.expect(found_z_ub);
+
+        // Base solve initializes warm basis:
+        var r0 = try rs.checkIncremental();
+        defer r0.deinit(alloc);
+        try std.testing.expect(r0 == .sat);
+
+        // Scoped UNSAT query: `z > 30` -> minimal Farkas IIS excludes `w` & lower bounds!
+        try rs.push();
+        try rs.addGt(&.{.{ .var_id = z, .coeff = BigRat.one }}, &c30);
+        var r1 = try rs.checkIncremental();
+        defer r1.deinit(alloc);
+        try std.testing.expect(r1 == .unsat);
+        try std.testing.expect(try verifyFarkasCertificate(alloc, rs.constraints.items, rs.num_vars, &r1.unsat));
+
+        var min_cert = (try rs.extractMinimalFarkasConflict()).?;
+        defer min_cert.deinit(alloc);
+        try std.testing.expect(try verifyFarkasCertificate(alloc, rs.constraints.items, rs.num_vars, &min_cert));
+        try std.testing.expectEqual(@as(usize, 4), min_cert.entries.len);
+        rs.pop();
+
+        // After `pop()`, warm basis is intact and `z == 30` is SAT!
+        try rs.push();
+        try rs.addEq(&.{.{ .var_id = z, .coeff = BigRat.one }}, &c30);
+        var r2 = try rs.checkIncremental();
+        defer r2.deinit(alloc);
+        try std.testing.expect(r2 == .sat);
+        try std.testing.expect(BigRat.eql(&r2.sat.values[z], &c30));
+        rs.pop();
+    }
+
+    // 3. Exhaustive OOM safety on incremental `push`/`pop`, `propagateBounds`, `extractMinimalFarkasConflict`, & scientific `BigRat.parseDecimal`:
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: Allocator) !void {
+            var sci = try BigRat.parseDecimal(a, "-2.5e-20");
+            defer sci.deinit();
+
+            var rs = RationalSimplex.init(a);
+            defer rs.deinit();
+            const x = rs.addVar();
+            const y = rs.addVar();
+            var c0 = BigRat.zero;
+            var c5 = try BigRat.fromInt(a, 5);
+            defer c5.deinit();
+            var c12 = try BigRat.fromInt(a, 12);
+            defer c12.deinit();
+            try rs.addGe(&.{.{ .var_id = x, .coeff = BigRat.one }}, &c0);
+            try rs.addLe(&.{.{ .var_id = x, .coeff = BigRat.one }}, &c5);
+            try rs.addGe(&.{.{ .var_id = y, .coeff = BigRat.one }}, &c0);
+            try rs.addLe(&.{.{ .var_id = y, .coeff = BigRat.one }}, &c5);
+
+            var pr = try rs.propagateBounds(4);
+            defer pr.deinit(a);
+            try std.testing.expect(pr == .ok);
+
+            try rs.push();
+            defer rs.pop();
+            try rs.addGt(&.{ .{ .var_id = x, .coeff = BigRat.one }, .{ .var_id = y, .coeff = BigRat.one } }, &c12);
+            var inc_res = try rs.checkIncremental();
+            defer inc_res.deinit(a);
+            try std.testing.expect(inc_res == .unsat);
+            var iis = (try rs.extractMinimalFarkasConflict()).?;
+            defer iis.deinit(a);
+            try std.testing.expectEqual(@as(usize, 3), iis.entries.len);
+        }
+    }.run, .{});
 }

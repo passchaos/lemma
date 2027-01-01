@@ -84,12 +84,24 @@ pub const LiaSolver = struct {
     enable_sparse_pricing: bool = true,
     enable_watch_fbbt: bool = true,
     enable_mir_cuts: bool = true,
+    scope_marks: std.ArrayList(ScopeMark) = .empty,
+    inc_rat: ?rat_simplex.RationalSimplex = null,
+    inc_rat_synced_ineqs: usize = 0,
+
+    const ScopeMark = struct {
+        ineqs_len: usize,
+        divs_len: usize,
+        has_inc_rat: bool,
+    };
 
     pub fn init(allocator: Allocator) LiaSolver {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *LiaSolver) void {
+        if (self.inc_rat) |*ir| ir.deinit();
+        self.inc_rat = null;
+        self.scope_marks.deinit(self.allocator);
         for (self.ineqs.items) |c| self.allocator.free(c.terms);
         self.ineqs.deinit(self.allocator);
         for (self.divs.items) |d| self.allocator.free(d.terms);
@@ -97,10 +109,54 @@ pub const LiaSolver = struct {
     }
 
     pub fn reset(self: *LiaSolver) void {
+        if (self.inc_rat) |*ir| ir.deinit();
+        self.inc_rat = null;
+        self.inc_rat_synced_ineqs = 0;
+        self.scope_marks.clearRetainingCapacity();
         for (self.ineqs.items) |c| self.allocator.free(c.terms);
         self.ineqs.clearRetainingCapacity();
         for (self.divs.items) |d| self.allocator.free(d.terms);
         self.divs.clearRetainingCapacity();
+    }
+
+    /// Saves an incremental assertion scope (`push()`), preserving the warm exact-rational
+    /// Dual Simplex basis across repeated `push`/`addLe`/`solveRationalIncremental`/`pop` cycles!
+    pub fn push(self: *LiaSolver) Allocator.Error!void {
+        if (self.inc_rat != null) {
+            try self.syncIncRat();
+            try self.inc_rat.?.push();
+        }
+        errdefer if (self.inc_rat) |*ir| ir.pop();
+        try self.scope_marks.append(self.allocator, .{
+            .ineqs_len = self.ineqs.items.len,
+            .divs_len = self.divs.items.len,
+            .has_inc_rat = self.inc_rat != null,
+        });
+    }
+
+    /// Restores the most recent incremental scope (`pop()`), unwinding bounds & preserving the warm basis.
+    pub fn pop(self: *LiaSolver) void {
+        const mark = self.scope_marks.pop() orelse return;
+        while (self.ineqs.items.len > mark.ineqs_len) {
+            const c = self.ineqs.pop().?;
+            self.allocator.free(c.terms);
+        }
+        while (self.divs.items.len > mark.divs_len) {
+            const d = self.divs.pop().?;
+            self.allocator.free(d.terms);
+        }
+        if (self.inc_rat) |*ir| {
+            if (!mark.has_inc_rat) {
+                ir.deinit();
+                self.inc_rat = null;
+                self.inc_rat_synced_ineqs = 0;
+            } else {
+                ir.pop();
+                if (self.inc_rat_synced_ineqs > mark.ineqs_len) {
+                    self.inc_rat_synced_ineqs = mark.ineqs_len;
+                }
+            }
+        }
     }
 
     /// Adds `sum(terms) <= rhs`.
@@ -2112,6 +2168,51 @@ pub const LiaSolver = struct {
             try rs_engine.addLe(terms, &rhs);
         }
         return rs_engine.solve();
+    }
+
+    fn syncIncRat(self: *LiaSolver) Allocator.Error!void {
+        if (self.inc_rat == null) {
+            self.inc_rat = rat_simplex.RationalSimplex.init(self.allocator);
+            self.inc_rat.?.max_pivots = self.max_pivots;
+            self.inc_rat_synced_ineqs = 0;
+        }
+        const rs_engine = &self.inc_rat.?;
+        rs_engine.max_pivots = self.max_pivots;
+        while (self.inc_rat_synced_ineqs < self.ineqs.items.len) : (self.inc_rat_synced_ineqs += 1) {
+            const c = self.ineqs.items[self.inc_rat_synced_ineqs];
+            const terms = try self.allocator.alloc(rat_simplex.Term, c.terms.len);
+            var built: usize = 0;
+            defer {
+                for (terms[0..built]) |*t| t.deinit();
+                if (terms.len > 0) self.allocator.free(terms);
+            }
+            for (c.terms, 0..) |t, i| {
+                terms[i] = .{ .var_id = t.var_id, .coeff = try rat_simplex.BigRat.fromInt(self.allocator, t.coeff) };
+                built = i + 1;
+            }
+            var rhs = try rat_simplex.BigRat.fromInt(self.allocator, c.rhs);
+            defer rhs.deinit();
+            try rs_engine.addLe(terms, &rhs);
+        }
+    }
+
+    /// Incremental overflow-free exact-rational Dual Simplex relaxation over `self.ineqs`,
+    /// preserving the warm tableau basis across `push()` / `pop()` scopes!
+    pub fn solveRationalIncremental(self: *LiaSolver) Allocator.Error!rat_simplex.SolveResult {
+        try self.syncIncRat();
+        return self.inc_rat.?.checkIncremental();
+    }
+
+    /// Exact-rational bound-tightening theory propagation over `self.ineqs`.
+    pub fn propagateRationalBounds(self: *LiaSolver, max_rounds: u32) Allocator.Error!rat_simplex.PropagateResult {
+        try self.syncIncRat();
+        return self.inc_rat.?.propagateBounds(max_rounds);
+    }
+
+    /// Extracts a verified inclusion-minimal (IIS) exact `BigRat` Farkas UNSAT core over `self.ineqs`.
+    pub fn extractMinimalFarkasConflict(self: *LiaSolver) Allocator.Error!?rat_simplex.FarkasCertificate {
+        try self.syncIncRat();
+        return self.inc_rat.?.extractMinimalFarkasConflict();
     }
 };
 

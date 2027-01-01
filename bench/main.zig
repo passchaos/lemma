@@ -25,6 +25,18 @@ pub fn main(init: std.process.Init) !void {
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     const out = &stdout_fw.interface;
 
+    var only_v19 = false;
+    var arg_it = try init.minimal.args.iterateAllocator(gpa);
+    defer arg_it.deinit();
+    while (arg_it.next()) |a| {
+        if (std.mem.eql(u8, a, "--v19")) only_v19 = true;
+    }
+    if (only_v19) {
+        try runV19Benchmarks(io, gpa, out);
+        try out.flush();
+        return;
+    }
+
     try out.print("lemma Phase 1 Microbenchmarks (ReleaseFast)\n", .{});
     try out.print("=======================================================================================\n", .{});
 
@@ -5178,6 +5190,417 @@ pub fn main(init: std.process.Init) !void {
         try printRow(out, "SMT-LIB2 QF_NRA Sturm Tangent & sqrt(2)+sqrt(3)", iters, nsPerOp(t0, t1, iters));
     }
 
+    try runV19Benchmarks(io, gpa, out);
     try out.print("=======================================================================================\n", .{});
     try out.flush();
+}
+
+fn runV19Benchmarks(io: Io, gpa: std.mem.Allocator, out: anytype) !void {
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+    try out.print("Phase 19 (v1.9.0): Paired Incremental RationalSimplex, Minimal Farkas, QF_BV & QF_UFBV\n", .{});
+    try out.print("---------------------------------------------------------------------------------------\n", .{});
+
+    // 66. Paired Direct RationalSimplex: 16-var Axiom/Forge/Elen Tiling Schedule (32 base + 32 push/pop probes)
+    {
+        const n_vars: usize = 16;
+        const n_probes: usize = 32;
+        const iters: usize = 25;
+        var sink: usize = 0;
+
+        // Helper closure to populate the 16-var, 30-constraint base schedule:
+        const addBase = struct {
+            fn f(alloc: std.mem.Allocator, rs: *lemma.RationalSimplex) !void {
+                rs.ensureVars(n_vars);
+                var c0 = lemma.BigRat.zero;
+                var c100 = try lemma.BigRat.fromInt(alloc, 100);
+                defer c100.deinit();
+                var c2 = try lemma.BigRat.fromInt(alloc, 2);
+                defer c2.deinit();
+                var cm1 = try lemma.BigRat.fromInt(alloc, -1);
+                defer cm1.deinit();
+                var c4 = try lemma.BigRat.fromInt(alloc, 4);
+                defer c4.deinit();
+                var c512 = try lemma.BigRat.fromInt(alloc, 512);
+                defer c512.deinit();
+
+                for (0..8) |i| {
+                    const vi: u32 = @intCast(i);
+                    try rs.addGe(&.{.{ .var_id = vi, .coeff = lemma.BigRat.one }}, &c0);
+                    try rs.addLe(&.{.{ .var_id = vi, .coeff = lemma.BigRat.one }}, &c100);
+                }
+                // Coupled tiling/layout equations: `x_{8+k} = x_k + 2*x_{(k+1)%8}` (`k = 0..7`) + shared-mem budget
+                for (0..8) |k| {
+                    const vk: u32 = @intCast(k);
+                    const vn: u32 = @intCast((k + 1) % 8);
+                    const vo: u32 = @intCast(8 + k);
+                    var cm2 = try c2.neg(alloc);
+                    defer cm2.deinit();
+                    try rs.addEq(&.{
+                        .{ .var_id = vo, .coeff = lemma.BigRat.one },
+                        .{ .var_id = vk, .coeff = cm1 },
+                        .{ .var_id = vn, .coeff = cm2 },
+                    }, &c0);
+                }
+                try rs.addLe(&.{
+                    .{ .var_id = 8, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 9, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 10, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 11, .coeff = lemma.BigRat.one },
+                }, &c512);
+                try rs.addLe(&.{
+                    .{ .var_id = 12, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 13, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 14, .coeff = lemma.BigRat.one },
+                    .{ .var_id = 15, .coeff = lemma.BigRat.one },
+                }, &c512);
+                try rs.addLe(&.{
+                    .{ .var_id = 0, .coeff = c4 },
+                    .{ .var_id = 4, .coeff = c4 },
+                }, &c512);
+            }
+        }.f;
+
+        // Baseline: rebuild-from-scratch `rs.solve()` on each of 32 probes:
+        const t0_base = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            for (0..n_probes) |p| {
+                var rs = lemma.RationalSimplex.init(gpa);
+                defer rs.deinit();
+                try addBase(gpa, &rs);
+                const tv: u32 = @intCast(8 + (p % 8));
+                var rhs = try lemma.BigRat.fromInt(gpa, if ((p & 1) == 0) 305 else 150);
+                defer rhs.deinit();
+                try rs.addGt(&.{.{ .var_id = tv, .coeff = lemma.BigRat.one }}, &rhs);
+                var res = try rs.solve();
+                defer res.deinit(gpa);
+                sink += @intFromBool(res == .sat);
+            }
+        }
+        const t1_base = Io.Clock.now(.awake, io);
+        const ns_base = nsPerOp(t0_base, t1_base, iters);
+
+        // v1.9.0 Incremental: single warm-basis `push()` / `checkIncremental()` / `pop()` across all 32 probes!
+        const t0_inc = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var rs = lemma.RationalSimplex.init(gpa);
+            defer rs.deinit();
+            try addBase(gpa, &rs);
+            var r_init = try rs.checkIncremental();
+            r_init.deinit(gpa);
+            for (0..n_probes) |p| {
+                try rs.push();
+                const tv: u32 = @intCast(8 + (p % 8));
+                var rhs = try lemma.BigRat.fromInt(gpa, if ((p & 1) == 0) 305 else 150);
+                defer rhs.deinit();
+                try rs.addGt(&.{.{ .var_id = tv, .coeff = lemma.BigRat.one }}, &rhs);
+                var res = try rs.checkIncremental();
+                defer res.deinit(gpa);
+                sink += @intFromBool(res == .sat);
+                rs.pop();
+            }
+        }
+        const t1_inc = Io.Clock.now(.awake, io);
+        const ns_inc = nsPerOp(t0_inc, t1_inc, iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "RationalSimplex 16v 32-probe BASE (rebuild)", iters, ns_base);
+        try printRow(out, "RationalSimplex 16v 32-probe v1.9 (warm inc)", iters, ns_inc);
+        try out.print("    -> Speedup (warm incremental vs rebuild): {d:.2}x\n", .{ns_base / ns_inc});
+    }
+
+    // 67. Paired End-to-End SMT-LIB2 `QF_LRA` Multi-Step Schedule (20 push/pop probes: enable_inc_lra false vs true)
+    {
+        var sb: std.ArrayList(u8) = .empty;
+        defer sb.deinit(gpa);
+        try sb.appendSlice(gpa, "(set-logic QF_LRA)\n");
+        for (0..12) |i| {
+            const line = try std.fmt.allocPrint(gpa, "(declare-const x{d} Real)\n", .{i});
+            defer gpa.free(line);
+            try sb.appendSlice(gpa, line);
+        }
+        for (0..6) |i| {
+            const line = try std.fmt.allocPrint(gpa, "(assert (and (>= x{d} 0.0) (<= x{d} 64.0)))\n", .{ i, i });
+            defer gpa.free(line);
+            try sb.appendSlice(gpa, line);
+        }
+        for (0..6) |k| {
+            const line = try std.fmt.allocPrint(gpa, "(assert (= x{d} (+ x{d} (* 2.0 x{d}))))\n", .{ 6 + k, k, (k + 1) % 6 });
+            defer gpa.free(line);
+            try sb.appendSlice(gpa, line);
+        }
+        try sb.appendSlice(gpa, "(assert (<= (+ x6 x7 x8) 384.0))\n(assert (<= (+ x9 x10 x11) 384.0))\n(check-sat)\n");
+        for (0..20) |p| {
+            const tv = 6 + (p % 6);
+            const thr: u32 = if ((p & 1) == 0) 195 else 100;
+            const line = try std.fmt.allocPrint(gpa, "(push 1)\n(assert (> x{d} {d}.0))\n(check-sat)\n(pop 1)\n", .{ tv, thr });
+            defer gpa.free(line);
+            try sb.appendSlice(gpa, line);
+        }
+
+        const iters: usize = 15;
+        var sink: usize = 0;
+
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_inc_lra = false;
+            const resp = try runner.execToString(sb.items);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_b = nsPerOp(t0_b, t1_b, iters);
+
+        const t0_i = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_inc_lra = true;
+            const resp = try runner.execToString(sb.items);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_i = Io.Clock.now(.awake, io);
+        const ns_i = nsPerOp(t0_i, t1_i, iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "SMT-LIB2 QF_LRA 20-probe BASE (inc_lra=false)", iters, ns_b);
+        try printRow(out, "SMT-LIB2 QF_LRA 20-probe v1.9 (inc_lra=true)", iters, ns_i);
+        try out.print("    -> Speedup (SMT-LIB2 warm inc vs rebuild): {d:.2}x\n", .{ns_b / ns_i});
+    }
+
+    // 68. Minimal Farkas UNSAT-Core Extraction (`extractMinimalFarkasConflict` + exact `verifyFarkasCertificate`)
+    {
+        const iters: usize = 200;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            var rs = lemma.RationalSimplex.init(gpa);
+            defer rs.deinit();
+            rs.ensureVars(12);
+            var c0 = lemma.BigRat.zero;
+            var c10 = try lemma.BigRat.fromInt(gpa, 10);
+            defer c10.deinit();
+            var c25 = try lemma.BigRat.fromInt(gpa, 25);
+            defer c25.deinit();
+            for (0..12) |i| {
+                try rs.addGe(&.{.{ .var_id = @intCast(i), .coeff = lemma.BigRat.one }}, &c0);
+                try rs.addLe(&.{.{ .var_id = @intCast(i), .coeff = lemma.BigRat.one }}, &c10);
+            }
+            try rs.addGt(&.{ .{ .var_id = 0, .coeff = lemma.BigRat.one }, .{ .var_id = 1, .coeff = lemma.BigRat.one } }, &c25);
+            var iis = (try rs.extractMinimalFarkasConflict()).?;
+            defer iis.deinit(gpa);
+            sink += iis.entries.len;
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "RationalSimplex Minimal Farkas IIS (25->3)", iters, nsPerOp(t0, t1, iters));
+    }
+
+    // 69. Paired SMT-LIB2 `QF_BV` 64-bit Axiom TMA Tensor-Index VC (`enable_bv_simplify` false vs true)
+    {
+        const script =
+            \\(set-logic QF_BV)
+            \\(declare-const base (_ BitVec 64))
+            \\(declare-const row (_ BitVec 64))
+            \\(declare-const col (_ BitVec 64))
+            \\(declare-const stride (_ BitVec 64))
+            \\(assert (distinct
+            \\  (bvadd (bvadd base (bvshl row #x0000000000000006)) (bvshl (bvudiv col #x0000000000000004) #x0000000000000002))
+            \\  (bvadd (bvand col #xfffffffffffffffc) (bvadd (bvmul row #x0000000000000040) base))))
+            \\(check-sat)
+        ;
+        const base_iters: usize = 50;
+        const simp_iters: usize = 1_000;
+        var sink: usize = 0;
+
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..base_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = false;
+            const resp = try runner.execToString(script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_b = nsPerOp(t0_b, t1_b, base_iters);
+
+        const t0_s = Io.Clock.now(.awake, io);
+        for (0..simp_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = true;
+            const resp = try runner.execToString(script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_s = Io.Clock.now(.awake, io);
+        const ns_s = nsPerOp(t0_s, t1_s, simp_iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_BV 64-bit TMA Index VC BASE (raw bitblast)", base_iters, ns_b);
+        try printRow(out, "QF_BV 64-bit TMA Index VC v1.9 (BvSimplifier)", simp_iters, ns_s);
+        try out.print("    -> Speedup (word-level pre-simplifier vs raw bitblast): {d:.2}x\n", .{ns_b / ns_s});
+    }
+
+    // 70. Paired SMT-LIB2 `QF_UFBV` 64-bit TMA + E-Graph Rewrite-Guard VC (`push`/`pop` + `check-sat-assuming`)
+    {
+        const script =
+            \\(set-logic QF_UFBV)
+            \\(declare-fun load_tile ((_ BitVec 64)) (_ BitVec 64))
+            \\(declare-const base (_ BitVec 64))
+            \\(declare-const idx (_ BitVec 64))
+            \\(declare-const addr (_ BitVec 64))
+            \\(assert (= addr (bvadd base (bvshl idx #x0000000000000003))))
+            \\(push 1)
+            \\(assert (distinct (load_tile addr) (load_tile (bvadd (bvmul idx #x0000000000000008) base))))
+            \\(check-sat)
+            \\(pop 1)
+            \\(check-sat-assuming ((distinct (load_tile addr) (load_tile (bvadd base (bvmul #x0000000000000008 idx))))))
+            \\(check-sat-assuming ((= (load_tile addr) #x000000000000002a)))
+        ;
+        const base_iters: usize = 50;
+        const simp_iters: usize = 500;
+        var sink: usize = 0;
+
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..base_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = false;
+            const resp = try runner.execToString(script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_b = nsPerOp(t0_b, t1_b, base_iters);
+
+        const t0_s = Io.Clock.now(.awake, io);
+        for (0..simp_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = true;
+            const resp = try runner.execToString(script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_s = Io.Clock.now(.awake, io);
+        const ns_s = nsPerOp(t0_s, t1_s, simp_iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_UFBV 64-bit TMA/egraph BASE (no simplify)", base_iters, ns_b);
+        try printRow(out, "QF_UFBV 64-bit TMA/egraph v1.9 (simp+NO-EUF)", simp_iters, ns_s);
+        try out.print("    -> Speedup (QF_UFBV pre-simp + EUF-BV vs base): {d:.2}x\n", .{ns_b / ns_s});
+    }
+
+    // 70b. Paired SMT-LIB2 `QF_BV` & `QF_UFBV` 64-bit Strided-Multiplier TMA / E-Graph VC (`enable_bv_simplify` false vs true)
+    {
+        const script_bv =
+            \\(set-logic QF_BV)
+            \\(declare-const a (_ BitVec 64))
+            \\(declare-const b (_ BitVec 64))
+            \\(assert (distinct
+            \\  (bvsub (bvadd (bvmul #x0000000000000003 a) (bvmul #x0000000000000005 b))
+            \\         (bvadd (bvmul #x0000000000000003 a) (bvmul #x0000000000000004 b)))
+            \\  b))
+            \\(check-sat)
+        ;
+        const base_iters: usize = 5;
+        const simp_iters: usize = 1_000;
+        var sink: usize = 0;
+
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..base_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = false;
+            const resp = try runner.execToString(script_bv);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_b = nsPerOp(t0_b, t1_b, base_iters);
+
+        const t0_s = Io.Clock.now(.awake, io);
+        for (0..simp_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = true;
+            const resp = try runner.execToString(script_bv);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_s = Io.Clock.now(.awake, io);
+        const ns_s = nsPerOp(t0_s, t1_s, simp_iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_BV 64-bit Strided-Mul Cancel BASE (raw)", base_iters, ns_b);
+        try printRow(out, "QF_BV 64-bit Strided-Mul Cancel v1.9 (simp)", simp_iters, ns_s);
+        try out.print("    -> Speedup (64-bit strided-mul cancellation): {d:.2}x\n", .{ns_b / ns_s});
+    }
+    {
+        const script_uf =
+            \\(set-logic QF_UFBV)
+            \\(declare-fun tile_ptr ((_ BitVec 64)) (_ BitVec 64))
+            \\(declare-const r (_ BitVec 64))
+            \\(declare-const c (_ BitVec 64))
+            \\(assert (distinct
+            \\  (tile_ptr (bvsub (bvadd (bvmul #x0000000000000003 r) (bvmul #x0000000000000005 c)) (bvmul #x0000000000000004 c)))
+            \\  (tile_ptr (bvadd c (bvmul #x0000000000000003 r)))))
+            \\(check-sat)
+        ;
+        const base_iters: usize = 5;
+        const simp_iters: usize = 200;
+        var sink: usize = 0;
+
+        const t0_b = Io.Clock.now(.awake, io);
+        for (0..base_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = false;
+            const resp = try runner.execToString(script_uf);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_b = Io.Clock.now(.awake, io);
+        const ns_b = nsPerOp(t0_b, t1_b, base_iters);
+
+        const t0_s = Io.Clock.now(.awake, io);
+        for (0..simp_iters) |_| {
+            var runner = try lemma.SmtLibRunner.init(gpa);
+            defer runner.deinit();
+            runner.enable_bv_simplify = true;
+            const resp = try runner.execToString(script_uf);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1_s = Io.Clock.now(.awake, io);
+        const ns_s = nsPerOp(t0_s, t1_s, simp_iters);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_UFBV 64-bit Strided-Mul Guard BASE (raw)", base_iters, ns_b);
+        try printRow(out, "QF_UFBV 64-bit Strided-Mul Guard v1.9 (simp)", simp_iters, ns_s);
+        try out.print("    -> Speedup (QF_UFBV strided-mul guard): {d:.2}x\n", .{ns_b / ns_s});
+    }
+
+    // 71. Milestone 1 Closure: `to_fp_sat .bv` (FP4/FP8/F16) + Exact Scientific `BigRat` (`1.0e-400`, `-2.5e350`)
+    {
+        const script =
+            \\(set-logic ALL)
+            \\(assert (= ((_ to_fp_sat 2 2) RNE #x7f) ((_ to_fp 2 2) RNE 6.0)))
+            \\(assert (= ((_ to_fp_unsigned_sat 4 4) RNE #xffff) ((_ to_fp 4 4) RNE 448.0)))
+            \\(assert (= ((_ to_fp_sat 5 11) RTZ #x000186a0) ((_ to_fp 5 11) RNE 65504.0)))
+            \\(declare-const x Real)
+            \\(assert (> x 1.0))
+            \\(assert (< x (+ 1.0 1.0e-400)))
+            \\(check-sat)
+        ;
+        const iters: usize = 500;
+        var sink: usize = 0;
+        const t0 = Io.Clock.now(.awake, io);
+        for (0..iters) |_| {
+            const resp = try lemma.SmtLibRunner.runToString(gpa, script);
+            sink += resp.len;
+            gpa.free(resp);
+        }
+        const t1 = Io.Clock.now(.awake, io);
+        std.mem.doNotOptimizeAway(&sink);
+        try printRow(out, "QF_FP to_fp_sat .bv + Exact 1.0e-400 BigRat", iters, nsPerOp(t0, t1, iters));
+    }
 }

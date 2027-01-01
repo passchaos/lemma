@@ -16,6 +16,7 @@ const abv_memory = @import("abv_memory.zig");
 const dt_mod = @import("datatypes.zig");
 const str_mod = @import("strings.zig");
 const bv_prop_mod = @import("bv_prop.zig");
+const bv_simp_mod = @import("bv_simplify.zig");
 const word_bv_opt = @import("word_bv_opt.zig");
 pub const QuantEngine = quant_mod.QuantEngine;
 pub const MbqiEngine = mbqi_mod.MbqiEngine;
@@ -271,6 +272,11 @@ pub const SmtSolver = struct {
 
     pub fn pop(self: *SmtSolver) sat.Error!void {
         self.backtrackToRoot();
+        if (self.last_bv_prop_model) |old_wm| {
+            if (old_wm.len > 0) self.allocator.free(old_wm);
+            self.last_bv_prop_model = null;
+        }
+        self.bv_prop_incomplete = false;
         try self.sat.pop();
         self.bv_prop.pop();
     }
@@ -546,6 +552,43 @@ pub const SmtSolver = struct {
         return self.shared_bv_terms.items[idx].bv_val;
     }
 
+    pub fn findSharedBvTermByVal(self: *const SmtSolver, bv_val: BvVal) ?TermId {
+        for (self.shared_bv_terms.items) |sb| {
+            if (BvVal.eqlBits(sb.bv_val, bv_val)) return sb.euf_term;
+        }
+        return null;
+    }
+
+    pub fn linkSharedBvEq(self: *SmtSolver, ta: TermId, tb: TermId, eq_bv: sat.Lit) sat.Error!void {
+        if (ta == tb) return;
+        const key = pairKey(ta, tb);
+        if (self.bv_eq_linked.contains(key)) return;
+        self.backtrackToRoot();
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+        const eq_euf = try self.mkEufEq(ta, tb);
+        try self.sat.addBinary(sat.neg(eq_euf), eq_bv);
+        try self.sat.addBinary(eq_euf, sat.neg(eq_bv));
+        try self.bv_eq_linked.put(self.allocator, key, {});
+        try self.syncVarTables();
+    }
+
+    pub fn linkSharedBvPropEq(self: *SmtSolver, ta: TermId, tb: TermId, eq_bv_lit: sat.Lit) sat.Error!void {
+        if (ta == tb) return;
+        const key = pairKey(ta, tb);
+        if (self.bv_prop_eq_linked.contains(key)) return;
+        self.backtrackToRoot();
+        const saved_scopes = self.sat.scope_lits.items.len;
+        self.sat.scope_lits.items.len = 0;
+        defer self.sat.scope_lits.items.len = saved_scopes;
+        const eq_euf = try self.mkEufEq(ta, tb);
+        try self.sat.addBinary(sat.neg(eq_euf), eq_bv_lit);
+        try self.sat.addBinary(eq_euf, sat.neg(eq_bv_lit));
+        try self.bv_prop_eq_linked.put(self.allocator, key, {});
+        try self.syncVarTables();
+    }
+
     fn mapBvPropErr(err: bv_prop_mod.BvPropError) Error {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -573,6 +616,47 @@ pub const SmtSolver = struct {
     pub fn getSharedBvPropNode(self: *const SmtSolver, euf_term: TermId) ?SharedBvPropTerm {
         const idx = self.euf_to_bv_prop_idx.get(euf_term) orelse return null;
         return self.shared_bv_prop_terms.items[idx];
+    }
+
+    pub fn findSharedBvPropTermByNode(self: *const SmtSolver, width: u8, node: BvPropNodeId) ?TermId {
+        for (self.shared_bv_prop_terms.items) |sb| {
+            if (sb.width == width and sb.node == node) return sb.euf_term;
+        }
+        return null;
+    }
+
+    /// Returns `true` if EUF directly asserts `a != b` OR congruence closure entails `a != b`
+    /// via an active disequality `f(..., a, ...) != f(..., b, ...)` where all other arguments match!
+    pub fn eufEntailsDiseq(self: *const SmtSolver, a: TermId, b: TermId) bool {
+        if (self.euf.hasActiveDiseqBetween(a, b)) return true;
+        if (self.euf.diseqs.items.len == 0) return false;
+        const ra = self.euf.find(a);
+        const rb = self.euf.find(b);
+        if (ra == rb) return false;
+        const uses_a = self.euf.use_lists.items[ra].items;
+        const uses_b = self.euf.use_lists.items[rb].items;
+        if (uses_a.len == 0 or uses_b.len == 0) return false;
+        for (uses_a) |ua| {
+            const na = self.euf.nodes.items[ua];
+            const args_a = self.euf.arg_pool.items[na.args_offset .. na.args_offset + na.args_len];
+            for (uses_b) |ub| {
+                const nb = self.euf.nodes.items[ub];
+                if (na.func_id != nb.func_id or na.args_len != nb.args_len) continue;
+                if (!self.euf.hasActiveDiseqBetween(ua, ub)) continue;
+                const args_b = self.euf.arg_pool.items[nb.args_offset .. nb.args_offset + nb.args_len];
+                var all_compat = true;
+                for (args_a, args_b) |aa, ab| {
+                    const raa = self.euf.find(aa);
+                    const rab = self.euf.find(ab);
+                    if (raa != rab and !((raa == ra and rab == rb) or (raa == rb and rab == ra))) {
+                        all_compat = false;
+                        break;
+                    }
+                }
+                if (all_compat) return true;
+            }
+        }
+        return false;
     }
 
     /// Maps a 1-bit `BvPropSolver` predicate node to a deduplicated CDCL SAT literal.
@@ -3439,7 +3523,7 @@ pub const SmtSolver = struct {
             }
         }
 
-        // 0c. Lazy EUF <-> QF_BV equality sharing (`QF_ABV`).
+        // 0c. Nelson-Oppen EUF <-> QF_BV equality & disequality sharing (`QF_UFBV` / `QF_ABV`).
         if (self.shared_bv_terms.items.len >= 2) {
             var emitted_bv_bridge = false;
             for (0..self.shared_bv_terms.items.len) |i| {
@@ -3449,7 +3533,7 @@ pub const SmtSolver = struct {
                     if (ti.bv_val.width != tj.bv_val.width) continue;
                     const euf_eq = self.euf.areEqual(ti.euf_term, tj.euf_term);
                     const bv_eq = self.bv.evalModel(sat_solver, ti.bv_val) == self.bv.evalModel(sat_solver, tj.bv_val);
-                    if (euf_eq != bv_eq) {
+                    if (euf_eq != bv_eq or self.eufEntailsDiseq(ti.euf_term, tj.euf_term)) {
                         const key = pairKey(ti.euf_term, tj.euf_term);
                         if (!self.bv_eq_linked.contains(key)) {
                             if (!emitted_bv_bridge) {
@@ -3476,9 +3560,9 @@ pub const SmtSolver = struct {
             }
         }
 
-        // 0d. Incremental `1..128`-bit word-level `BvPropSolver` + `QF_ABV` equality sharing!
+        // 0d. Incremental `1..128`-bit word-level `BvPropSolver` + Nelson-Oppen `QF_UFBV`/`QF_ABV` equality & disequality sharing!
         if (self.bv_prop_atoms.items.len > 0 or self.shared_bv_prop_terms.items.len >= 2) {
-            // Link any EUF-equal `shared_bv_prop_terms` into `bv_prop_atoms` first:
+            // Direction 1 (`EUF` -> `BvProp`): link EUF-equal AND EUF-disequal (direct or congruence-inferred) pairs!
             if (self.shared_bv_prop_terms.items.len >= 2) {
                 var linked_any = false;
                 for (0..self.shared_bv_prop_terms.items.len) |i| {
@@ -3486,7 +3570,7 @@ pub const SmtSolver = struct {
                     for (i + 1..self.shared_bv_prop_terms.items.len) |j| {
                         const tj = self.shared_bv_prop_terms.items[j];
                         if (ti.width != tj.width) continue;
-                        if (!self.euf.areEqual(ti.euf_term, tj.euf_term)) continue;
+                        if (!self.euf.areEqual(ti.euf_term, tj.euf_term) and !self.eufEntailsDiseq(ti.euf_term, tj.euf_term)) continue;
                         const key = pairKey(ti.euf_term, tj.euf_term);
                         if (self.bv_prop_eq_linked.contains(key)) continue;
                         if (!linked_any) {
@@ -3529,7 +3613,10 @@ pub const SmtSolver = struct {
                 }
 
                 if (active_nodes.items.len > 0) {
-                    const pres = self.bv_prop.solveAssuming(active_nodes.items) catch |err| return mapBvPropErr(err);
+                    var pres = self.bv_prop.solveAssuming(active_nodes.items) catch |err| return mapBvPropErr(err);
+                    if (pres == .unknown) {
+                        pres = try bv_simp_mod.solveBvPropWordFallback(self.allocator, &self.bv_prop, active_nodes.items);
+                    }
                     switch (pres) {
                         .sat => |wm| {
                             if (self.last_bv_prop_model) |old_wm| {

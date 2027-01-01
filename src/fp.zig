@@ -663,6 +663,19 @@ pub const FpBuilder = struct {
         raw_lsb_exp: BvVal, // signed 16-bit binary weight of bit 0 of `raw_sig`
         extra_sticky: AigLit,
     ) BvError!FpVal {
+        return self.normalizeAndRoundRmPolicy(rm, fmt, res_sign, raw_sig, raw_lsb_exp, extra_sticky, .ieee_or_nan);
+    }
+
+    fn normalizeAndRoundRmPolicy(
+        self: *FpBuilder,
+        rm: RmVal,
+        fmt: FpFormat,
+        res_sign: AigLit,
+        raw_sig: BvVal,
+        raw_lsb_exp: BvVal, // signed 16-bit binary weight of bit 0 of `raw_sig`
+        extra_sticky: AigLit,
+        policy: OverflowPolicy,
+    ) BvError!FpVal {
         const fi = fmt.info();
         const w = raw_sig.width;
         const p = fi.sig_bits;
@@ -777,7 +790,7 @@ pub const FpBuilder = struct {
                 try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones - 1),
                 try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
             );
-            const clamp_max: AigLit = switch (rm) {
+            const clamp_max: AigLit = if (policy == .satfinite) bv.aig_true else switch (rm) {
                 .concrete => |cm| switch (cm) {
                     .rne, .rna => bv.aig_false,
                     .rtz => bv.aig_true,
@@ -800,13 +813,21 @@ pub const FpBuilder = struct {
             const eq_max = try self.bvb.bvEq(final_exp16, try BvBuilder.bvConst(16, fi.exp_all_ones));
             const frac_max = try self.bvb.bvEq(final_frac, try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones));
             const ovf = try self.bvb.aig.mkOr(gt_max, try self.bvb.aig.mkAnd(eq_max, frac_max));
-            const nan_res = try pack(
-                fmt,
-                res_sign,
-                try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
-                try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
-            );
-            const with_ovf = try self.fpIte(ovf, nan_res, normal_res);
+            const ovf_res = if (policy == .satfinite)
+                try pack(
+                    fmt,
+                    res_sign,
+                    try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
+                    try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones - 1),
+                )
+            else
+                try pack(
+                    fmt,
+                    res_sign,
+                    try BvBuilder.bvConst(fi.exp_bits, fi.exp_all_ones),
+                    try BvBuilder.bvConst(fi.frac_bits, fi.frac_all_ones),
+                );
+            const with_ovf = try self.fpIte(ovf, ovf_res, normal_res);
             return self.fpIte(is_exact_zero, zero_res, with_ovf);
         } else {
             // `FP4 E2M1` (`!has_inf && !has_nan`): `exp_all_ones | frac_all_ones` (`±6.0`) IS a valid finite number;
@@ -1776,8 +1797,15 @@ pub const FpBuilder = struct {
         return self.fpCastRm(.{ .concrete = .rne }, x, dst_fmt);
     }
 
-    /// Converts signed or unsigned `BvVal` (`1..64` bits) to `FpVal` (`((_ to_fp eb sb) rm bv)` / `to_fp_unsigned`).
-    pub fn fpFromBvIntRm(self: *FpBuilder, rm: RmVal, src_bv: BvVal, is_signed: bool, dst_fmt: FpFormat) FpError!FpVal {
+    /// Converts signed or unsigned `BvVal` (`1..64` bits) to `FpVal` (`((_ to_fp eb sb) rm bv)` / `to_fp_unsigned` / `to_fp_sat`).
+    pub fn fpFromBvIntRmPolicy(
+        self: *FpBuilder,
+        rm: RmVal,
+        src_bv: BvVal,
+        is_signed: bool,
+        dst_fmt: FpFormat,
+        policy: OverflowPolicy,
+    ) FpError!FpVal {
         const dst_fi = dst_fmt.info();
         const w = src_bv.width;
         const sign_bit = if (is_signed) src_bv.bits[w - 1] else bv.aig_false;
@@ -1787,22 +1815,14 @@ pub const FpBuilder = struct {
             src_bv;
 
         const is_zero = try self.bvb.bvEq(src_bv, try BvBuilder.bvConst(w, 0));
-        const min_w: u8 = dst_fi.sig_bits + 3;
-        const conv_res = if (w <= min_w) blk: {
-            const ext = if (w < min_w) try BvBuilder.bvZeroExt(mag, min_w - w) else mag;
-            break :blk try self.normalizeAndRoundRm(rm, dst_fmt, sign_bit, ext, try BvBuilder.bvConst(16, 0), bv.aig_false);
-        } else blk: {
-            // Normalize `mag` (`w <= 64`) and keep top `58` bits + sticky!
-            const lz = try self.countLeadingZeros16(mag);
-            const norm = try self.bvb.bvShl(mag, try BvBuilder.bvZeroExt(lz, w - 16));
-            const drop: u8 = w - 58;
-            const top58 = try BvBuilder.bvExtract(norm, w - 1, drop);
-            const low_bits = try BvBuilder.bvExtract(norm, drop - 1, 0);
-            const sticky = try self.bvb.bvNe(low_bits, try BvBuilder.bvConst(drop, 0));
-            const lsb_exp = try self.bvb.bvSub(try BvBuilder.bvConst(16, drop), lz);
-            break :blk try self.normalizeAndRoundRm(rm, dst_fmt, sign_bit, top58, lsb_exp, sticky);
-        };
+        const min_w: u8 = dst_fi.sig_bits + 2;
+        const ext = if (w < min_w) try BvBuilder.bvZeroExt(mag, min_w - w) else mag;
+        const conv_res = try self.normalizeAndRoundRmPolicy(rm, dst_fmt, sign_bit, ext, try BvBuilder.bvConst(16, 0), bv.aig_false, policy);
         return self.fpIte(is_zero, try fpPosZero(dst_fmt), conv_res);
+    }
+
+    pub fn fpFromBvIntRm(self: *FpBuilder, rm: RmVal, src_bv: BvVal, is_signed: bool, dst_fmt: FpFormat) FpError!FpVal {
+        return self.fpFromBvIntRmPolicy(rm, src_bv, is_signed, dst_fmt, .ieee_or_nan);
     }
 };
 
@@ -1938,6 +1958,18 @@ pub const SoftFloat = struct {
     }
 
     pub fn roundPackRm(rm: RoundingMode, fmt: FpFormat, sign: u1, raw_sig: u128, raw_lsb_exp: i32, extra_sticky: bool) u64 {
+        return roundPackRmPolicy(rm, fmt, sign, raw_sig, raw_lsb_exp, extra_sticky, .ieee_or_nan);
+    }
+
+    pub fn roundPackRmPolicy(
+        rm: RoundingMode,
+        fmt: FpFormat,
+        sign: u1,
+        raw_sig: u128,
+        raw_lsb_exp: i32,
+        extra_sticky: bool,
+        policy: OverflowPolicy,
+    ) u64 {
         const fi = fmt.info();
         if (raw_sig == 0 and !extra_sticky) {
             return if (sign == 1) fi.neg_zero else fi.pos_zero;
@@ -1996,7 +2028,7 @@ pub const SoftFloat = struct {
         const frac_out: u64 = sig_p & fi.frac_all_ones;
         if (fi.has_inf) {
             if (biased_exp >= @as(i32, @intCast(fi.exp_all_ones))) {
-                const clamp_max = switch (rm) {
+                const clamp_max = (policy == .satfinite) or switch (rm) {
                     .rne, .rna => false,
                     .rtz => true,
                     .rtp => sign == 1,
@@ -2011,6 +2043,9 @@ pub const SoftFloat = struct {
             if (biased_exp > @as(i32, @intCast(fi.exp_all_ones)) or
                 (biased_exp == @as(i32, @intCast(fi.exp_all_ones)) and frac_out == fi.frac_all_ones))
             {
+                if (policy == .satfinite) {
+                    return packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones - 1);
+                }
                 return packRaw(fmt, sign, fi.exp_all_ones, fi.frac_all_ones);
             }
         } else {
@@ -2372,16 +2407,24 @@ pub const SoftFloat = struct {
         return castRmPolicy(rm, src_fmt, raw, dst_fmt, .ieee_or_nan);
     }
 
-    pub fn fromSignedIntRm(rm: RoundingMode, fmt: FpFormat, val: i128) u64 {
+    pub fn fromSignedIntRmPolicy(rm: RoundingMode, fmt: FpFormat, val: i128, policy: OverflowPolicy) u64 {
         if (val == 0) return fmt.info().pos_zero;
         const sign: u1 = if (val < 0) 1 else 0;
-        const mag: u128 = if (val < 0) @intCast(-%val) else @intCast(val);
-        return roundPackRm(rm, fmt, sign, mag, 0, false);
+        const mag: u128 = @abs(val);
+        return roundPackRmPolicy(rm, fmt, sign, mag, 0, false, policy);
+    }
+
+    pub fn fromUnsignedIntRmPolicy(rm: RoundingMode, fmt: FpFormat, val: u128, policy: OverflowPolicy) u64 {
+        if (val == 0) return fmt.info().pos_zero;
+        return roundPackRmPolicy(rm, fmt, 0, val, 0, false, policy);
+    }
+
+    pub fn fromSignedIntRm(rm: RoundingMode, fmt: FpFormat, val: i128) u64 {
+        return fromSignedIntRmPolicy(rm, fmt, val, .ieee_or_nan);
     }
 
     pub fn fromUnsignedIntRm(rm: RoundingMode, fmt: FpFormat, val: u128) u64 {
-        if (val == 0) return fmt.info().pos_zero;
-        return roundPackRm(rm, fmt, 0, val, 0, false);
+        return fromUnsignedIntRmPolicy(rm, fmt, val, .ieee_or_nan);
     }
 
     /// Exact 0-ULP rational `(-1)^neg * (num / den)` conversion to `fmt` under `rm`!
@@ -3091,7 +3134,7 @@ pub const FpTheoryEngine = struct {
         cast: CastPayload,
         cast_satfinite: CastPayload,
         bv_bits: BvVal,
-        bv_conv: struct { rm: FpRmId, src_bv: BvVal, is_signed: bool },
+        bv_conv: struct { rm: FpRmId, src_bv: BvVal, is_signed: bool, satfinite: bool = false },
     };
 
     pub const Node = struct {
@@ -3854,7 +3897,7 @@ pub const FpTheoryEngine = struct {
             .cast => |p| try fp_b.fpCastRm(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.src), nd.fmt),
             .cast_satfinite => |p| try fp_b.fpCastRmPolicy(try self.ensureRmLowered(fp_b, p.rm), try self.ensureNodeLowered(fp_b, p.src), nd.fmt, .satfinite),
             .bv_bits => |b| try FpBuilder.fpFromBits(nd.fmt, b),
-            .bv_conv => |p| try fp_b.fpFromBvIntRm(try self.ensureRmLowered(fp_b, p.rm), p.src_bv, p.is_signed, nd.fmt),
+            .bv_conv => |p| try fp_b.fpFromBvIntRmPolicy(try self.ensureRmLowered(fp_b, p.rm), p.src_bv, p.is_signed, nd.fmt, if (p.satfinite) .satfinite else .ieee_or_nan),
         };
         self.nodes.items[nid].cached_fp = built;
         return built;

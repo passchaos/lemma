@@ -4246,7 +4246,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "solver api: pure Zig Solver roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.8.0", root.version);
+    try testing.expectEqualStrings("1.9.0", root.version);
 
     var solver = try root.Solver.initWithProofLog(gpa);
     defer solver.deinit();
@@ -4702,7 +4702,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.8.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.9.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5633,7 +5633,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
@@ -6032,7 +6032,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
@@ -6433,7 +6433,7 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
@@ -6748,7 +6748,7 @@ test "v1.5 cli & solver_api: lemma 1.7.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE +
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
@@ -7139,7 +7139,7 @@ test "v1.6 cli & solver_api: lemma 1.7.0 --version, CLI HORN & QF_NRA_TRANS, and
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     try ensureTestScratchDir();
     const horn_path = ".zig-cache/v1_6_cli_horn.smt2";
@@ -7686,7 +7686,7 @@ test "v1.7 cli: lemma 1.7.0 --version, --portfolio=4 QF_BV HORN & OMT_TRANS CLI 
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
     // 1. CLI `--portfolio=4` on word-level `QF_BV` wraparound + `(bvxor ... #b1)` parity `HORN` (`SAFE` -> `unsat`)!
     try ensureTestScratchDir();
@@ -10348,7 +10348,7 @@ test "v1.8.0: Exact RationalSimplex (QF_LRA/QF_RDL/QF_LIRA), AlgebraicReal Sturm
         defer allocator.free(r_ver.stdout);
         defer allocator.free(r_ver.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-        try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.8.0"));
+        try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
 
         const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
             .{
@@ -11143,4 +11143,329 @@ test "v1.8.0 v4 V3-Blockers 1-2 & to_fp_sat .int exhaustive OOM safety" {
             }
         }.run, .{ oom_tc.scr, oom_tc.exp });
     }
+}
+
+test "v1.9.0 Milestone 1-3: to_fp_sat .bv, exact scientific BigRat, incremental QF_LRA/QF_LIA Farkas IIS, QF_BV/QF_UFBV & exhaustive OOM" {
+    const allocator = testing.allocator;
+
+    // 1. Milestone 1: `to_fp_sat` / `to_fp_unsigned_sat` `.bv` across all 7 FP formats & 5 RMs + exact scientific BigRat:
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic QF_FP)\n(assert (= ((_ to_fp_sat 2 2) RNE #x7f) ((_ to_fp 2 2) RNE 6.0)))\n(assert (= ((_ to_fp_sat 2 2) RNE #x80) ((_ to_fp 2 2) RNE (- 6.0))))\n(assert (= ((_ to_fp_unsigned_sat 4 4) RNE #xffff) ((_ to_fp 4 4) RNE 448.0)))\n(assert (= ((_ to_fp_sat 5 3) RTZ #x7fffffff) ((_ to_fp 5 3) RNE 57344.0)))\n(assert (= ((_ to_fp_sat 5 11) RNE #x000186a0) ((_ to_fp 5 11) RNE 65504.0)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_FP)\n(declare-const x (_ BitVec 16))\n(assert (= x #x03e8))\n(assert (= ((_ to_fp_sat 4 4) RNE x) ((_ to_fp 4 4) RNE 448.0)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (> x 1.0))\n(assert (< x (+ 1.0 1.0e-400)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 1e-17))\n(assert (= x 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (>= x -2.5e350))\n(assert (< x -2.5e350))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+
+    // 2. Milestone 2: Incremental QF_LRA `push`/`pop`, `check-sat-assuming`, minimal Farkas `get-unsat-core`, & `LiaSolver` incremental API:
+    {
+        const inc_lra_scr =
+            \\(set-logic QF_LRA)
+            \\(set-option :produce-unsat-cores true)
+            \\(declare-const x Real)
+            \\(declare-const y Real)
+            \\(declare-const z Real)
+            \\(declare-const w Real)
+            \\(assert (! (>= x 0.0) :named x_lo))
+            \\(assert (! (<= x 10.0) :named x_hi))
+            \\(assert (! (>= y 0.0) :named y_lo))
+            \\(assert (! (<= y 10.0) :named y_hi))
+            \\(assert (! (= z (+ x (* 2.0 y))) :named z_def))
+            \\(assert (! (>= w 0.0) :named w_lo))
+            \\(assert (! (<= w 100.0) :named w_hi))
+            \\(check-sat)
+            \\(push 1)
+            \\(assert (! (> z 30.0) :named z_over))
+            \\(check-sat)
+            \\(get-unsat-core)
+            \\(pop 1)
+            \\(check-sat-assuming ((> z 30.0) (< w 50.0)))
+            \\(get-unsat-core)
+            \\(check-sat-assuming ((<= z 25.0) (>= w 10.0)))
+            \\
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(allocator, inc_lra_scr);
+        defer allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\nunsat\n("));
+        try testing.expect(std.mem.indexOf(u8, out, "w_lo") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "w_hi") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "(< w 50.0)") == null);
+        try testing.expect(std.mem.endsWith(u8, out, "sat\n"));
+    }
+
+    // `LiaSolver` incremental `push`/`pop`/`solveRationalIncremental`/`propagateRationalBounds`/`extractMinimalFarkasConflict`:
+    {
+        var ls = lia.LiaSolver.init(allocator);
+        defer ls.deinit();
+        try ls.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+        try ls.addLe(&.{.{ .var_id = 0, .coeff = 1 }}, 10);
+        try ls.addGe(&.{.{ .var_id = 1, .coeff = 1 }}, 0);
+        try ls.addLe(&.{.{ .var_id = 1, .coeff = 1 }}, 10);
+
+        var r0 = try ls.solveRationalIncremental();
+        defer r0.deinit(allocator);
+        try testing.expect(r0 == .sat);
+
+        try ls.push();
+        try ls.addGe(&.{ .{ .var_id = 0, .coeff = 1 }, .{ .var_id = 1, .coeff = 1 } }, 25);
+        var r1 = try ls.solveRationalIncremental();
+        defer r1.deinit(allocator);
+        try testing.expect(r1 == .unsat);
+        var iis = (try ls.extractMinimalFarkasConflict()).?;
+        defer iis.deinit(allocator);
+        try testing.expectEqual(@as(usize, 3), iis.entries.len);
+        ls.pop();
+
+        var pr = try ls.propagateRationalBounds(4);
+        defer pr.deinit(allocator);
+        try testing.expect(pr == .ok);
+
+        var r2 = try ls.solveRationalIncremental();
+        defer r2.deinit(allocator);
+        try testing.expect(r2 == .sat);
+    }
+
+    // 3. Milestone 3: Word-level `QF_BV` & `QF_UFBV` Nelson-Oppen EUF-BV equality/disequality sharing under `push`/`pop` & `check-sat-assuming`:
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic QF_BV)\n(declare-const base (_ BitVec 64))\n(declare-const row (_ BitVec 64))\n(declare-const col (_ BitVec 64))\n(assert (distinct (bvadd (bvadd base (bvshl row #x0000000000000006)) (bvshl (bvudiv col #x0000000000000004) #x0000000000000002)) (bvadd (bvand col #xfffffffffffffffc) (bvadd (bvmul row #x0000000000000040) base))))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_UFBV)\n(declare-fun f ((_ BitVec 64)) (_ BitVec 64))\n(declare-const b (_ BitVec 64))\n(declare-const i (_ BitVec 64))\n(declare-const a (_ BitVec 64))\n(assert (= a (bvadd b (bvshl i #x0000000000000003))))\n(push 1)\n(assert (distinct (f a) (f (bvadd (bvmul i #x0000000000000008) b))))\n(check-sat)\n(pop 1)\n(check-sat-assuming ((distinct (f a) (f (bvadd b (bvmul #x0000000000000008 i))))))\n(check-sat-assuming ((= (f a) #x0000000000000007)))\n",
+            .exp = "unsat\nunsat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_UFBV)\n(declare-fun f ((_ BitVec 128)) (_ BitVec 128))\n(declare-const x (_ BitVec 128))\n(declare-const y (_ BitVec 128))\n(declare-const z (_ BitVec 128))\n(assert (= x (bvadd y (_ bv1 128))))\n(push 1)\n(assert (= (bvsub x (_ bv1 128)) z))\n(assert (distinct (f y) (f z)))\n(check-sat)\n(pop 1)\n(push 1)\n(assert (distinct (f y) (f z)))\n(check-sat)\n(pop 1)\n",
+            .exp = "unsat\nsat\n",
+        },
+        .{
+            .scr = "(set-option :bv-word-prop true)\n(set-logic QF_UFBV)\n(declare-sort U 0)\n(declare-fun f ((_ BitVec 1)) U)\n(declare-const a (_ BitVec 1))\n(declare-const b (_ BitVec 1))\n(declare-const c (_ BitVec 1))\n(assert (distinct (f a) (f b)))\n(assert (distinct (f b) (f c)))\n(assert (distinct (f a) (f c)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+    }) |tc| {
+        const out = try smtlib.SmtLibRunner.runToString(allocator, tc.scr);
+        defer allocator.free(out);
+        try testing.expectEqualStrings(tc.exp, out);
+    }
+
+    // 4. Exhaustive `checkAllAllocationFailures` OOM sweep across ALL new v1.9.0 SMT-LIB2 & `LiaSolver` APIs!
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: Allocator) !void {
+            var ls = lia.LiaSolver.init(a);
+            defer ls.deinit();
+            try ls.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 0);
+            try ls.addLe(&.{.{ .var_id = 0, .coeff = 1 }}, 5);
+            try ls.push();
+            defer ls.pop();
+            try ls.addGe(&.{.{ .var_id = 0, .coeff = 1 }}, 9);
+            var r = try ls.solveRationalIncremental();
+            defer r.deinit(a);
+            try testing.expect(r == .unsat);
+            var iis = (try ls.extractMinimalFarkasConflict()).?;
+            defer iis.deinit(a);
+            try testing.expectEqual(@as(usize, 2), iis.entries.len);
+        }
+    }.run, .{});
+
+    for ([_]struct { scr: []const u8, exp: []const u8 }{
+        .{
+            .scr = "(set-logic QF_FP)\n(assert (= ((_ to_fp_sat 2 2) RNE #x7f) ((_ to_fp 2 2) RNE 6.0)))\n(check-sat)\n",
+            .exp = "sat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (= x 1e-17))\n(assert (= x 0.0))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_LRA)\n(declare-const x Real)\n(assert (<= x 5.0))\n(push 1)\n(assert (> x 6.0))\n(check-sat)\n(pop 1)\n(check-sat)\n",
+            .exp = "unsat\nsat\n",
+        },
+        .{
+            .scr = "(set-logic QF_UFBV)\n(declare-fun f ((_ BitVec 4)) (_ BitVec 4))\n(declare-const x (_ BitVec 4))\n(declare-const y (_ BitVec 4))\n(assert (= x (bvadd y #x1)))\n(push 1)\n(assert (distinct (f (bvsub x #x1)) (f y)))\n(check-sat)\n(pop 1)\n",
+            .exp = "unsat\n",
+        },
+        .{
+            .scr = "(set-option :bv-word-prop true)\n(set-logic QF_UFBV)\n(declare-fun f ((_ BitVec 2)) (_ BitVec 2))\n(declare-const x (_ BitVec 2))\n(declare-const y (_ BitVec 2))\n(assert (= x (bvadd y #b01)))\n(assert (distinct (f (bvsub x #b01)) (f y)))\n(check-sat)\n",
+            .exp = "unsat\n",
+        },
+    }) |oom_tc| {
+        try testing.checkAllAllocationFailures(allocator, struct {
+            fn run(alloc: Allocator, scr: []const u8, exp: []const u8) !void {
+                const o = try smtlib.SmtLibRunner.runToString(alloc, scr);
+                defer alloc.free(o);
+                try testing.expectEqualStrings(exp, o);
+            }
+        }.run, .{ oom_tc.scr, oom_tc.exp });
+    }
+}
+
+test "v1.9.0 scoped push/pop declarations, re-declaration, get-model/get-value & OOM" {
+    const allocator = testing.allocator;
+
+    // 1. Exact Repro 1: re-declaring a scoped Real constant in consecutive (push 1)...(pop 1) blocks.
+    {
+        const repro1 =
+            \\(set-logic QF_LRA)
+            \\(declare-const x Real)
+            \\(push 1) (declare-const s Real) (assert (> s 11.0)) (check-sat) (pop 1)
+            \\(push 1) (declare-const s Real) (assert (< s 0.0)) (check-sat) (pop 1)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(allocator, repro1);
+        defer allocator.free(out);
+        try testing.expectEqualStrings("sat\nsat\n", out);
+    }
+
+    // 2. Exact Repro 2: (get-model) after popping a scope that declared a Real constant.
+    {
+        const repro2 =
+            \\(set-logic QF_LRA)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (>= x 0.0))
+            \\(push 1) (declare-const s Real) (assert (= s (+ x 1.0))) (check-sat) (pop 1)
+            \\(check-sat)
+            \\(get-model)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(allocator, repro2);
+        defer allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "sat\nsat\n(model\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "(define-fun x () Real ") != null);
+        // Popped scoped constant `s` must NOT leak into outer `(get-model)`!
+        try testing.expect(std.mem.indexOf(u8, out, "(define-fun s ") == null);
+    }
+
+    // 3. Nested push/pop re-declaration across sorts (Real, Int, Bool, BV 8 -> BV 16, UF, define-fun shadowing)
+    //    plus (get-model) and (get-value) verification.
+    {
+        const nested =
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(assert (= x 2.0))
+            \\(define-fun g () Real (+ x 1.0))
+            \\(push 1)
+            \\  (declare-const s Real)
+            \\  (declare-const b (_ BitVec 8))
+            \\  (declare-const k Int)
+            \\  (declare-const p Bool)
+            \\  (declare-sort U 0)
+            \\  (declare-fun f (U) U)
+            \\  (define-fun g () Real (+ x 5.0))
+            \\  (assert (= s 4.0))
+            \\  (assert (= b #x2a))
+            \\  (assert (= k 9))
+            \\  (assert p)
+            \\  (push 1)
+            \\    (declare-const t Real)
+            \\    (assert (= t (+ s 3.0)))
+            \\    (check-sat)
+            \\    (get-value (x s t g))
+            \\  (pop 1)
+            \\  (check-sat)
+            \\  (get-value (x s g b k p))
+            \\(pop 1)
+            \\(check-sat)
+            \\(get-model)
+            \\(get-value (x g))
+            \\(push 1)
+            \\  (declare-const s Int)
+            \\  (declare-const b (_ BitVec 16))
+            \\  (declare-sort U 0)
+            \\  (declare-fun f (U) U)
+            \\  (declare-const u0 U)
+            \\  (assert (= s (- 7)))
+            \\  (assert (= b #x1234))
+            \\  (assert (= (f u0) u0))
+            \\  (check-sat)
+            \\  (get-value (s b))
+            \\(pop 1)
+            \\(push 1)
+            \\  (declare-const s Real)
+            \\  (assert (= s (- 3.5)))
+            \\  (check-sat)
+            \\  (get-value (s))
+            \\(pop 1)
+        ;
+        const out = try smtlib.SmtLibRunner.runToString(allocator, nested);
+        defer allocator.free(out);
+        // Inner depth 2: x=2, s=4, t=7, shadowed g=7
+        try testing.expect(std.mem.indexOf(u8, out, "((x 2.00000000)\n (s 4.00000000)\n (t 7.00000000)\n (g 7.00000000))") != null);
+        // Inner depth 1 after popping t: x=2, s=4, shadowed g=7, b=42, k=9, p=true
+        try testing.expect(std.mem.indexOf(u8, out, "((x 2.00000000)\n (s 4.00000000)\n (g 7.00000000)\n (b (_ bv42 8))\n (k 9)\n (p true))") != null);
+        // Outer depth 0 after popping scope 1: model has only x, and outer g=3.0 is restored!
+        try testing.expect(std.mem.indexOf(u8, out, "(model\n  (define-fun x () Real 2.00000000)\n)\n((x 2.00000000)\n (g 3.00000000))") != null);
+        // Re-declared s as Int (-7) and b as (_ BitVec 16) (0x1234 = 4660):
+        try testing.expect(std.mem.indexOf(u8, out, "((s (- 7))\n (b (_ bv4660 16)))") != null);
+        // Re-declared s as Real (-3.5):
+        try testing.expect(std.mem.indexOf(u8, out, "((s (- 3.50000000)))") != null);
+    }
+
+    // 4. Referencing a popped scoped symbol must cleanly return UnknownSymbol (never panic!).
+    {
+        const bad_use =
+            \\(set-logic QF_LRA)
+            \\(set-option :produce-models true)
+            \\(declare-const x Real)
+            \\(push 1) (declare-const s Real) (assert (= s 1.0)) (check-sat) (pop 1)
+            \\(check-sat)
+            \\(get-value (s))
+        ;
+        try testing.expectError(error.UnknownSymbol, smtlib.SmtLibRunner.runToString(allocator, bad_use));
+    }
+
+    // 5. Exhaustive OOM check on scoped Real/BV/define-fun push/pop + re-declaration + get-model + get-value.
+    try testing.checkAllAllocationFailures(allocator, struct {
+        fn run(a: Allocator) !void {
+            const scr =
+                \\(set-option :produce-models true)
+                \\(declare-const x Real)
+                \\(assert (= x 1.0))
+                \\(define-fun g () Real (+ x 1.0))
+                \\(push 1)
+                \\(declare-const s Real)
+                \\(declare-const b (_ BitVec 4))
+                \\(define-fun g () Real (+ x 2.0))
+                \\(assert (= s 3.0))
+                \\(assert (= b #x5))
+                \\(check-sat)
+                \\(get-value (s g))
+                \\(pop 1)
+                \\(check-sat)
+                \\(get-model)
+                \\(get-value (x g))
+                \\(push 1)
+                \\(declare-const s Real)
+                \\(declare-const b (_ BitVec 8))
+                \\(assert (= s (- 2.0)))
+                \\(assert (= b #x0a))
+                \\(check-sat)
+                \\(get-value (s b))
+                \\(pop 1)
+            ;
+            const o = try smtlib.SmtLibRunner.runToString(a, scr);
+            defer a.free(o);
+            try testing.expect(std.mem.indexOf(u8, o, "(define-fun s ") == null);
+            try testing.expect(std.mem.indexOf(u8, o, "((x 1.00000000)\n (g 2.00000000))") != null);
+            try testing.expect(std.mem.indexOf(u8, o, "(b (_ bv10 8)))") != null);
+        }
+    }.run, .{});
 }

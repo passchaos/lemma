@@ -149,6 +149,7 @@ pub const DatatypeSolver = struct {
         nullary_terms: []const ?TermId,
     ) Allocator.Error!void {
         std.debug.assert(specs.len == tag_terms.len and specs.len == nullary_terms.len);
+        std.debug.assert(self.datatypes.items[dt_id].ctors.len == 0);
         const ctors = try self.allocator.alloc(CtorInfo, specs.len);
         var built: usize = 0;
         errdefer {

@@ -2203,6 +2203,48 @@ pub const LiaSolver = struct {
         return self.inc_rat.?.checkIncremental();
     }
 
+    /// Overflow-free incremental integer feasibility. Reuses the exact warm basis and
+    /// restores all temporary GMI/split cuts before returning. Core indices refer to
+    /// `ineqs`; with divisibility atoms, appended pairs refer to their auxiliary equations.
+    /// Unlike `solve()`, this API returns arbitrary-precision witnesses/support cores,
+    /// not a legacy i128 `ProofCertificate` (the trusted proof kernel is unchanged).
+    pub fn solveIntegerIncremental(self: *LiaSolver, cfg: rat_simplex.MixedConfig) Allocator.Error!rat_simplex.MixedDetailedResult {
+        try self.syncIncRat();
+        const rs_engine = &self.inc_rat.?;
+        try rs_engine.push();
+        defer rs_engine.pop();
+        rs_engine.ensureVars(self.auxVarBase());
+        for (self.divs.items) |d| {
+            const qv = rs_engine.addVar();
+            const terms = try self.allocator.alloc(rat_simplex.Term, d.terms.len + 1);
+            var built: usize = 0;
+            defer {
+                for (terms[0..built]) |*t| t.deinit();
+                self.allocator.free(terms);
+            }
+            for (d.terms, 0..) |t, i| {
+                terms[i] = .{ .var_id = t.var_id, .coeff = try rat_simplex.BigRat.fromInt(self.allocator, t.coeff) };
+                built = i + 1;
+            }
+            var divisor = try rat_simplex.BigInt.fromInt(self.allocator, d.divisor);
+            defer divisor.deinit();
+            terms[built] = .{
+                .var_id = qv,
+                .coeff = .{ .num = try divisor.neg(self.allocator), .den = rat_simplex.BigInt.one },
+            };
+            built += 1;
+            var constant = try rat_simplex.BigInt.fromInt(self.allocator, d.constant);
+            defer constant.deinit();
+            var rhs: rat_simplex.BigRat = .{ .num = try constant.neg(self.allocator), .den = rat_simplex.BigInt.one };
+            defer rhs.deinit();
+            try rs_engine.addEq(terms, &rhs);
+        }
+        const is_int = try self.allocator.alloc(bool, rs_engine.num_vars);
+        defer self.allocator.free(is_int);
+        @memset(is_int, true);
+        return rs_engine.solveMixedIntegerIncremental(is_int, cfg);
+    }
+
     /// Exact-rational bound-tightening theory propagation over `self.ineqs`.
     pub fn propagateRationalBounds(self: *LiaSolver, max_rounds: u32) Allocator.Error!rat_simplex.PropagateResult {
         try self.syncIncRat();

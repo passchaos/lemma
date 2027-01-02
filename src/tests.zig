@@ -4246,7 +4246,7 @@ test "qf_abv: ((as const (Array ...)) val) constant arrays & 64-bit pointer-offs
 test "solver api: pure Zig Solver roundtrip, LMPRF005/TEXT/Alethe proof verification & reset" {
     const gpa = testing.allocator;
 
-    try testing.expectEqualStrings("1.9.0", root.version);
+    try testing.expectEqualStrings("1.10.0", root.version);
 
     var solver = try root.Solver.initWithProofLog(gpa);
     defer solver.deinit();
@@ -4702,7 +4702,7 @@ test "v1.0 cli: lemma 1.0.0 --version, QF_FP + ProofChecker roundtrip & 4D QF_NR
         defer gpa.free(rv.stdout);
         defer gpa.free(rv.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, rv.term);
-        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.9.0"));
+        try testing.expect(std.mem.startsWith(u8, rv.stdout, "lemma 1.10.0"));
     }
 
     // 2. End-to-end CLI `QF_FP` (`Float16` `x + (-0.0) == x`) `--emit-proof` + `--check-proof` roundtrip:
@@ -5633,7 +5633,7 @@ test "v1.2 cli: lemma 1.2.0 --version, :bv-word-prop TMA swizzle & quantified ar
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_2_cli_smoke.smt2";
@@ -6032,7 +6032,7 @@ test "v1.3 cli: lemma 1.3.0 --version, minimized unsat-core + Alethe proof check
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_3_cli_core.smt2";
@@ -6433,7 +6433,7 @@ test "v1.4 cli: lemma 1.4.0 --version, incremental push/pop/check-sat-assuming/g
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_4_cli_inc.smt2";
@@ -6748,7 +6748,7 @@ test "v1.5 cli & solver_api: lemma 1.7.0 --version, SMT-LIB2 FP4/QF_ABV/LIA-QE +
     defer gpa.free(r_ver.stdout);
     defer gpa.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     try ensureTestScratchDir();
     const smt_path = ".zig-cache/v1_5_cli_qe.smt2";
@@ -7139,7 +7139,7 @@ test "v1.6 cli & solver_api: lemma 1.7.0 --version, CLI HORN & QF_NRA_TRANS, and
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     try ensureTestScratchDir();
     const horn_path = ".zig-cache/v1_6_cli_horn.smt2";
@@ -7686,7 +7686,7 @@ test "v1.7 cli: lemma 1.7.0 --version, --portfolio=4 QF_BV HORN & OMT_TRANS CLI 
     defer alloc.free(r_ver.stdout);
     defer alloc.free(r_ver.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+    try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
     // 1. CLI `--portfolio=4` on word-level `QF_BV` wraparound + `(bvxor ... #b1)` parity `HORN` (`SAFE` -> `unsat`)!
     try ensureTestScratchDir();
@@ -10348,7 +10348,7 @@ test "v1.8.0: Exact RationalSimplex (QF_LRA/QF_RDL/QF_LIRA), AlgebraicReal Sturm
         defer allocator.free(r_ver.stdout);
         defer allocator.free(r_ver.stderr);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r_ver.term);
-        try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.9.0"));
+        try testing.expect(std.mem.startsWith(u8, r_ver.stdout, "lemma 1.10.0"));
 
         const cli_cases = [_]struct { path: []const u8, body: []const u8, exp: []const u8 }{
             .{

@@ -226,7 +226,19 @@ pub const MaxSmtOptimizer = struct {
         }
     }
 
+    /// All selectors, relaxations and hardening are local to this call. Keep
+    /// the exact winning witness available through SmtSolver's model getters.
     pub fn solve(self: *MaxSmtOptimizer) Error!MaxSmtResult {
+        const depth = self.smt.sat.scope_lits.items.len;
+        try self.smt.push();
+        errdefer if (self.smt.sat.scope_lits.items.len > depth) self.smt.pop() catch {};
+        var result = try self.solveInScope();
+        errdefer result.deinit(self.allocator);
+        if (result == .optimal) try self.smt.popPreservingModel() else try self.smt.pop();
+        return result;
+    }
+
+    fn solveInScope(self: *MaxSmtOptimizer) Error!MaxSmtResult {
         var sat_calls: u32 = 0;
         var cores_found: u32 = 0;
 
@@ -304,8 +316,11 @@ pub const MaxSmtOptimizer = struct {
 
         while (true) {
             // Strict RC2 Hardening: any active soft literal with `lower_bound + a.weight > best_ub`
-            // MUST hold in every optimal model (`cost <= best_ub`), so assert permanently at level 0!
-            if (self.enable_hardening and lower_bound <= best_ub) {
+            // MUST hold in every optimal model (`cost <= best_ub`); assert only
+            // inside solve()'s temporary scope, never in the caller's scope.
+            // A saturated upper bound is not an exact finite sum: subtracting
+            // lower_bound from it cannot justify hardening another soft literal.
+            if (self.enable_hardening and best_ub != std.math.maxInt(u64) and lower_bound <= best_ub) {
                 const slack = best_ub - lower_bound;
                 var hi_idx: usize = 0;
                 while (hi_idx < active.items.len) {
@@ -343,7 +358,7 @@ pub const MaxSmtOptimizer = struct {
                         for (self.softs.items, 0..) |sc, i| {
                             const ok = self.smt.getBoolValue(sc.lit);
                             sat_flags[i] = ok;
-                            if (!ok) verified_cost += sc.weight;
+                            if (!ok) verified_cost +|= sc.weight;
                         }
                         return .{ .optimal = .{
                             .cost = @min(lower_bound, verified_cost),
@@ -393,7 +408,7 @@ pub const MaxSmtOptimizer = struct {
                     }
 
                     if (core_indices.items.len == 0) return .unsat;
-                    lower_bound += min_w;
+                    lower_bound +|= min_w;
 
                     neg_core_lits.clearRetainingCapacity();
                     for (core_indices.items) |idx| {
@@ -457,7 +472,7 @@ pub const MaxSmtOptimizer = struct {
                                 if (ex_r == .unsat) {
                                     // Even `at most cur_k violations` is impossible -> at least `cur_k + 1`!
                                     try self.smt.assertLit(tot_nodes.items[root_id].outputs.items[cur_k]);
-                                    lower_bound += min_w;
+                                    lower_bound +|= min_w;
                                     cur_k += 1;
                                 } else {
                                     if (ex_r == .sat) {
@@ -488,6 +503,42 @@ pub const MaxSmtOptimizer = struct {
     /// Baseline linear cost-decrement search (`sum(w_i * (1 - s_i)) <= best - 1` until UNSAT),
     /// retained for head-to-head benchmarking and differential verification against `RC2`!
     pub fn solveLinearSearch(self: *MaxSmtOptimizer) Error!MaxSmtResult {
+        const depth = self.smt.sat.scope_lits.items.len;
+        try self.smt.push();
+        errdefer if (self.smt.sat.scope_lits.items.len > depth) self.smt.pop() catch {};
+        var result = try self.solveLinearSearchInScope();
+        errdefer result.deinit(self.allocator);
+        if (result == .optimal) try self.smt.popPreservingModel() else try self.smt.pop();
+        return result;
+    }
+
+    /// Fixes a proven penalty upper bound in the caller's CURRENT scope. Used
+    /// to keep MaxSMT primary when subsequent lexicographic objectives run.
+    pub fn constrainPenaltyAtMost(self: *MaxSmtOptimizer, cost: u64) Error!void {
+        // The public penalty is saturating; every feasible model is <= this cap.
+        if (cost == std.math.maxInt(u64)) return;
+        const terms = try self.makePenaltyTerms();
+        defer self.allocator.free(terms);
+        try self.smt.assertLit(try self.smt.mkLiaLe(terms, @intCast(cost)));
+    }
+
+    fn makePenaltyTerms(self: *MaxSmtOptimizer) Error![]lia_mod.Term {
+        const terms = try self.allocator.alloc(lia_mod.Term, self.softs.items.len);
+        errdefer self.allocator.free(terms);
+        for (self.softs.items, 0..) |sc, i| {
+            const pv = try self.smt.newIntVar();
+            try self.smt.assertLit(try self.smt.mkLiaGe(&.{.{ .var_id = pv, .coeff = 1 }}, 0));
+            try self.smt.assertLit(try self.smt.mkLiaLe(&.{.{ .var_id = pv, .coeff = 1 }}, 1));
+            const p_ge1 = try self.smt.mkLiaGe(&.{.{ .var_id = pv, .coeff = 1 }}, 1);
+            const p_le0 = try self.smt.mkLiaLe(&.{.{ .var_id = pv, .coeff = 1 }}, 0);
+            try self.smt.assertClause(&.{ sc.lit, p_ge1 });
+            try self.smt.assertClause(&.{ sat.neg(sc.lit), p_le0 });
+            terms[i] = .{ .var_id = pv, .coeff = @intCast(sc.weight) };
+        }
+        return terms;
+    }
+
+    fn solveLinearSearchInScope(self: *MaxSmtOptimizer) Error!MaxSmtResult {
         var sat_calls: u32 = 1;
         const init_res = try self.smt.checkSat();
         switch (init_res) {
@@ -513,18 +564,8 @@ pub const MaxSmtOptimizer = struct {
         }
 
         // Introduce 0-1 integer penalty indicators `p_i = (sc.lit ? 0 : 1)` and step down 1 unit per call!
-        var pen_terms = try self.allocator.alloc(lia_mod.Term, self.softs.items.len);
+        const pen_terms = try self.makePenaltyTerms();
         defer self.allocator.free(pen_terms);
-        for (self.softs.items, 0..) |sc, i| {
-            const pv = try self.smt.newIntVar();
-            try self.smt.assertLit(try self.smt.mkLiaGe(&.{.{ .var_id = pv, .coeff = 1 }}, 0));
-            try self.smt.assertLit(try self.smt.mkLiaLe(&.{.{ .var_id = pv, .coeff = 1 }}, 1));
-            const p_ge1 = try self.smt.mkLiaGe(&.{.{ .var_id = pv, .coeff = 1 }}, 1);
-            const p_le0 = try self.smt.mkLiaLe(&.{.{ .var_id = pv, .coeff = 1 }}, 0);
-            try self.smt.assertClause(&.{ sc.lit, p_ge1 });
-            try self.smt.assertClause(&.{ sat.neg(sc.lit), p_le0 });
-            pen_terms[i] = .{ .var_id = pv, .coeff = @intCast(sc.weight) };
-        }
 
         while (best_cost > 0) {
             const target: i128 = @as(i128, best_cost) - 1;
@@ -532,7 +573,10 @@ pub const MaxSmtOptimizer = struct {
             sat_calls += 1;
             const r = try self.smt.checkSatWithAssumptions(&.{bound_lit});
             switch (r) {
-                .unknown => return .unknown,
+                .unknown => {
+                    self.allocator.free(sat_flags);
+                    return .unknown;
+                },
                 .unsat => break,
                 .sat => {
                     const got = self.computeModelPenalty();
@@ -541,6 +585,22 @@ pub const MaxSmtOptimizer = struct {
                 },
             }
         }
+        // The last unsuccessful improving probe erased the winning SAT trail.
+        // Re-establish its exact optimum before the outer wrapper retains it.
+        sat_calls += 1;
+        // A capped penalty imposes no exact-sum upper bound. Re-solve the
+        // feasible hard problem in that case instead of excluding its witness.
+        const restored = if (best_cost == std.math.maxInt(u64))
+            try self.smt.checkSat()
+        else blk: {
+            const best_bound = try self.smt.mkLiaLe(pen_terms, @intCast(best_cost));
+            break :blk try self.smt.checkSatWithAssumptions(&.{best_bound});
+        };
+        if (restored != .sat) {
+            self.allocator.free(sat_flags);
+            return .unknown;
+        }
+        for (self.softs.items, 0..) |sc, i| sat_flags[i] = self.smt.getBoolValue(sc.lit);
         return .{ .optimal = .{
             .cost = best_cost,
             .satisfied = sat_flags,
@@ -678,7 +738,9 @@ pub const OmtOptimizer = struct {
             const actual = expr.checkedMul(norm_const, sign) orelse return error.Overflow;
             return .{ .optimal = actual };
         }
-        if (self.smt.sat.scope_lits.items.len > 0) return null;
+        // Only unconditional root bounds are used below. Temporary/user
+        // scopes may hide useful bounds (then use the fallback), but cannot
+        // justify deriving bounds from a speculative satisfying assignment.
 
         // Merge duplicate variable IDs in `norm_terms` first!
         var merged_map: std.AutoHashMapUnmanaged(u32, i128) = .empty;
@@ -763,6 +825,17 @@ pub const OmtOptimizer = struct {
             total_soft_lits += @intCast(span);
         }
 
+        // Integer OMT is not a capped-u64 objective. Do not use saturating
+        // MaxSMT when its decomposition could lose exact objective ordering.
+        var total_weight: u128 = 0;
+        for (plans.items) |plan| {
+            total_weight +|= switch (plan) {
+                .ite_bool => |p| @as(u128, p.weight),
+                .bounded_int => |p| @as(u128, p.weight) * @as(u128, @intCast(p.hi - p.lo)),
+            };
+        }
+        if (total_weight > std.math.maxInt(u64)) return null;
+
         // Materialize RC2 soft clauses + unary order clauses (`s_q => s_{q+1}`)!
         var rc2 = MaxSmtOptimizer.init(self.allocator, self.smt);
         defer rc2.deinit();
@@ -839,6 +912,15 @@ pub const OmtOptimizer = struct {
     /// Baseline Phase 4 linear model-improving search (`obj <= current_best - 1` until UNSAT),
     /// retained for direct head-to-head benchmarking against Core-Guided `RC2` OMT!
     pub fn optimizeOneLinearSearch(self: *OmtOptimizer, obj: LinearObjective) Error!ObjectiveOutcome {
+        const depth = self.smt.sat.scope_lits.items.len;
+        try self.smt.push();
+        errdefer if (self.smt.sat.scope_lits.items.len > depth) self.smt.pop() catch {};
+        const result = try self.optimizeOneLinearSearchInScope(obj);
+        if (result == .optimal or result == .unbounded) try self.smt.popPreservingModel() else try self.smt.pop();
+        return result;
+    }
+
+    fn optimizeOneLinearSearchInScope(self: *OmtOptimizer, obj: LinearObjective) Error!ObjectiveOutcome {
         const init_res = try self.smt.checkSat();
         switch (init_res) {
             .unsat => return .unsat,
@@ -884,6 +966,21 @@ pub const OmtOptimizer = struct {
     /// Uses Core-Guided `RC2` when variables are Boolean-ITE or bounded-domain integers, falling
     /// back to exponential probing + binary search on unbounded / wide-domain objectives.
     pub fn optimizeOne(self: *OmtOptimizer, obj: LinearObjective) Error!ObjectiveOutcome {
+        const depth = self.smt.sat.scope_lits.items.len;
+        try self.smt.push();
+        errdefer if (self.smt.sat.scope_lits.items.len > depth) self.smt.pop() catch {};
+        const result = try self.optimizeOneInScope(obj);
+        if (result == .optimal or result == .unbounded) try self.smt.popPreservingModel() else try self.smt.pop();
+        return result;
+    }
+
+    fn optimizeOneInScope(self: *OmtOptimizer, obj: LinearObjective) Error!ObjectiveOutcome {
+        // Even a constant objective must respect all active hard assumptions.
+        switch (try self.smt.checkSat()) {
+            .unsat => return .unsat,
+            .unknown => return .unknown,
+            .sat => {},
+        }
         const sign: i128 = if (obj.direction == .minimize) 1 else -1;
         const norm_terms = try self.allocator.alloc(lia_mod.Term, obj.terms.len);
         defer self.allocator.free(norm_terms);
@@ -964,8 +1061,20 @@ pub const OmtOptimizer = struct {
     }
 
     /// Solves all registered objectives in lexicographic order, fixing each optimal value
-    /// permanently before optimizing the next objective.
+    /// within this call's temporary scope before optimizing the next objective.
     pub fn solveLexicographic(self: *OmtOptimizer) Error![]ObjectiveOutcome {
+        const depth = self.smt.sat.scope_lits.items.len;
+        try self.smt.push();
+        errdefer if (self.smt.sat.scope_lits.items.len > depth) self.smt.pop() catch {};
+        const outcomes = try self.solveLexicographicInScope();
+        errdefer self.allocator.free(outcomes);
+        const has_model = outcomes.len > 0 and
+            (outcomes[outcomes.len - 1] == .optimal or outcomes[outcomes.len - 1] == .unbounded);
+        if (has_model) try self.smt.popPreservingModel() else try self.smt.pop();
+        return outcomes;
+    }
+
+    fn solveLexicographicInScope(self: *OmtOptimizer) Error![]ObjectiveOutcome {
         const outcomes = try self.allocator.alloc(ObjectiveOutcome, self.objectives.items.len);
         errdefer self.allocator.free(outcomes);
         for (self.objectives.items, 0..) |obj, idx| {

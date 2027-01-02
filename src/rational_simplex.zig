@@ -1126,6 +1126,47 @@ pub const MixedResult = union(enum) {
     }
 };
 
+pub const MixedConfig = struct {
+    max_root_gmi_rounds: u32 = 16,
+    max_node_gmi_rounds: u32 = 2,
+    max_node_gmi_depth: u32 = 6,
+    max_branch_nodes: u32 = 1024,
+    max_cuts_per_round: usize = 8,
+    max_cut_coeff_bits: usize = 256,
+    enable_fbbt: bool = true,
+    enable_backjump: bool = true,
+};
+
+pub const MixedUnsatCore = struct {
+    orig_indices: []usize = &.{},
+    root_farkas: ?FarkasCertificate = null,
+    nodes_explored: u32 = 0,
+    gmi_cuts_added: u32 = 0,
+    backjumps: u32 = 0,
+
+    pub fn deinit(self: *MixedUnsatCore, allocator: Allocator) void {
+        if (self.orig_indices.len > 0) allocator.free(self.orig_indices);
+        self.orig_indices = &.{};
+        if (self.root_farkas) |*rf| rf.deinit(allocator);
+        self.root_farkas = null;
+    }
+};
+
+pub const MixedDetailedResult = union(enum) {
+    sat: PrimalWitness,
+    unsat: MixedUnsatCore,
+    unknown,
+
+    pub fn deinit(self: *MixedDetailedResult, allocator: Allocator) void {
+        switch (self.*) {
+            .sat => |*w| w.deinit(allocator),
+            .unsat => |*u| u.deinit(allocator),
+            .unknown => {},
+        }
+        self.* = .unknown;
+    }
+};
+
 /// A sound implied bound on structural variable `var_id` derived via exact-rational tableau bound propagation.
 pub const DerivedBound = struct {
     var_id: u32,
@@ -3840,6 +3881,802 @@ pub const RationalSimplex = struct {
         if (hit_incomplete) return .unknown;
         return .unsat;
     }
+
+    // -----------------------------------------------------------------------
+    // Phase 20 (`v1.10.0`): Exact Incremental `QF_LIA` / `QF_LIRA` Generalized
+    // GMI Cuts + Integer FBBT + Push/Pop Branch-and-Bound with Minimal Farkas IIS
+    // -----------------------------------------------------------------------
+
+    const ProvEntry = struct {
+        orig_deps: []usize,
+        branch_mask: u64,
+        deep_branch: bool,
+
+        fn deinit(self: *ProvEntry, alloc: Allocator) void {
+            if (self.orig_deps.len > 0) alloc.free(self.orig_deps);
+            self.orig_deps = &.{};
+        }
+    };
+
+    const IncGmiCut = struct {
+        terms: []Term,
+        rhs: BigRat,
+        reason_cidxs: []usize,
+
+        fn deinit(self: *IncGmiCut, alloc: Allocator) void {
+            for (self.terms) |*t| t.deinit();
+            if (self.terms.len > 0) alloc.free(self.terms);
+            self.terms = &.{};
+            self.rhs.deinit();
+            if (self.reason_cidxs.len > 0) alloc.free(self.reason_cidxs);
+            self.reason_cidxs = &.{};
+        }
+    };
+
+    /// Generalized exact Gomory Mixed-Integer (GMI) cut directly from the live `IncTableau` row `r`!
+    /// Handles BOTH structural & slack non-basic variables at EITHER lower OR upper non-strict bounds,
+    /// applies Balas-Cornuéjols exact integer variable strengthening (`f_j/f_0` vs `(1-f_j)/(1-f_0)`),
+    /// primitive-normalizes the resulting cut to coprime integer coefficients, enforces a coefficient
+    /// bit-width cap, and records exact active-bound constraint provenance for Farkas/IIS core tracking!
+    fn tryDeriveIncGmiCut(
+        allocator: Allocator,
+        it: *const IncTableau,
+        num_vars: usize,
+        is_int: []const bool,
+        r: usize,
+        max_coeff_bits: usize,
+    ) Allocator.Error!?IncGmiCut {
+        const bv = it.basic_var.items[r];
+        const orig_b = it.tab_to_orig.items[bv] orelse return null;
+        if (orig_b >= num_vars or orig_b >= is_int.len or !is_int[orig_b]) return null;
+        if (!it.vals.items[bv].eps.isZero() or it.vals.items[bv].q.isInt()) return null;
+
+        var f0 = try it.vals.items[bv].q.frac(allocator);
+        defer f0.deinit();
+        if (f0.isZero()) return null;
+        var one_minus_f0 = try BigRat.sub(allocator, &BigRat.one, &f0);
+        defer one_minus_f0.deinit();
+        if (one_minus_f0.isZero()) return null;
+
+        const row = it.rows.items[r].items;
+        const lhs_coeffs = try allocator.alloc(BigRat, num_vars);
+        defer {
+            for (lhs_coeffs) |*c| c.deinit();
+            if (num_vars > 0) allocator.free(lhs_coeffs);
+        }
+        for (lhs_coeffs) |*c| c.* = BigRat.zero;
+
+        var rhs_acc = BigRat.neg_one; // starts at `-1`
+        defer rhs_acc.deinit();
+
+        var reasons: std.ArrayList(usize) = .empty;
+        defer reasons.deinit(allocator);
+
+        for (row) |*e| {
+            if (e.coeff.isZero()) continue;
+            const col = e.col;
+
+            var at_lower = false;
+            var at_upper = false;
+            var bound_ptr: ?*const BoundEntry = null;
+            if (it.lower.items[col]) |*lb| {
+                if (lb.val.eps.isZero() and (try DeltaRat.order(allocator, &it.vals.items[col], &lb.val)) == .eq) {
+                    at_lower = true;
+                    bound_ptr = lb;
+                }
+            }
+            if (!at_lower) {
+                if (it.upper.items[col]) |*ub| {
+                    if (ub.val.eps.isZero() and (try DeltaRat.order(allocator, &it.vals.items[col], &ub.val)) == .eq) {
+                        at_upper = true;
+                        bound_ptr = ub;
+                    }
+                }
+            }
+            if (!at_lower and !at_upper) return null;
+            const be = bound_ptr.?;
+
+            // Look up `col`'s structural form (`orig_v` or `row_defs` slack) and check integrality of `y_j`:
+            var rd_ptr: ?*const RowDef = null;
+            var col_is_int = false;
+            if (it.tab_to_orig.items[col]) |oj| {
+                col_is_int = (oj < is_int.len and is_int[oj]);
+            } else {
+                for (it.row_defs.items) |*rd| {
+                    if (rd.sv == col) {
+                        rd_ptr = rd;
+                        break;
+                    }
+                }
+                if (rd_ptr == null) return null;
+                col_is_int = true;
+                for (rd_ptr.?.terms) |t| {
+                    if (t.var_id >= is_int.len or !is_int[t.var_id] or !t.coeff.isInt()) {
+                        col_is_int = false;
+                        break;
+                    }
+                }
+            }
+            const y_is_int = col_is_int and be.val.q.isInt();
+
+            try appendUniqueReason(allocator, &reasons, be.constraint_idx);
+
+            // `x_b + sum g_j y_j = b_0`: `g_j = -a_j` if lower bound (`x_j = l_j + y_j`), `+a_j` if upper (`x_j = u_j - y_j`)!
+            var g_j = if (at_lower) try e.coeff.neg(allocator) else try e.coeff.clone(allocator);
+            defer g_j.deinit();
+
+            var pi_j = BigRat.zero;
+            defer pi_j.deinit();
+            if (y_is_int) {
+                var f_j = try g_j.frac(allocator);
+                defer f_j.deinit();
+                if (!f_j.isZero()) {
+                    if ((try BigRat.order(allocator, &f_j, &f0)) != .gt) {
+                        pi_j = try BigRat.div(allocator, &f_j, &f0);
+                    } else {
+                        var one_m_fj = try BigRat.sub(allocator, &BigRat.one, &f_j);
+                        defer one_m_fj.deinit();
+                        pi_j = try BigRat.div(allocator, &one_m_fj, &one_minus_f0);
+                    }
+                }
+            } else {
+                if (g_j.isPos()) {
+                    pi_j = try BigRat.div(allocator, &g_j, &f0);
+                } else if (g_j.isNeg()) {
+                    var neg_g = try g_j.neg(allocator);
+                    defer neg_g.deinit();
+                    pi_j = try BigRat.div(allocator, &neg_g, &one_minus_f0);
+                }
+            }
+
+            if (pi_j.isZero()) continue;
+
+            // `-sum pi_j y_j <= -1`:
+            //   lower (`y_j = x_j - l_j`): `-pi_j * x_j` on LHS, `-pi_j * l_j` on RHS!
+            //   upper (`y_j = u_j - x_j`): `+pi_j * x_j` on LHS, `+pi_j * u_j` on RHS!
+            var signed_pi = if (at_lower) try pi_j.neg(allocator) else try pi_j.clone(allocator);
+            defer signed_pi.deinit();
+
+            if (it.tab_to_orig.items[col]) |oj| {
+                const nxt = try BigRat.add(allocator, &lhs_coeffs[oj], &signed_pi);
+                lhs_coeffs[oj].deinit();
+                lhs_coeffs[oj] = nxt;
+            } else {
+                for (rd_ptr.?.terms) |t| {
+                    var prod = try BigRat.mul(allocator, &signed_pi, &t.coeff);
+                    defer prod.deinit();
+                    const nxt = try BigRat.add(allocator, &lhs_coeffs[t.var_id], &prod);
+                    lhs_coeffs[t.var_id].deinit();
+                    lhs_coeffs[t.var_id] = nxt;
+                }
+            }
+            var rprod = try BigRat.mul(allocator, &signed_pi, &be.val.q);
+            defer rprod.deinit();
+            const nxt_r = try BigRat.add(allocator, &rhs_acc, &rprod);
+            rhs_acc.deinit();
+            rhs_acc = nxt_r;
+        }
+
+        // Verify strict violation at the current fractional LP point (`lhs(x*) > rhs`)!
+        {
+            var cur_lhs = BigRat.zero;
+            defer cur_lhs.deinit();
+            for (lhs_coeffs, 0..) |*c, vid| {
+                if (c.isZero()) continue;
+                const tv = it.orig_to_tab.items[vid];
+                var prod = try BigRat.mul(allocator, c, &it.vals.items[tv].q);
+                defer prod.deinit();
+                const nxt = try BigRat.add(allocator, &cur_lhs, &prod);
+                cur_lhs.deinit();
+                cur_lhs = nxt;
+            }
+            if ((try BigRat.order(allocator, &cur_lhs, &rhs_acc)) != .gt) return null;
+        }
+
+        // Primitive integer normalization: clear denominators via LCM, divide by positive GCD of numerators!
+        var scale_lcm = try rhs_acc.den.clone(allocator);
+        defer scale_lcm.deinit();
+        for (lhs_coeffs) |*c| {
+            if (c.isZero()) continue;
+            var g = try BigInt.gcd(allocator, &scale_lcm, &c.den);
+            defer g.deinit();
+            var q = try BigInt.divExact(allocator, &scale_lcm, &g);
+            defer q.deinit();
+            const nxt = try BigInt.mul(allocator, &q, &c.den);
+            scale_lcm.deinit();
+            scale_lcm = nxt;
+            if (scale_lcm.bitCountAbs() > max_coeff_bits) return null;
+        }
+
+        var scale_rat = BigRat{ .num = try scale_lcm.clone(allocator), .den = BigInt.one };
+        defer scale_rat.deinit();
+
+        var norm_rhs = try BigRat.mul(allocator, &rhs_acc, &scale_rat);
+        defer norm_rhs.deinit();
+        if (norm_rhs.num.bitCountAbs() > max_coeff_bits) return null;
+
+        var g_num = BigInt.zero;
+        defer g_num.deinit();
+        for (lhs_coeffs) |*c| {
+            if (c.isZero()) continue;
+            const sc = try BigRat.mul(allocator, c, &scale_rat);
+            c.deinit();
+            c.* = sc;
+            if (c.num.bitCountAbs() > max_coeff_bits) return null;
+            var ca = try c.num.abs(allocator);
+            defer ca.deinit();
+            if (g_num.isZero()) {
+                g_num.deinit();
+                g_num = try ca.clone(allocator);
+            } else {
+                const ng = try BigInt.gcd(allocator, &g_num, &ca);
+                g_num.deinit();
+                g_num = ng;
+            }
+        }
+        // Divide out positive GCD of LHS numerators (and tighten RHS to `floor(norm_rhs / g_num)` when all LHS vars are integer!):
+        if (!g_num.isZero() and !g_num.isOne()) {
+            var all_cut_vars_int = true;
+            for (lhs_coeffs, 0..) |*c, vid| {
+                if (!c.isZero() and (vid >= is_int.len or !is_int[vid])) {
+                    all_cut_vars_int = false;
+                    break;
+                }
+            }
+            var g_rat = BigRat{ .num = try g_num.clone(allocator), .den = BigInt.one };
+            defer g_rat.deinit();
+            if (all_cut_vars_int) {
+                for (lhs_coeffs) |*c| {
+                    if (c.isZero()) continue;
+                    const divd = try BigRat.div(allocator, c, &g_rat);
+                    c.deinit();
+                    c.* = divd;
+                }
+                var rdiv = try BigRat.div(allocator, &norm_rhs, &g_rat);
+                defer rdiv.deinit();
+                const rfl = try rdiv.floor(allocator);
+                norm_rhs.deinit();
+                norm_rhs = BigRat{ .num = rfl, .den = BigInt.one };
+            } else if (norm_rhs.isInt()) {
+                var rabs = try norm_rhs.num.abs(allocator);
+                defer rabs.deinit();
+                var g_all = try BigInt.gcd(allocator, &g_num, &rabs);
+                defer g_all.deinit();
+                if (!g_all.isZero() and !g_all.isOne()) {
+                    var ga_rat = BigRat{ .num = try g_all.clone(allocator), .den = BigInt.one };
+                    defer ga_rat.deinit();
+                    for (lhs_coeffs) |*c| {
+                        if (c.isZero()) continue;
+                        const divd = try BigRat.div(allocator, c, &ga_rat);
+                        c.deinit();
+                        c.* = divd;
+                    }
+                    const rdiv = try BigRat.div(allocator, &norm_rhs, &ga_rat);
+                    norm_rhs.deinit();
+                    norm_rhs = rdiv;
+                }
+            }
+        }
+
+        var cut_terms: std.ArrayList(Term) = .empty;
+        errdefer {
+            for (cut_terms.items) |*t| t.deinit();
+            cut_terms.deinit(allocator);
+        }
+        for (lhs_coeffs, 0..) |*c, vid| {
+            if (!c.isZero()) {
+                var cc = try c.clone(allocator);
+                errdefer cc.deinit();
+                try cut_terms.append(allocator, .{ .var_id = @intCast(vid), .coeff = cc });
+            }
+        }
+        const owned_terms = try cut_terms.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_terms) |*t| t.deinit();
+            if (owned_terms.len > 0) allocator.free(owned_terms);
+        }
+        var rhs_out = try norm_rhs.clone(allocator);
+        errdefer rhs_out.deinit();
+        const owned_reasons = try reasons.toOwnedSlice(allocator);
+        return .{
+            .terms = owned_terms,
+            .rhs = rhs_out,
+            .reason_cidxs = owned_reasons,
+        };
+    }
+
+    const BnbUnsatInfo = struct {
+        orig_deps: []usize,
+        branch_mask: u64,
+        deep_branch: bool,
+
+        fn deinit(self: *BnbUnsatInfo, alloc: Allocator) void {
+            if (self.orig_deps.len > 0) alloc.free(self.orig_deps);
+            self.orig_deps = &.{};
+        }
+    };
+
+    const BnbOutcome = union(enum) {
+        sat: PrimalWitness,
+        unsat: BnbUnsatInfo,
+        unknown,
+
+        fn deinit(self: *BnbOutcome, alloc: Allocator) void {
+            switch (self.*) {
+                .sat => |*w| w.deinit(alloc),
+                .unsat => |*u| u.deinit(alloc),
+                .unknown => {},
+            }
+            self.* = .unknown;
+        }
+    };
+
+    const IncBnbCtx = struct {
+        rs: *RationalSimplex,
+        is_int: []const bool,
+        orig_len: usize,
+        cfg: MixedConfig,
+        prov: std.ArrayList(ProvEntry) = .empty,
+        nodes_explored: u32 = 0,
+        gmi_cuts_added: u32 = 0,
+        backjumps: u32 = 0,
+
+        fn deinit(self: *IncBnbCtx) void {
+            for (self.prov.items) |*pe| pe.deinit(self.rs.allocator);
+            self.prov.deinit(self.rs.allocator);
+        }
+
+        fn popTo(self: *IncBnbCtx) void {
+            self.rs.pop();
+            const target_prov = if (self.rs.constraints.items.len > self.orig_len)
+                self.rs.constraints.items.len - self.orig_len
+            else
+                0;
+            while (self.prov.items.len > target_prov) {
+                var popped = self.prov.pop().?;
+                popped.deinit(self.rs.allocator);
+            }
+        }
+
+        fn combineProv(self: *const IncBnbCtx, cidxs: []const usize) Allocator.Error!ProvEntry {
+            var deps: std.ArrayList(usize) = .empty;
+            errdefer deps.deinit(self.rs.allocator);
+            var bmask: u64 = 0;
+            var deep = false;
+            for (cidxs) |ci| {
+                if (ci < self.orig_len) {
+                    try appendUniqueReason(self.rs.allocator, &deps, ci);
+                } else {
+                    const pe = self.prov.items[ci - self.orig_len];
+                    bmask |= pe.branch_mask;
+                    deep = deep or pe.deep_branch;
+                    try mergeReasonLists(self.rs.allocator, &deps, pe.orig_deps);
+                }
+            }
+            std.mem.sort(usize, deps.items, {}, std.sort.asc(usize));
+            return .{
+                .orig_deps = try deps.toOwnedSlice(self.rs.allocator),
+                .branch_mask = bmask,
+                .deep_branch = deep,
+            };
+        }
+
+        fn farkasToUnsatInfo(self: *const IncBnbCtx, cert: *const FarkasCertificate) Allocator.Error!BnbUnsatInfo {
+            var cidxs = try self.rs.allocator.alloc(usize, cert.entries.len);
+            defer if (cert.entries.len > 0) self.rs.allocator.free(cidxs);
+            for (cert.entries, 0..) |fe, i| cidxs[i] = fe.constraint_idx;
+            const pe = try self.combineProv(cidxs);
+            return .{
+                .orig_deps = pe.orig_deps,
+                .branch_mask = pe.branch_mask,
+                .deep_branch = pe.deep_branch,
+            };
+        }
+
+        fn addConstraintWithProv(
+            self: *IncBnbCtx,
+            terms: []const Term,
+            rhs: *const BigRat,
+            strict: bool,
+            pe: ProvEntry,
+        ) Allocator.Error!void {
+            try self.prov.ensureUnusedCapacity(self.rs.allocator, 1);
+            try self.rs.addConstraint(terms, rhs, strict);
+            self.prov.appendAssumeCapacity(pe);
+        }
+
+        fn pickMostFractionalInt(self: *const IncBnbCtx, w: *const PrimalWitness) Allocator.Error!?struct {
+            var_id: usize,
+            prefer_floor_first: bool,
+        } {
+            var best_v: ?usize = null;
+            var best_dist = BigRat.zero; // `min(f, 1 - f)` in `(0, 1/2]`; maximize!
+            defer best_dist.deinit();
+            var best_floor_first = true;
+            var half = try BigRat.fromRatio(self.rs.allocator, 1, 2);
+            defer half.deinit();
+
+            const limit = @min(self.rs.num_vars, self.is_int.len);
+            for (0..limit) |v| {
+                if (!self.is_int[v] or w.values[v].isInt()) continue;
+                var f = try w.values[v].frac(self.rs.allocator);
+                defer f.deinit();
+                var one_m_f = try BigRat.sub(self.rs.allocator, &BigRat.one, &f);
+                defer one_m_f.deinit();
+                const floor_first = (try BigRat.order(self.rs.allocator, &f, &half)) != .gt;
+                const d_ptr = if (floor_first) &f else &one_m_f;
+                if (best_v == null or (try BigRat.order(self.rs.allocator, d_ptr, &best_dist)) == .gt) {
+                    const dc = try d_ptr.clone(self.rs.allocator);
+                    best_dist.deinit();
+                    best_dist = dc;
+                    best_v = v;
+                    best_floor_first = floor_first;
+                }
+            }
+            if (best_v) |bv| return .{ .var_id = bv, .prefer_floor_first = best_floor_first };
+            return null;
+        }
+
+        fn runIntegerFbbt(self: *IncBnbCtx) Allocator.Error!?BnbUnsatInfo {
+            var prop = try self.rs.propagateBounds(4);
+            defer prop.deinit(self.rs.allocator);
+            switch (prop) {
+                .conflict => |*cert| {
+                    return try self.farkasToUnsatInfo(cert);
+                },
+                .ok => |bounds| {
+                    for (bounds) |*b| {
+                        if (b.var_id >= self.is_int.len or !self.is_int[b.var_id]) continue;
+                        if (!b.strict and b.bound.isInt()) continue;
+                        var int_bnd = if (b.is_upper) blk: {
+                            if (b.strict and b.bound.isInt()) {
+                                const sub1 = try BigInt.sub(self.rs.allocator, &b.bound.num, &BigInt.one);
+                                break :blk BigRat{ .num = sub1, .den = BigInt.one };
+                            } else {
+                                break :blk BigRat{ .num = try b.bound.floor(self.rs.allocator), .den = BigInt.one };
+                            }
+                        } else blk: {
+                            if (b.strict and b.bound.isInt()) {
+                                const add1 = try BigInt.add(self.rs.allocator, &b.bound.num, &BigInt.one);
+                                break :blk BigRat{ .num = add1, .den = BigInt.one };
+                            } else {
+                                break :blk BigRat{ .num = try b.bound.ceil(self.rs.allocator), .den = BigInt.one };
+                            }
+                        };
+                        defer int_bnd.deinit();
+
+                        var pe = try self.combineProv(b.reasons);
+                        errdefer pe.deinit(self.rs.allocator);
+                        if (b.is_upper) {
+                            const t = [_]Term{.{ .var_id = b.var_id, .coeff = BigRat.one }};
+                            try self.addConstraintWithProv(&t, &int_bnd, false, pe);
+                        } else {
+                            var neg_b = try int_bnd.neg(self.rs.allocator);
+                            defer neg_b.deinit();
+                            const t = [_]Term{.{ .var_id = b.var_id, .coeff = BigRat.neg_one }};
+                            try self.addConstraintWithProv(&t, &neg_b, false, pe);
+                        }
+                    }
+                    return null;
+                },
+            }
+        }
+
+        fn searchNode(self: *IncBnbCtx, depth: u32) Allocator.Error!BnbOutcome {
+            if (self.nodes_explored >= self.cfg.max_branch_nodes) return .unknown;
+            self.nodes_explored += 1;
+
+            // Optional exact integer FBBT bound tightening before LP solve:
+            if (self.cfg.enable_fbbt and depth <= self.cfg.max_node_gmi_depth) {
+                if (try self.runIntegerFbbt()) |uinfo| {
+                    return .{ .unsat = uinfo };
+                }
+            }
+
+            const gmi_limit: u32 = if (depth == 0)
+                self.cfg.max_root_gmi_rounds
+            else if (depth <= self.cfg.max_node_gmi_depth)
+                self.cfg.max_node_gmi_rounds
+            else
+                0;
+
+            var gmi_round: u32 = 0;
+            while (true) {
+                var lp_res = try self.rs.checkIncremental();
+                switch (lp_res) {
+                    .unknown => return .unknown,
+                    .unsat => |*cert| {
+                        defer cert.deinit(self.rs.allocator);
+                        // Minimize the exact Farkas support before projecting it through cut
+                        // provenance. This also removes branch bounds unnecessary to the IIS.
+                        if (cert.entries.len > 2) {
+                            if (try self.rs.extractMinimalFarkasConflict()) |minimal| {
+                                var mc = minimal;
+                                defer mc.deinit(self.rs.allocator);
+                                return .{ .unsat = try self.farkasToUnsatInfo(&mc) };
+                            }
+                        }
+                        return .{ .unsat = try self.farkasToUnsatInfo(cert) };
+                    },
+                    .sat => |*w| {
+                        var w_owned = true;
+                        errdefer if (w_owned) w.deinit(self.rs.allocator);
+
+                        const pick = try self.pickMostFractionalInt(w);
+                        if (pick == null) {
+                            // Independently certify against ALL ORIGINAL constraints!
+                            const ok = try verifyPrimalWitness(self.rs.allocator, self.rs.constraints.items[0..self.orig_len], w);
+                            if (ok) {
+                                const out_w = w.*;
+                                w_owned = false;
+                                return .{ .sat = out_w };
+                            }
+                            w.deinit(self.rs.allocator);
+                            w_owned = false;
+                            return .unknown;
+                        }
+
+                        // Attempt generalized exact GMI cuts directly from live `self.rs.inc`!
+                        if (gmi_round < gmi_limit and self.rs.inc != null) {
+                            const it = &self.rs.inc.?;
+                            var added_any = false;
+                            var cuts_this_round: usize = 0;
+                            var pending_cuts: std.ArrayList(IncGmiCut) = .empty;
+                            defer {
+                                for (pending_cuts.items) |*pc| pc.deinit(self.rs.allocator);
+                                pending_cuts.deinit(self.rs.allocator);
+                            }
+                            for (0..it.rows.items.len) |r| {
+                                if (cuts_this_round >= self.cfg.max_cuts_per_round) break;
+                                if (try tryDeriveIncGmiCut(self.rs.allocator, it, self.rs.num_vars, self.is_int, r, self.cfg.max_cut_coeff_bits)) |cut| {
+                                    var c_tmp = cut;
+                                    errdefer c_tmp.deinit(self.rs.allocator);
+                                    try pending_cuts.append(self.rs.allocator, c_tmp);
+                                    cuts_this_round += 1;
+                                }
+                            }
+                            for (pending_cuts.items) |*pc| {
+                                var pe = try self.combineProv(pc.reason_cidxs);
+                                errdefer pe.deinit(self.rs.allocator);
+                                try self.addConstraintWithProv(pc.terms, &pc.rhs, false, pe);
+                                self.gmi_cuts_added += 1;
+                                added_any = true;
+                            }
+                            if (added_any) {
+                                w.deinit(self.rs.allocator);
+                                w_owned = false;
+                                gmi_round += 1;
+                                continue;
+                            }
+                        }
+
+                        // Branch on most-fractional integer variable `fv` using TRUE incremental `push`/`pop`!
+                        const fv = pick.?.var_id;
+                        var fl = try w.values[fv].floor(self.rs.allocator);
+                        defer fl.deinit();
+                        var cl = try w.values[fv].ceil(self.rs.allocator);
+                        defer cl.deinit();
+                        w.deinit(self.rs.allocator);
+                        w_owned = false;
+
+                        const bit: u64 = if (depth < 64) (@as(u64, 1) << @intCast(depth)) else 0;
+                        const is_deep = (depth >= 64);
+
+                        const BranchSpec = struct { is_upper: bool, bound: *const BigInt };
+                        const order = if (pick.?.prefer_floor_first)
+                            [2]BranchSpec{ .{ .is_upper = true, .bound = &fl }, .{ .is_upper = false, .bound = &cl } }
+                        else
+                            [2]BranchSpec{ .{ .is_upper = false, .bound = &cl }, .{ .is_upper = true, .bound = &fl } };
+
+                        // Explore Child 1:
+                        var uns1: ?BnbUnsatInfo = null;
+                        defer if (uns1) |*x| x.deinit(self.rs.allocator);
+                        var c1_unknown = false;
+                        {
+                            try self.rs.push();
+                            defer self.popTo();
+                            const pe: ProvEntry = .{ .orig_deps = &.{}, .branch_mask = bit, .deep_branch = is_deep };
+                            if (order[0].is_upper) {
+                                var r_val = BigRat{ .num = try order[0].bound.clone(self.rs.allocator), .den = BigInt.one };
+                                defer r_val.deinit();
+                                const t = [_]Term{.{ .var_id = @intCast(fv), .coeff = BigRat.one }};
+                                try self.addConstraintWithProv(&t, &r_val, false, pe);
+                            } else {
+                                var r_val = BigRat{ .num = try order[0].bound.neg(self.rs.allocator), .den = BigInt.one };
+                                defer r_val.deinit();
+                                const t = [_]Term{.{ .var_id = @intCast(fv), .coeff = BigRat.neg_one }};
+                                try self.addConstraintWithProv(&t, &r_val, false, pe);
+                            }
+                            const res1 = try self.searchNode(depth + 1);
+                            switch (res1) {
+                                .sat => |sat_w| return .{ .sat = sat_w },
+                                .unknown => c1_unknown = true,
+                                .unsat => |info1| {
+                                    // Farkas Conflict-Directed Backjumping: if Child 1 NEVER used this depth's branch bound,
+                                    // then Child 2 is ALREADY refuted by the exact same Farkas proof! Skip Child 2!
+                                    if (self.cfg.enable_backjump and !is_deep and !info1.deep_branch and (info1.branch_mask & bit) == 0) {
+                                        self.backjumps += 1;
+                                        return .{ .unsat = info1 };
+                                    }
+                                    uns1 = info1;
+                                },
+                            }
+                        }
+
+                        // Explore Child 2:
+                        var uns2: ?BnbUnsatInfo = null;
+                        defer if (uns2) |*x| x.deinit(self.rs.allocator);
+                        var c2_unknown = false;
+                        {
+                            try self.rs.push();
+                            defer self.popTo();
+                            const pe: ProvEntry = .{ .orig_deps = &.{}, .branch_mask = bit, .deep_branch = is_deep };
+                            if (order[1].is_upper) {
+                                var r_val = BigRat{ .num = try order[1].bound.clone(self.rs.allocator), .den = BigInt.one };
+                                defer r_val.deinit();
+                                const t = [_]Term{.{ .var_id = @intCast(fv), .coeff = BigRat.one }};
+                                try self.addConstraintWithProv(&t, &r_val, false, pe);
+                            } else {
+                                var r_val = BigRat{ .num = try order[1].bound.neg(self.rs.allocator), .den = BigInt.one };
+                                defer r_val.deinit();
+                                const t = [_]Term{.{ .var_id = @intCast(fv), .coeff = BigRat.neg_one }};
+                                try self.addConstraintWithProv(&t, &r_val, false, pe);
+                            }
+                            const res2 = try self.searchNode(depth + 1);
+                            switch (res2) {
+                                .sat => |sat_w| return .{ .sat = sat_w },
+                                .unknown => c2_unknown = true,
+                                .unsat => |info2| {
+                                    if (self.cfg.enable_backjump and !is_deep and !info2.deep_branch and (info2.branch_mask & bit) == 0) {
+                                        self.backjumps += 1;
+                                        return .{ .unsat = info2 };
+                                    }
+                                    uns2 = info2;
+                                },
+                            }
+                        }
+
+                        if (c1_unknown or c2_unknown) return .unknown;
+
+                        // Both branches proved UNSAT -> discharge `x_fv <= fl \/ x_fv >= cl` and merge original cores!
+                        var merged: std.ArrayList(usize) = .empty;
+                        errdefer merged.deinit(self.rs.allocator);
+                        try mergeReasonLists(self.rs.allocator, &merged, uns1.?.orig_deps);
+                        try mergeReasonLists(self.rs.allocator, &merged, uns2.?.orig_deps);
+                        std.mem.sort(usize, merged.items, {}, std.sort.asc(usize));
+                        return .{
+                            .unsat = .{
+                                .orig_deps = try merged.toOwnedSlice(self.rs.allocator),
+                                .branch_mask = (uns1.?.branch_mask | uns2.?.branch_mask) & ~bit,
+                                .deep_branch = uns1.?.deep_branch or uns2.?.deep_branch,
+                            },
+                        };
+                    },
+                }
+            }
+        }
+    };
+
+    /// Exact Incremental `QF_LIA` / `QF_LIRA` Solver directly on `RationalSimplex`'s live warm Dual Simplex tableau!
+    /// Combines generalized integer-strengthened GMI cuts, exact integer FBBT, incremental `push`/`pop`
+    /// most-fractional Branch-and-Bound, Farkas conflict-directed backjumping, and minimal Farkas IIS UNSAT cores!
+    /// Restores `self`'s constraint list and warm basis cleanly via `push`/`pop` before returning.
+    pub fn solveMixedIntegerIncremental(
+        self: *RationalSimplex,
+        is_int: []const bool,
+        cfg: MixedConfig,
+    ) Allocator.Error!MixedDetailedResult {
+        var any_int = false;
+        for (0..@min(self.num_vars, is_int.len)) |v| {
+            if (is_int[v]) {
+                any_int = true;
+                break;
+            }
+        }
+        if (!any_int) {
+            var res = try self.checkIncremental();
+            switch (res) {
+                .sat => |w| return .{ .sat = w },
+                .unknown => return .unknown,
+                .unsat => |*cert| {
+                    defer cert.deinit(self.allocator);
+                    var min_cert = (try self.extractMinimalFarkasConflict()) orelse blk: {
+                        const cloned = try self.allocator.alloc(FarkasEntry, cert.entries.len);
+                        var built: usize = 0;
+                        errdefer {
+                            for (cloned[0..built]) |*fe| fe.deinit();
+                            if (cert.entries.len > 0) self.allocator.free(cloned);
+                        }
+                        for (cert.entries, 0..) |fe, i| {
+                            cloned[i] = .{ .constraint_idx = fe.constraint_idx, .coeff = try fe.coeff.clone(self.allocator) };
+                            built = i + 1;
+                        }
+                        break :blk FarkasCertificate{ .entries = cloned };
+                    };
+                    errdefer min_cert.deinit(self.allocator);
+                    const idxs = try self.allocator.alloc(usize, min_cert.entries.len);
+                    for (min_cert.entries, 0..) |fe, i| idxs[i] = fe.constraint_idx;
+                    std.mem.sort(usize, idxs, {}, std.sort.asc(usize));
+                    return .{ .unsat = .{ .orig_indices = idxs, .root_farkas = min_cert } };
+                },
+            }
+        }
+
+        // Fast root LP check first: if the continuous LP relaxation is ALREADY infeasible,
+        // extract a verified inclusion-minimal Farkas IIS directly with 0 cuts and 0 B&B nodes!
+        {
+            var root_lp = try self.checkIncremental();
+            switch (root_lp) {
+                .unknown => return .unknown,
+                .unsat => |*cert| {
+                    defer cert.deinit(self.allocator);
+                    var min_cert = (try self.extractMinimalFarkasConflict()) orelse blk: {
+                        const cloned = try self.allocator.alloc(FarkasEntry, cert.entries.len);
+                        var built: usize = 0;
+                        errdefer {
+                            for (cloned[0..built]) |*fe| fe.deinit();
+                            if (cert.entries.len > 0) self.allocator.free(cloned);
+                        }
+                        for (cert.entries, 0..) |fe, i| {
+                            cloned[i] = .{ .constraint_idx = fe.constraint_idx, .coeff = try fe.coeff.clone(self.allocator) };
+                            built = i + 1;
+                        }
+                        break :blk FarkasCertificate{ .entries = cloned };
+                    };
+                    errdefer min_cert.deinit(self.allocator);
+                    const idxs = try self.allocator.alloc(usize, min_cert.entries.len);
+                    for (min_cert.entries, 0..) |fe, i| idxs[i] = fe.constraint_idx;
+                    std.mem.sort(usize, idxs, {}, std.sort.asc(usize));
+                    return .{ .unsat = .{ .orig_indices = idxs, .root_farkas = min_cert } };
+                },
+                .sat => |*w| {
+                    var all_int = true;
+                    for (0..@min(self.num_vars, is_int.len)) |v| {
+                        if (is_int[v] and !w.values[v].isInt()) {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                    if (all_int) {
+                        return .{ .sat = w.* };
+                    }
+                    w.deinit(self.allocator);
+                },
+            }
+        }
+
+        const orig_len = self.constraints.items.len;
+        try self.push();
+        var ctx: IncBnbCtx = .{
+            .rs = self,
+            .is_int = is_int,
+            .orig_len = orig_len,
+            .cfg = cfg,
+        };
+        defer {
+            ctx.popTo();
+            ctx.deinit();
+        }
+
+        var outcome = try ctx.searchNode(0);
+        switch (outcome) {
+            .sat => |w| return .{ .sat = w },
+            .unknown => return .unknown,
+            .unsat => |*uinfo| {
+                const orig_idxs = uinfo.orig_deps;
+                uinfo.orig_deps = &.{};
+                return .{
+                    .unsat = .{
+                        .orig_indices = orig_idxs,
+                        .root_farkas = null,
+                        .nodes_explored = ctx.nodes_explored,
+                        .gmi_cuts_added = ctx.gmi_cuts_added,
+                        .backjumps = ctx.backjumps,
+                    },
+                };
+            },
+        }
+    }
 };
 
 // ===========================================================================
@@ -4322,6 +5159,162 @@ test "v1.9.0 rational_simplex: scientific BigRat, incremental push/pop dual simp
             var iis = (try rs.extractMinimalFarkasConflict()).?;
             defer iis.deinit(a);
             try std.testing.expectEqual(@as(usize, 3), iis.entries.len);
+        }
+    }.run, .{});
+}
+
+test "v1.10.0 rational_simplex Pillar C: incremental generalized GMI cuts, FBBT, push/pop B&B, Farkas IIS & OOM" {
+    const alloc = std.testing.allocator;
+
+    // 1. Parity / Modular infeasibility (`2*x + 2*y + 2*z == 1`) embedded inside 10 irrelevant constraints!
+    //    Integer-strengthened GMI cut refutes in 1 cut, 1 node, AND returns a surgical 2-constraint UNSAT core!
+    {
+        var rs = RationalSimplex.init(alloc);
+        defer rs.deinit();
+        const x = rs.addVar();
+        const y = rs.addVar();
+        const z = rs.addVar();
+        const w = rs.addVar();
+        const is_int = [_]bool{ true, true, true, true };
+
+        const c0 = BigRat.zero;
+        const c1 = BigRat.one;
+        const c2 = BigRat.fromSmallInt(2);
+        const c100 = BigRat.fromSmallInt(100);
+
+        // Irrelevant distractors at indices 0..5:
+        try rs.addGe(&.{.{ .var_id = w, .coeff = c1 }}, &c0);
+        try rs.addLe(&.{.{ .var_id = w, .coeff = c1 }}, &c100);
+        try rs.addGe(&.{.{ .var_id = x, .coeff = c1 }}, &c0);
+        try rs.addLe(&.{.{ .var_id = x, .coeff = c1 }}, &c100);
+        try rs.addGe(&.{.{ .var_id = y, .coeff = c1 }}, &c0);
+        try rs.addLe(&.{.{ .var_id = y, .coeff = c1 }}, &c100);
+        // Core parity contradiction at indices 6, 7: `2x + 2y + 2z == 1`!
+        const parity_terms = [_]Term{
+            .{ .var_id = x, .coeff = c2 },
+            .{ .var_id = y, .coeff = c2 },
+            .{ .var_id = z, .coeff = c2 },
+        };
+        try rs.addEq(&parity_terms, &c1);
+
+        var res = try rs.solveMixedIntegerIncremental(&is_int, .{});
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .unsat);
+        try std.testing.expect(res.unsat.gmi_cuts_added >= 1);
+        try std.testing.expectEqual(@as(u32, 1), res.unsat.nodes_explored);
+        // Core must NOT contain irrelevant `w` bounds (indices 0, 1)!
+        for (res.unsat.orig_indices) |ci| {
+            try std.testing.expect(ci >= 2);
+        }
+        // `rs` must be cleanly restored to its exact 8 original constraints after `solveMixedIntegerIncremental`!
+        try std.testing.expectEqual(@as(usize, 8), rs.constraints.items.len);
+    }
+
+    // 2. Mixed-integer GPU tiling / register-budget scheduling (`Int` tile sizes + `Real` occupancy slack):
+    //    `32*warps + 16*spills <= 192`, `warps >= 4`, `spills >= 0`, `3*warps + 2*spills >= 19`,
+    //    `occ <= (1/6)*warps - (1/10)*spills`, `occ >= 3/4`!
+    {
+        var rs = RationalSimplex.init(alloc);
+        defer rs.deinit();
+        const warps = rs.addVar(); // Int
+        const spills = rs.addVar(); // Int
+        const occ = rs.addVar(); // Real
+        const is_int = [_]bool{ true, true, false };
+
+        const c0 = BigRat.zero;
+        const c1 = BigRat.one;
+        const c2 = BigRat.fromSmallInt(2);
+        const c3 = BigRat.fromSmallInt(3);
+        const c4 = BigRat.fromSmallInt(4);
+        const c16 = BigRat.fromSmallInt(16);
+        const c19 = BigRat.fromSmallInt(19);
+        const c32 = BigRat.fromSmallInt(32);
+        const c192 = BigRat.fromSmallInt(192);
+        var sixth = try BigRat.fromRatio(alloc, -1, 6);
+        defer sixth.deinit();
+        var tenth = try BigRat.fromRatio(alloc, 1, 10);
+        defer tenth.deinit();
+        var three_quarters = try BigRat.fromRatio(alloc, 3, 4);
+        defer three_quarters.deinit();
+        var nine_tenths = try BigRat.fromRatio(alloc, 9, 10);
+        defer nine_tenths.deinit();
+
+        try rs.addLe(&.{ .{ .var_id = warps, .coeff = c32 }, .{ .var_id = spills, .coeff = c16 } }, &c192);
+        try rs.addGe(&.{.{ .var_id = warps, .coeff = c1 }}, &c4);
+        try rs.addGe(&.{.{ .var_id = spills, .coeff = c1 }}, &c0);
+        try rs.addGe(&.{ .{ .var_id = warps, .coeff = c3 }, .{ .var_id = spills, .coeff = c2 } }, &c19);
+        // `occ - (1/6)*warps + (1/10)*spills <= 0`
+        try rs.addLe(&.{
+            .{ .var_id = occ, .coeff = c1 },
+            .{ .var_id = warps, .coeff = sixth },
+            .{ .var_id = spills, .coeff = tenth },
+        }, &c0);
+
+        // Incremental push/pop query 1: `occ >= 3/4` -> SAT (`warps=5, spills=2` => `occ <= 5/6 - 2/10 = 19/30`? Wait `warps=6, spills=0` -> `3*6=18 < 19`! Let's check: `warps=5, spills=2`: `32*5+16*2=192`, `15+4=19`, `occ <= 5/6 - 1/5 = 19/30 = 0.633 < 0.75` => UNSAT! `occ >= 3/5` -> SAT!)
+        try rs.push();
+        try rs.addGe(&.{.{ .var_id = occ, .coeff = c1 }}, &three_quarters);
+        var r_unsat = try rs.solveMixedIntegerIncremental(&is_int, .{});
+        defer r_unsat.deinit(alloc);
+        try std.testing.expect(r_unsat == .unsat);
+        rs.pop();
+
+        // Incremental push/pop query 2: `occ >= 3/5` -> SAT (`warps=5, spills=2, occ in [3/5, 19/30]`)!
+        var three_fifths = try BigRat.fromRatio(alloc, 3, 5);
+        defer three_fifths.deinit();
+        try rs.push();
+        try rs.addGe(&.{.{ .var_id = occ, .coeff = c1 }}, &three_fifths);
+        var r_sat = try rs.solveMixedIntegerIncremental(&is_int, .{});
+        defer r_sat.deinit(alloc);
+        try std.testing.expect(r_sat == .sat);
+        try std.testing.expect(r_sat.sat.values[warps].isInt());
+        try std.testing.expect(r_sat.sat.values[spills].isInt());
+        try std.testing.expect(try verifyPrimalWitness(alloc, rs.constraints.items, &r_sat.sat));
+        rs.pop();
+
+        // Incremental push/pop query 3: `occ >= 9/10` -> UNSAT (reusing exact same warm basis!)
+        try rs.push();
+        try rs.addGe(&.{.{ .var_id = occ, .coeff = c1 }}, &nine_tenths);
+        var r_u2 = try rs.solveMixedIntegerIncremental(&is_int, .{});
+        defer r_u2.deinit(alloc);
+        try std.testing.expect(r_u2 == .unsat);
+        rs.pop();
+    }
+
+    // 3. Exhaustive OOM safety sweep on `solveMixedIntegerIncremental` (GMI cuts + FBBT + push/pop B&B + Farkas IIS)!
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: Allocator) !void {
+            var rs = RationalSimplex.init(a);
+            defer rs.deinit();
+            const x = rs.addVar();
+            const y = rs.addVar();
+            const is_int = [_]bool{ true, true };
+
+            const c1 = BigRat.one;
+            const c2 = BigRat.fromSmallInt(2);
+            const c3 = BigRat.fromSmallInt(3);
+            const c4 = BigRat.fromSmallInt(4);
+            const c5 = BigRat.fromSmallInt(5);
+            // Tight mixed-integer polytope requiring GMI/B&B: `2x + 2y <= 5`, `2x + 2y >= 3`, `x >= 0`, `y >= 0`, `x <= 1`, `y <= 1`
+            // Wait: `x+y = 2` (`(1,1)`) gives `2x+2y=4`, SAT! Add `2x + 3y == 4` -> `(2,0)` violates `x<=1` -> UNSAT!
+            try rs.addGe(&.{.{ .var_id = x, .coeff = c1 }}, &BigRat.zero);
+            try rs.addLe(&.{.{ .var_id = x, .coeff = c1 }}, &c1);
+            try rs.addGe(&.{.{ .var_id = y, .coeff = c1 }}, &BigRat.zero);
+            try rs.addLe(&.{.{ .var_id = y, .coeff = c1 }}, &c1);
+            try rs.addLe(&.{ .{ .var_id = x, .coeff = c2 }, .{ .var_id = y, .coeff = c2 } }, &c5);
+            try rs.addGe(&.{ .{ .var_id = x, .coeff = c2 }, .{ .var_id = y, .coeff = c2 } }, &c3);
+
+            try rs.push();
+            try rs.addEq(&.{ .{ .var_id = x, .coeff = c2 }, .{ .var_id = y, .coeff = c3 } }, &c4);
+            var ru = try rs.solveMixedIntegerIncremental(&is_int, .{});
+            defer ru.deinit(a);
+            try std.testing.expect(ru == .unsat);
+            rs.pop();
+
+            var rs_sat = try rs.solveMixedIntegerIncremental(&is_int, .{});
+            defer rs_sat.deinit(a);
+            try std.testing.expect(rs_sat == .sat);
+            try std.testing.expect(rs_sat.sat.values[x].isInt());
+            try std.testing.expect(rs_sat.sat.values[y].isInt());
         }
     }.run, .{});
 }

@@ -4,6 +4,7 @@ const sat = @import("sat.zig");
 const euf_mod = @import("euf.zig");
 const lia_mod = @import("lia.zig");
 const simplex_mod = @import("simplex.zig");
+const rat_simplex = @import("rational_simplex.zig");
 const bv_mod = @import("bv.zig");
 const fp_mod = @import("fp.zig");
 const proof = @import("proof.zig");
@@ -131,9 +132,12 @@ pub const SmtSolver = struct {
     lia_trail: std.ArrayList(LiaTrailEntry) = .empty,
     lia_var_count: u32 = 0,
     enable_inc_simplex: bool = true,
+    enable_exact_gmi_bnb: bool = true,
     enable_abv_memory: bool = true,
     inc_lia_tab: ?simplex_mod.SparseTableau = null,
     inc_tab_level0_count: usize = 0,
+    inc_exact_lia: ?rat_simplex.RationalSimplex = null,
+    inc_exact_lia_l0_lits: std.ArrayList(sat.Lit) = .empty,
     lia_atom_slacks: std.ArrayList(?u32) = .empty,
     last_unsat_assumptions: std.ArrayList(sat.Lit) = .empty,
 
@@ -142,10 +146,12 @@ pub const SmtSolver = struct {
     euf_to_lia_var: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     interface_eq_map: std.AutoHashMapUnmanaged(u64, sat.Lit) = .empty,
     interface_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    // Shared BV <-> EUF terms (`QF_ABV`)
+    // Shared BV <-> EUF terms (`QF_ABV` / `QF_AUFBV`)
     shared_bv_terms: std.ArrayList(SharedBvTerm) = .empty,
     euf_to_bv_idx: std.AutoHashMapUnmanaged(TermId, u32) = .empty,
     bv_eq_linked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    bv_simp_ref: ?*bv_simp_mod.BvSimplifier = null,
+    euf_to_bv_simp: std.AutoHashMapUnmanaged(TermId, bv_simp_mod.BvExprId) = .empty,
 
     // Incremental `1..128`-bit word-level `BvPropSolver` atoms, `QF_ABV` shared terms & `bv2nat`/`int2bv` LIA bridge
     bv_prop_atoms: std.ArrayList(BvPropAtom) = .empty,
@@ -161,6 +167,10 @@ pub const SmtSolver = struct {
 
     // Last SAT model from LIA (owned and freed on next solve / deinit)
     last_lia_model: ?lia_mod.Model = null,
+    // Read-only winning model retained after rolling back an optimization scope.
+    // Never copy these assignments into the live SAT trail.
+    last_opt_sat_model: ?[]u8 = null,
+    last_opt_euf_model: ?[]TermId = null,
 
     // Shared Bool <-> EUF constants for datatype Bool fields
     dt_bool_true_term: ?TermId = null,
@@ -209,6 +219,7 @@ pub const SmtSolver = struct {
     }
 
     pub fn deinit(self: *SmtSolver) void {
+        self.clearOptimizationModel();
         if (self.last_lia_model) |*m| m.deinit();
         if (self.last_bv_prop_model) |wm| {
             if (wm.len > 0) self.allocator.free(wm);
@@ -220,6 +231,8 @@ pub const SmtSolver = struct {
         self.var_to_lia_atom.deinit(self.allocator);
         self.lia_trail.deinit(self.allocator);
         if (self.inc_lia_tab) |*tab| tab.deinit();
+        if (self.inc_exact_lia) |*rs| rs.deinit();
+        self.inc_exact_lia_l0_lits.deinit(self.allocator);
         self.lia_atom_slacks.deinit(self.allocator);
         self.last_unsat_assumptions.deinit(self.allocator);
         self.shared_int_terms.deinit(self.allocator);
@@ -229,6 +242,7 @@ pub const SmtSolver = struct {
         self.shared_bv_terms.deinit(self.allocator);
         self.euf_to_bv_idx.deinit(self.allocator);
         self.bv_eq_linked.deinit(self.allocator);
+        self.euf_to_bv_simp.deinit(self.allocator);
         self.bv_prop_atoms.deinit(self.allocator);
         self.shared_bv_prop_terms.deinit(self.allocator);
         self.euf_to_bv_prop_idx.deinit(self.allocator);
@@ -257,6 +271,7 @@ pub const SmtSolver = struct {
     /// Resets both `self.sat` and all attached theory trails (`euf`, `lia_trail`) to decision level 0
     /// before adding permanent/scoped clauses after a prior `checkSat` model!
     pub fn backtrackToRoot(self: *SmtSolver) void {
+        self.clearOptimizationModel();
         if (self.sat.currentLevel() > 0) {
             self.sat.backtrack(0);
         }
@@ -277,8 +292,54 @@ pub const SmtSolver = struct {
             self.last_bv_prop_model = null;
         }
         self.bv_prop_incomplete = false;
+        defer self.bv_prop.pop();
         try self.sat.pop();
-        self.bv_prop.pop();
+    }
+
+    /// Invalidates only a retained optimization witness, not the live SAT trail.
+    /// Public mutations and the next solve call this before using solver state.
+    pub fn clearOptimizationModel(self: *SmtSolver) void {
+        if (self.last_opt_sat_model) |values| {
+            self.allocator.free(values);
+            self.last_opt_sat_model = null;
+            if (self.last_lia_model) |*m| {
+                m.deinit();
+                self.last_lia_model = null;
+            }
+            if (self.last_bv_prop_model) |wm| {
+                self.allocator.free(wm);
+                self.last_bv_prop_model = null;
+            }
+        }
+        if (self.last_opt_euf_model) |reps| {
+            self.allocator.free(reps);
+            self.last_opt_euf_model = null;
+        }
+    }
+
+    /// Rolls back temporary assertions while retaining the winning SAT/LIA/BV
+    /// witness for model inspection. Nested optimizers can preserve an already
+    /// retained witness. Preparation is OOM-safe and never alters the SAT trail.
+    pub fn popPreservingModel(self: *SmtSolver) Error!void {
+        const values = try self.allocator.dupe(u8, self.last_opt_sat_model orelse self.sat.assigns.items);
+        errdefer self.allocator.free(values);
+        const reps = try self.allocator.alloc(TermId, self.euf.termCount());
+        errdefer self.allocator.free(reps);
+        for (reps, 0..) |*rep, i| rep.* = self.getEufRep(@intCast(i));
+
+        // Transfer the owned theory models across pop (which invalidates/frees
+        // old retained models). No clone is needed for their independent data.
+        var lia_model = self.last_lia_model;
+        self.last_lia_model = null;
+        errdefer if (lia_model) |*m| m.deinit();
+        const word_model = self.last_bv_prop_model;
+        self.last_bv_prop_model = null;
+        errdefer if (word_model) |wm| self.allocator.free(wm);
+        try self.pop();
+        self.last_lia_model = lia_model;
+        self.last_bv_prop_model = word_model;
+        self.last_opt_sat_model = values;
+        self.last_opt_euf_model = reps;
     }
 
     pub fn syncVarTables(self: *SmtSolver) Allocator.Error!void {
@@ -954,9 +1015,26 @@ pub const SmtSolver = struct {
         return term;
     }
 
+    pub fn registerSharedBvSimp(self: *SmtSolver, term: TermId, sid: bv_simp_mod.BvExprId) Allocator.Error!void {
+        if (!self.euf_to_bv_simp.contains(term)) {
+            try self.euf_to_bv_simp.put(self.allocator, term, sid);
+        }
+    }
+
+    fn checkSharedBvSimpRel(self: *SmtSolver, ta: TermId, tb: TermId) bv_simp_mod.BvSimplifier.AddrRel {
+        if (!self.enable_abv_memory) return .unknown;
+        const simp = self.bv_simp_ref orelse return .unknown;
+        const sa = self.euf_to_bv_simp.get(ta) orelse return .unknown;
+        const sb = self.euf_to_bv_simp.get(tb) orelse return .unknown;
+        return simp.checkAddressRelation(sa, sb) catch .unknown;
+    }
+
     /// Checks whether two array indices are algebraically identical (`(base + 16) + 48 == base + 64`)!
-    fn areSyntacticallyIdenticalArrayIndices(self: *const SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
+    fn areSyntacticallyIdenticalArrayIndices(self: *SmtSolver, spec: ArraySortSpec, idx_a: TermId, idx_b: TermId) bool {
         if (idx_a == idx_b) return true;
+        if (spec.idx_kind == .bv or spec.idx_kind == .bv_prop) {
+            if (self.checkSharedBvSimpRel(idx_a, idx_b) == .equal) return true;
+        }
         switch (spec.idx_kind) {
             .bv => {
                 const ba = self.getSharedBvVal(idx_a) orelse return false;
@@ -1383,6 +1461,7 @@ pub const SmtSolver = struct {
     }
 
     pub fn checkSatWithAssumptions(self: *SmtSolver, assumptions: []const sat.Lit) Error!SolveResult {
+        self.clearOptimizationModel();
         try self.syncVarTables();
         self.quant_rounds = 0;
         self.mbqi_incomplete = false;
@@ -2379,7 +2458,92 @@ pub const SmtSolver = struct {
         try out_core.appendSlice(self.allocator, delta2.items);
     }
 
+    /// A read-only view of the winning model. Its only mutable storage is
+    /// caller-owned evaluation scratch; no solver allocator, trail, gate table,
+    /// theory state or retained model is ever modified. In particular, compound
+    /// model queries must evaluate values, not lower new SAT/theory atoms.
+    pub const ModelReader = struct {
+        solver: *const SmtSolver,
+        allocator: Allocator,
+        aig_values: ?[]bool = null,
+
+        pub fn deinit(self: *ModelReader) void {
+            if (self.aig_values) |v| self.allocator.free(v);
+            self.aig_values = null;
+        }
+
+        pub fn getBoolValue(self: *const ModelReader, lit: sat.Lit) bool {
+            return self.solver.getBoolValue(lit);
+        }
+
+        pub fn getIntValue(self: *const ModelReader, variable: u32) i128 {
+            return self.solver.getIntValue(variable);
+        }
+
+        pub fn getEufRep(self: *const ModelReader, term: TermId) TermId {
+            return self.solver.getEufRep(term);
+        }
+
+        pub fn getStringValue(self: *const ModelReader, term: TermId) []const u8 {
+            const ss = &self.solver.strings;
+            if (ss.model_strings.get(term)) |value| return value;
+            const rep = self.getEufRep(term);
+            if (ss.model_strings.get(rep)) |value| return value;
+            var it = ss.model_strings.iterator();
+            while (it.next()) |entry| {
+                if (self.getEufRep(entry.key_ptr.*) == rep) return entry.value_ptr.*;
+            }
+            if (ss.euf_to_idx.get(term)) |idx| {
+                if (ss.terms.items[idx].kind == .literal) return ss.terms.items[idx].kind.literal;
+            }
+            return "";
+        }
+
+        pub fn getBvValue(self: *ModelReader, value: BvVal) Allocator.Error!u64 {
+            if (self.aig_values == null) {
+                const aig = &self.solver.bv.aig;
+                const values = try self.allocator.alloc(bool, aig.nodes.items.len);
+                self.aig_values = values;
+                const assigns = self.solver.last_opt_sat_model orelse self.solver.sat.assigns.items;
+                for (aig.nodes.items, 0..) |node, i| {
+                    if (i < aig.sat_map.items.len) {
+                        const lit = aig.sat_map.items[i];
+                        const variable = sat.varOf(lit);
+                        if (variable < assigns.len and assigns[variable] != 0) {
+                            values[i] = (assigns[variable] == 1) != sat.isNeg(lit);
+                            continue;
+                        }
+                    }
+                    values[i] = switch (node) {
+                        .const_zero, .input => false,
+                        .and_gate => |g| (values[bv_mod.aigNode(g.lhs)] != bv_mod.aigIsInv(g.lhs)) and
+                            (values[bv_mod.aigNode(g.rhs)] != bv_mod.aigIsInv(g.rhs)),
+                    };
+                }
+            }
+            const values = self.aig_values.?;
+            var bits: u64 = 0;
+            for (value.bits[0..value.width], 0..) |lit, bit| {
+                if (values[bv_mod.aigNode(lit)] != bv_mod.aigIsInv(lit)) bits |= @as(u64, 1) << @intCast(bit);
+            }
+            return bits;
+        }
+
+        pub fn getBvPropValue(self: *const ModelReader, node: BvPropNodeId) Allocator.Error!u128 {
+            return self.solver.bv_prop.evalNodeWithVarAssignment(self.allocator, self.solver.last_bv_prop_model orelse &.{}, node);
+        }
+    };
+
+    pub fn readModel(self: *const SmtSolver, allocator: Allocator) ModelReader {
+        return .{ .solver = self, .allocator = allocator };
+    }
+
     pub fn getBoolValue(self: *const SmtSolver, lit: sat.Lit) bool {
+        if (self.last_opt_sat_model) |values| {
+            const v = sat.varOf(lit);
+            if (v < values.len and values[v] != 0) return (values[v] == 1) != sat.isNeg(lit);
+            return sat.isNeg(lit); // Complete unconstrained Boolean inputs with false.
+        }
         return self.sat.litVal(lit) == .true_;
     }
 
@@ -2389,6 +2553,12 @@ pub const SmtSolver = struct {
     }
 
     pub fn getBvValue(self: *const SmtSolver, v: BvVal) u64 {
+        if (self.last_opt_sat_model) |values| {
+            // Read-only view: neither its trail nor the live assignments change.
+            var model_sat = self.sat;
+            model_sat.assigns.items = values;
+            return self.bv.evalModel(&model_sat, v);
+        }
         return self.bv.evalModel(&self.sat, v);
     }
 
@@ -2397,7 +2567,7 @@ pub const SmtSolver = struct {
     }
 
     pub fn getFpValue(self: *const SmtSolver, v: FpVal) u64 {
-        return self.bv.evalModel(&self.sat, v.bits);
+        return self.getBvValue(v.bits);
     }
 
     // --- Theory of Strings & Regular Expressions (`QF_S` / `QF_SLIA`) API ---
@@ -2849,6 +3019,7 @@ pub const SmtSolver = struct {
     }
 
     pub fn getEufRep(self: *const SmtSolver, t: TermId) TermId {
+        if (self.last_opt_euf_model) |reps| if (t < reps.len) return reps[t];
         return self.euf.find(t);
     }
 
@@ -3214,6 +3385,136 @@ pub const SmtSolver = struct {
         }
     }
 
+    fn addLiaTrailEntryToRatSimplex(
+        self: *const SmtSolver,
+        rs: *rat_simplex.RationalSimplex,
+        entry: LiaTrailEntry,
+    ) Allocator.Error!void {
+        const atom = self.lia_atoms.items[entry.atom_idx];
+        const terms = try self.allocator.alloc(rat_simplex.Term, atom.terms.len);
+        var built: usize = 0;
+        defer {
+            for (terms[0..built]) |*t| t.deinit();
+            if (terms.len > 0) self.allocator.free(terms);
+        }
+        for (atom.terms, 0..) |lt, i| {
+            const c_rat = if (!entry.negated)
+                try rat_simplex.BigRat.fromInt(self.allocator, lt.coeff)
+            else blk: {
+                var bi = try rat_simplex.BigInt.fromInt(self.allocator, lt.coeff);
+                defer bi.deinit();
+                break :blk rat_simplex.BigRat{ .num = try bi.neg(self.allocator), .den = rat_simplex.BigInt.one };
+            };
+            terms[i] = .{ .var_id = lt.var_id, .coeff = c_rat };
+            built = i + 1;
+        }
+        var rhs_r = if (!entry.negated)
+            try rat_simplex.BigRat.fromInt(self.allocator, atom.rhs)
+        else blk: {
+            var bi = try rat_simplex.BigInt.fromInt(self.allocator, atom.rhs);
+            defer bi.deinit();
+            var p1 = try rat_simplex.BigInt.add(self.allocator, &bi, &rat_simplex.BigInt.one);
+            defer p1.deinit();
+            break :blk rat_simplex.BigRat{ .num = try p1.neg(self.allocator), .den = rat_simplex.BigInt.one };
+        };
+        defer rhs_r.deinit();
+        try rs.addLe(terms, &rhs_r);
+    }
+
+    /// Exact infinite-precision `QF_LIA` incremental generalized GMI + FBBT + push/pop B&B solver
+    /// with minimal Farkas IIS conflict extraction (zero `i128` overflow!).
+    fn trySolveExactGmiBnb(self: *SmtSolver) Error!WarmSimplexOutcome {
+        // Verify cached depth-0 prefix still matches `lia_trail` identically (safe across user `pop` + re-assert):
+        if (self.inc_exact_lia) |*rs| {
+            var prefix_ok = (self.inc_exact_lia_l0_lits.items.len <= self.lia_trail.items.len);
+            if (prefix_ok) {
+                for (self.inc_exact_lia_l0_lits.items, 0..) |clit, idx| {
+                    if (self.lia_trail.items[idx].level != 0 or self.lia_trail.items[idx].lit != clit) {
+                        prefix_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!prefix_ok) {
+                rs.deinit();
+                self.inc_exact_lia = null;
+                self.inc_exact_lia_l0_lits.clearRetainingCapacity();
+            }
+        }
+        if (self.inc_exact_lia == null) {
+            self.inc_exact_lia = rat_simplex.RationalSimplex.init(self.allocator);
+        }
+        const rs = &self.inc_exact_lia.?;
+        rs.ensureVars(self.lia_var_count);
+
+        // Permanently assert any new level-0 root bounds onto `rs`:
+        while (self.inc_exact_lia_l0_lits.items.len < self.lia_trail.items.len and
+            self.lia_trail.items[self.inc_exact_lia_l0_lits.items.len].level == 0)
+        {
+            const idx = self.inc_exact_lia_l0_lits.items.len;
+            try self.inc_exact_lia_l0_lits.ensureUnusedCapacity(self.allocator, 1);
+            try self.addLiaTrailEntryToRatSimplex(rs, self.lia_trail.items[idx]);
+            self.inc_exact_lia_l0_lits.appendAssumeCapacity(self.lia_trail.items[idx].lit);
+        }
+
+        // Push ONLY scoped / decision bounds (`level >= 1`) and pop unconditionally on exit:
+        try rs.push();
+        defer rs.pop();
+        const l0_cnt = self.inc_exact_lia_l0_lits.items.len;
+        for (self.lia_trail.items[l0_cnt..]) |entry| {
+            try self.addLiaTrailEntryToRatSimplex(rs, entry);
+        }
+
+        const is_int = try self.allocator.alloc(bool, self.lia_var_count);
+        defer if (self.lia_var_count > 0) self.allocator.free(is_int);
+        @memset(is_int, true);
+
+        var res = try rs.solveMixedIntegerIncremental(is_int, .{});
+        defer res.deinit(self.allocator);
+        switch (res) {
+            .unknown => return .need_cut_solver,
+            .unsat => |*core| {
+                self.theory_conflict_buf.clearRetainingCapacity();
+                for (core.orig_indices) |ci| {
+                    if (ci < self.lia_trail.items.len) {
+                        const neg_lit = sat.neg(self.lia_trail.items[ci].lit);
+                        var dup = false;
+                        for (self.theory_conflict_buf.items) |ex| if (ex == neg_lit) {
+                            dup = true;
+                            break;
+                        };
+                        if (!dup) try self.theory_conflict_buf.append(self.allocator, neg_lit);
+                    }
+                }
+                if (self.theory_conflict_buf.items.len == 0) {
+                    for (self.lia_trail.items) |entry| {
+                        try self.theory_conflict_buf.append(self.allocator, sat.neg(entry.lit));
+                    }
+                }
+                return .{ .conflict = self.theory_conflict_buf.items };
+            },
+            .sat => |*w| {
+                var m: lia_mod.Model = .{ .allocator = self.allocator };
+                errdefer m.deinit();
+                for (0..self.lia_var_count) |vi| {
+                    const v_i128: i128 = switch (w.values[vi].num) {
+                        .small => |sv| sv,
+                        .big => |bm| bm.toInt(i128) catch {
+                            m.deinit();
+                            return .need_cut_solver;
+                        },
+                    };
+                    if (v_i128 != 0) {
+                        try m.values.put(self.allocator, @intCast(vi), v_i128);
+                    }
+                }
+                if (self.last_lia_model) |*old| old.deinit();
+                self.last_lia_model = m;
+                return .sat_integer;
+            },
+        }
+    }
+
     // --- CDCL(T) Theory Callbacks invoked by `SatSolver.solveWithTheory` ---
 
     pub fn propagate(self: *SmtSolver, sat_solver: *SatSolver, trail_start: usize) Error!sat.TheoryAction {
@@ -3545,10 +3846,17 @@ pub const SmtSolver = struct {
                             sat_solver.scope_lits.items.len = 0;
                             defer sat_solver.scope_lits.items.len = saved_scopes;
                             const eq_euf = try self.mkEufEq(ti.euf_term, tj.euf_term);
-                            const eq_bv_aig = try self.bv.bvEq(ti.bv_val, tj.bv_val);
-                            const eq_bv = try self.bv.aig.blastToSat(sat_solver, eq_bv_aig);
-                            try sat_solver.addBinary(sat.neg(eq_euf), eq_bv);
-                            try sat_solver.addBinary(eq_euf, sat.neg(eq_bv));
+                            const rel = if (!self.enable_proof_log) self.checkSharedBvSimpRel(ti.euf_term, tj.euf_term) else .unknown;
+                            if (rel == .disjoint) {
+                                try sat_solver.addUnit(sat.neg(eq_euf));
+                            } else if (rel == .equal) {
+                                try sat_solver.addUnit(eq_euf);
+                            } else {
+                                const eq_bv_aig = try self.bv.bvEq(ti.bv_val, tj.bv_val);
+                                const eq_bv = try self.bv.aig.blastToSat(sat_solver, eq_bv_aig);
+                                try sat_solver.addBinary(sat.neg(eq_euf), eq_bv);
+                                try sat_solver.addBinary(eq_euf, sat.neg(eq_bv));
+                            }
                             try self.bv_eq_linked.put(self.allocator, key, {});
                         }
                     }
@@ -3721,7 +4029,15 @@ pub const SmtSolver = struct {
             switch (try self.trySolveWarmSimplex(sat_solver)) {
                 .conflict => |clits| return .{ .conflict = clits },
                 .sat_integer => return self.runMbqiFinalCheck(sat_solver),
-                .need_cut_solver => {},
+                .need_cut_solver => {
+                    if (self.enable_exact_gmi_bnb and !self.enable_proof_log) {
+                        switch (try self.trySolveExactGmiBnb()) {
+                            .conflict => |clits| return .{ .conflict = clits },
+                            .sat_integer => return self.runMbqiFinalCheck(sat_solver),
+                            .need_cut_solver => {},
+                        }
+                    }
+                },
             }
         }
 

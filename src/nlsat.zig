@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const nia = @import("nia.zig");
 pub const poly_mod = @import("poly.zig");
+const rat_simplex = @import("rational_simplex.zig");
+const alg_real = @import("algebraic_real.zig");
 
 pub const max_vars: usize = poly_mod.max_vars;
 pub const VarId = poly_mod.VarId;
@@ -201,6 +203,10 @@ pub fn resultantInVar(allocator: Allocator, p: MultiPoly, q: MultiPoly, v: VarId
         defer cross.deinit(allocator);
         return MultiPoly.sub(allocator, d20_sq, cross);
     }
+
+    // This legacy MultiPoly API is a binary64 heuristic. Do not round an exact
+    // PRS back into it (or silently drop overflowing/underflowing coefficients).
+    // Certified projection stays in ExactMultiPoly through solveExactCad.
 
     var f = if (dp >= dq) try p.clone(allocator) else try q.clone(allocator);
     defer f.deinit(allocator);
@@ -1931,4 +1937,68 @@ pub const NlsatSolver = struct {
         self.polishModel(vals);
         return .{ .sat = vals };
     }
+
+    /// Exact Subresultant-PRS + Sturm CAD solver over `NlsatSolver`'s unit polynomial constraints (1D–4D).
+    /// Certifies every `.sat` witness with 100% exact `BigRat` / `AlgebraicReal` arithmetic (never `f64`-only)!
+    pub fn solveExactCad(
+        self: *const NlsatSolver,
+        allocator: Allocator,
+        cfg: alg_real.CadConfig,
+    ) Allocator.Error!alg_real.MultiSolveResult {
+        var cons: std.ArrayList(alg_real.MultiConstraint) = .empty;
+        defer {
+            for (cons.items) |*c| c.deinit(allocator);
+            cons.deinit(allocator);
+        }
+        for (self.clauses.items) |cl| {
+            if (cl.len != 1) return .unknown;
+            const lit = cl[0];
+            const atom = self.atoms.items[atomOf(lit)];
+            const raw_kind = if (isNegAtom(lit)) atom.kind.negate() else atom.kind;
+            const ekind: alg_real.SignKind = switch (raw_kind) {
+                .eq => .eq,
+                .ne => .ne,
+                .lt => .lt,
+                .le => .le,
+                .gt => .gt,
+                .ge => .ge,
+            };
+            const ep = (try multiPolyToExact(allocator, atom.poly)) orelse return .unknown;
+            errdefer {
+                var tmp = ep;
+                tmp.deinit(allocator);
+            }
+            try cons.append(allocator, .{ .poly = ep, .kind = ekind });
+        }
+        return alg_real.solveMultivariateAlgebraicSystem(allocator, self.num_vars, cons.items, cfg);
+    }
 };
+
+fn multiPolyToExact(allocator: Allocator, p: MultiPoly) Allocator.Error!?alg_real.ExactMultiPoly {
+    var out: alg_real.ExactMultiPoly = .zero;
+    errdefer out.deinit(allocator);
+    var pows: [max_vars]alg_real.MonoPower = undefined;
+    for (p.terms) |t| {
+        if (!std.math.isFinite(t.coeff)) {
+            out.deinit(allocator);
+            return null;
+        }
+        var c = rat_simplex.BigRat.fromF64Exact(allocator, t.coeff) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NonFinite => {
+                out.deinit(allocator);
+                return null;
+            },
+        };
+        defer c.deinit();
+        var pn: usize = 0;
+        for (0..max_vars) |vi| {
+            if (t.exp[vi] > 0) {
+                pows[pn] = .{ .var_id = @intCast(vi), .exp = t.exp[vi] };
+                pn += 1;
+            }
+        }
+        try out.addTerm(allocator, &c, pows[0..pn]);
+    }
+    return out;
+}

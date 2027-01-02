@@ -45,12 +45,15 @@ pub const Aig = struct {
     and_map: std.AutoHashMapUnmanaged(u64, AigLit) = .empty,
     // Memoized AIG node -> SAT literal mapping during Tseitin lowering.
     sat_map: std.ArrayList(sat.Lit) = .empty,
+    // Owned per-solver scratch, provisioned with nodes so model queries allocate
+    // nothing. Recomputed on each lazy evaluation: no stale values across pop.
+    model_scratch: std.ArrayList(bool) = .empty,
     num_inputs: u32 = 0,
 
     pub fn init(allocator: Allocator) Allocator.Error!Aig {
         var g: Aig = .{ .allocator = allocator };
         errdefer g.deinit();
-        try g.nodes.append(allocator, .const_zero); // node 0 = false/true
+        try g.appendNode(.const_zero); // node 0 = false/true
         return g;
     }
 
@@ -58,12 +61,20 @@ pub const Aig = struct {
         self.nodes.deinit(self.allocator);
         self.and_map.deinit(self.allocator);
         self.sat_map.deinit(self.allocator);
+        self.model_scratch.deinit(self.allocator);
+    }
+
+    fn appendNode(self: *Aig, node: AigNode) Allocator.Error!void {
+        try self.nodes.ensureUnusedCapacity(self.allocator, 1);
+        try self.model_scratch.ensureUnusedCapacity(self.allocator, 1);
+        self.nodes.appendAssumeCapacity(node);
+        self.model_scratch.appendAssumeCapacity(false);
     }
 
     pub fn newInput(self: *Aig) Allocator.Error!AigLit {
         const node_id: u32 = @intCast(self.nodes.items.len);
         const inp_id = self.num_inputs;
-        try self.nodes.append(self.allocator, .{ .input = inp_id });
+        try self.appendNode(.{ .input = inp_id });
         self.num_inputs += 1;
         return node_id << 1;
     }
@@ -125,8 +136,11 @@ pub const Aig = struct {
 
         const node_id: u32 = @intCast(self.nodes.items.len);
         const lit: AigLit = node_id << 1;
-        try self.nodes.append(self.allocator, .{ .and_gate = .{ .lhs = lhs, .rhs = rhs } });
-        errdefer _ = self.nodes.pop();
+        try self.appendNode(.{ .and_gate = .{ .lhs = lhs, .rhs = rhs } });
+        errdefer {
+            _ = self.nodes.pop();
+            _ = self.model_scratch.pop();
+        }
         try self.and_map.put(self.allocator, key, lit);
         return lit;
     }
@@ -258,9 +272,41 @@ pub const Aig = struct {
         const nid = aigNode(l);
         if (nid < self.sat_map.items.len and self.sat_map.items[nid] != unmapped_sat_lit) {
             const sl = self.mappedLit(l);
-            return solver.litVal(sl) == .true_;
+            switch (if (sat.varOf(sl) < solver.assigns.items.len) solver.litVal(sl) else .unassigned) {
+                .true_ => return true,
+                .false_ => return false,
+                .unassigned => {},
+            }
         }
-        return false;
+        // Lazy word-level array/EUF terms need not have been Tseitin-lowered.
+        // Complete only unassigned INPUTS with false, then evaluate the DAG.
+        // Treating every unlowered gate as false can make p=x+8 and q=x
+        // appear equal and suppress the Nelson-Oppen bridge (a false model).
+        // Iterate in topological order, not recursively: shared carry/multiply
+        // subgraphs must take linear time, not exponential recomputation.
+        const values = self.model_scratch.items;
+        for (self.nodes.items[0 .. @as(usize, nid) + 1], 0..) |node, i| {
+            if (i < self.sat_map.items.len and self.sat_map.items[i] != unmapped_sat_lit) {
+                const sl = self.sat_map.items[i];
+                switch (if (sat.varOf(sl) < solver.assigns.items.len) solver.litVal(sl) else .unassigned) {
+                    .true_ => {
+                        values[i] = true;
+                        continue;
+                    },
+                    .false_ => {
+                        values[i] = false;
+                        continue;
+                    },
+                    .unassigned => {},
+                }
+            }
+            values[i] = switch (node) {
+                .const_zero, .input => false,
+                .and_gate => |g| (values[aigNode(g.lhs)] != aigIsInv(g.lhs)) and
+                    (values[aigNode(g.rhs)] != aigIsInv(g.rhs)),
+            };
+        }
+        return values[nid] != aigIsInv(l);
     }
 
     /// Bit-parallel 64-lane AIG simulator: evaluates 64 candidate input assignments per pass

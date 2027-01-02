@@ -50,7 +50,7 @@ pub const bv_prop = @import("bv_prop.zig");
 pub const poly = @import("poly.zig");
 pub const nlsat = @import("nlsat.zig");
 
-pub const version = "1.9.0";
+pub const version = "1.10.0";
 
 // Phase 13–18 Exact Rational Simplex, Algebraic Real Sturm & Transcendental modules
 pub const simplex = @import("simplex.zig");
@@ -150,5 +150,6 @@ pub const ExactMultiPoly = algebraic_real.ExactMultiPoly;
 
 test {
     _ = @import("tests.zig");
+    _ = @import("tests_v110.zig");
     _ = @import("bv_simplify.zig");
 }

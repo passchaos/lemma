@@ -1465,52 +1465,111 @@ fn appendBundleHexComment(allocator: Allocator, out: *std.ArrayList(u8), problem
     try out.append(allocator, '\n');
 }
 
-fn parseAletheBoolLit(tok_str: []const u8) Error!u32 {
-    const t = std.mem.trim(u8, tok_str, " \t\r\n");
-    if (std.mem.startsWith(u8, t, "(not ") and t[t.len - 1] == ')') {
-        const inner = std.mem.trim(u8, t[5 .. t.len - 1], " \t\r\n");
-        if (inner.len < 2 or inner[0] != 'b') return error.InvalidFormat;
-        const v = std.fmt.parseInt(u32, inner[1..], 10) catch return error.InvalidFormat;
-        return (v << 1) | 1;
+/// Allocation-free token cursor for the supported, line-oriented propositional
+/// Alethe grammar. Parentheses are tokens, never discarded suffix delimiters.
+const AletheParser = struct {
+    text: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *AletheParser) ?[]const u8 {
+        while (self.pos < self.text.len and std.ascii.isWhitespace(self.text[self.pos])) : (self.pos += 1) {}
+        if (self.pos == self.text.len) return null;
+        const start = self.pos;
+        self.pos += 1;
+        if (self.text[start] != '(' and self.text[start] != ')') {
+            while (self.pos < self.text.len and
+                !std.ascii.isWhitespace(self.text[self.pos]) and
+                self.text[self.pos] != '(' and self.text[self.pos] != ')') : (self.pos += 1)
+            {}
+        }
+        return self.text[start..self.pos];
     }
-    if (t.len < 2 or t[0] != 'b') return error.InvalidFormat;
-    const v = std.fmt.parseInt(u32, t[1..], 10) catch return error.InvalidFormat;
-    return v << 1;
-}
 
-fn parseAletheLitsList(allocator: Allocator, body: []const u8) Error![]u32 {
-    var lits: std.ArrayList(u32) = .empty;
-    errdefer lits.deinit(allocator);
+    fn peek(self: *const AletheParser) ?[]const u8 {
+        var copy = self.*;
+        return copy.next();
+    }
 
-    var i: usize = 0;
-    while (i < body.len) {
-        while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\r' or body[i] == '\n')) : (i += 1) {}
-        if (i >= body.len) break;
-        if (body[i] == '(') {
-            const start = i;
-            var depth: usize = 0;
-            while (i < body.len) : (i += 1) {
-                if (body[i] == '(') depth += 1 else if (body[i] == ')') {
-                    depth -= 1;
-                    if (depth == 0) {
-                        i += 1;
-                        break;
-                    }
-                }
+    fn expect(self: *AletheParser, token: []const u8) Error!void {
+        const got = self.next() orelse return error.InvalidFormat;
+        if (!std.mem.eql(u8, got, token)) return error.InvalidFormat;
+    }
+
+    fn end(self: *AletheParser) Error!void {
+        try self.expect(")");
+        if (self.next() != null) return error.InvalidFormat;
+    }
+
+    fn boolAtom(token: []const u8) Error!u32 {
+        if (token.len < 2 or token[0] != 'b') return error.InvalidFormat;
+        // Only the canonical bN decimal namespace is supported. In particular,
+        // neither signed/underscored indices nor overflowing shifts may alias b0.
+        if (token.len > 2 and token[1] == '0') return error.InvalidFormat;
+        for (token[1..]) |c| if (!std.ascii.isDigit(c)) return error.InvalidFormat;
+        const v = std.fmt.parseInt(u31, token[1..], 10) catch return error.InvalidFormat;
+        return @as(u32, v) << 1;
+    }
+
+    fn literal(self: *AletheParser) Error!u32 {
+        const token = self.next() orelse return error.InvalidFormat;
+        if (!std.mem.eql(u8, token, "(")) return boolAtom(token);
+        try self.expect("not");
+        const atom = self.next() orelse return error.InvalidFormat;
+        const lit = try boolAtom(atom);
+        try self.expect(")");
+        return lit | 1;
+    }
+
+    /// Reads literals through the closing parenthesis of an already opened list.
+    fn lits(self: *AletheParser, allocator: Allocator) Error![]u32 {
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(allocator);
+        while (true) {
+            const token = self.peek() orelse return error.InvalidFormat;
+            if (std.mem.eql(u8, token, ")")) {
+                _ = self.next();
+                return list.toOwnedSlice(allocator);
             }
-            if (depth != 0) return error.InvalidFormat;
-            try lits.append(allocator, try parseAletheBoolLit(body[start..i]));
-        } else {
-            const start = i;
-            while (i < body.len and body[i] != ' ' and body[i] != '\t' and body[i] != ')' and body[i] != '\r' and body[i] != '\n') : (i += 1) {}
-            try lits.append(allocator, try parseAletheBoolLit(body[start..i]));
+            try list.append(allocator, try self.literal());
         }
     }
-    return lits.toOwnedSlice(allocator);
+
+    fn assumption(self: *AletheParser, allocator: Allocator) Error![]u32 {
+        const token = self.peek() orelse return error.InvalidFormat;
+        if (std.mem.eql(u8, token, "false")) {
+            _ = self.next();
+            return allocator.alloc(u32, 0);
+        }
+        if (std.mem.eql(u8, token, "(")) {
+            var lookahead = self.*;
+            _ = lookahead.next();
+            const op = lookahead.next() orelse return error.InvalidFormat;
+            if (std.mem.eql(u8, op, "or")) {
+                self.* = lookahead;
+                return self.lits(allocator);
+            }
+        }
+        const lit = try self.literal();
+        return allocator.dupe(u32, &.{lit});
+    }
+};
+
+fn validAletheLabel(label: []const u8) bool {
+    if (label.len == 0) return false;
+    for (label, 0..) |c, i| {
+        if (std.ascii.isAlphabetic(c) or (i > 0 and std.ascii.isDigit(c))) continue;
+        if (std.mem.indexOfScalar(u8, "~!@$%^&*_-+=<>.?/", c) != null) continue;
+        return false;
+    }
+    return true;
 }
 
 /// Parses a standard `Alethe` S-expression proof (either pure propositional `(assume ...)` + `(step ... (cl ...) :rule rup ...)`
 /// or a theory Alethe transcript carrying `; lemma-bundle-hex: ...`) into an `OwnedProofBundle` for `<700L` `ProofChecker` verification!
+/// Bundled transcripts must byte-match serializeAlethe's canonical rendering;
+/// altered text, duplicate bundles, trailing commands and altered hex fail closed.
+/// Unbundled proofs require complete propositional RUP syntax, unique labels,
+/// backward-only premise references and no commands after the empty conclusion.
 pub fn deserializeAlethe(allocator: Allocator, text: []const u8) Error!OwnedProofBundle {
     // First check if a theory bundle comment is present:
     var comment_scan = std.mem.splitScalar(u8, text, '\n');
@@ -1526,7 +1585,17 @@ pub fn deserializeAlethe(allocator: Allocator, text: []const u8) Error!OwnedProo
                 const lo = hexNibble(hex[2 * idx + 1]) orelse return error.InvalidFormat;
                 bin[idx] = (hi << 4) | lo;
             }
-            return deserializeBinary(allocator, bin);
+            // A bundled Alethe file has two representations of the SAME
+            // proof. Never let an intact binary comment authenticate unrelated
+            // or corrupted visible assume/step lines. Require the complete
+            // canonical rendering, including its single bundle comment.
+            var bundle = try deserializeBinary(allocator, bin);
+            errdefer bundle.deinit();
+            if (!(try bundle.verifyChecked())) return error.InvalidFormat;
+            const canonical = try serializeAlethe(allocator, bundle.asProblem(), bundle.cert);
+            defer allocator.free(canonical);
+            if (!std.mem.eql(u8, text, canonical)) return error.InvalidFormat;
+            return bundle;
         }
     }
 
@@ -1544,66 +1613,62 @@ pub fn deserializeAlethe(allocator: Allocator, text: []const u8) Error!OwnedProo
         steps_list.deinit(allocator);
     }
 
-    var saw_any = false;
+    // Labels borrow slices of text only while parsing; no per-label allocation.
+    // Insert each label AFTER its premises, so self and forward references fail.
+    var labels: std.StringHashMapUnmanaged(void) = .empty;
+    defer labels.deinit(allocator);
+    var finished = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw_ln| {
         const ln = std.mem.trim(u8, raw_ln, " \t\r");
         if (ln.len == 0 or ln[0] == ';') continue;
-        if (std.mem.startsWith(u8, ln, "(assume ") and ln[ln.len - 1] == ')') {
-            saw_any = true;
-            var rest = std.mem.trim(u8, ln["(assume ".len .. ln.len - 1], " \t");
-            // Skip label token (`h0`):
-            var sp: usize = 0;
-            while (sp < rest.len and rest[sp] != ' ' and rest[sp] != '\t') : (sp += 1) {}
-            if (sp >= rest.len) return error.InvalidFormat;
-            rest = std.mem.trim(u8, rest[sp..], " \t");
-            if (std.mem.eql(u8, rest, "false")) {
-                const empty_c = try allocator.alloc(u32, 0);
-                try clauses_list.append(allocator, empty_c);
-            } else if (std.mem.startsWith(u8, rest, "(or ") and rest[rest.len - 1] == ')') {
-                const parsed = try parseAletheLitsList(allocator, rest[4 .. rest.len - 1]);
-                errdefer allocator.free(parsed);
-                try clauses_list.append(allocator, parsed);
-            } else if (std.mem.eql(u8, rest, "(or)")) {
-                const empty_c = try allocator.alloc(u32, 0);
-                try clauses_list.append(allocator, empty_c);
-            } else {
-                const single = try parseAletheBoolLit(rest);
-                const one = try allocator.dupe(u32, &.{single});
-                errdefer allocator.free(one);
-                try clauses_list.append(allocator, one);
-            }
-        } else if (std.mem.startsWith(u8, ln, "(step ") and ln[ln.len - 1] == ')') {
-            saw_any = true;
-            var rest = std.mem.trim(u8, ln["(step ".len .. ln.len - 1], " \t");
-            var sp: usize = 0;
-            while (sp < rest.len and rest[sp] != ' ' and rest[sp] != '\t') : (sp += 1) {}
-            if (sp >= rest.len) return error.InvalidFormat;
-            rest = std.mem.trim(u8, rest[sp..], " \t");
-            if (!std.mem.startsWith(u8, rest, "(cl")) return error.InvalidFormat;
-            // Find matching `)` of `(cl ...)`:
-            var idx: usize = 0;
-            var depth: usize = 0;
-            while (idx < rest.len) : (idx += 1) {
-                if (rest[idx] == '(') depth += 1 else if (rest[idx] == ')') {
-                    depth -= 1;
-                    if (depth == 0) break;
-                }
-            }
-            if (idx >= rest.len or depth != 0) return error.InvalidFormat;
-            const cl_inner = std.mem.trim(u8, rest[3..idx], " \t");
-            const parsed = if (cl_inner.len == 0)
-                try allocator.alloc(u32, 0)
-            else
-                try parseAletheLitsList(allocator, cl_inner);
+        if (finished) return error.InvalidFormat;
+
+        var parser = AletheParser{ .text = ln };
+        try parser.expect("(");
+        const command = parser.next() orelse return error.InvalidFormat;
+        const label = parser.next() orelse return error.InvalidFormat;
+        if (!validAletheLabel(label) or labels.contains(label)) return error.InvalidFormat;
+        if (std.mem.eql(u8, command, "assume")) {
+            // Do not retroactively add hypotheses to earlier derivations.
+            if (steps_list.items.len != 0) return error.InvalidFormat;
+            const parsed = try parser.assumption(allocator);
             errdefer allocator.free(parsed);
+            try parser.end();
+            try labels.put(allocator, label, {});
+            try clauses_list.append(allocator, parsed);
+        } else if (std.mem.eql(u8, command, "step")) {
+            try parser.expect("(");
+            try parser.expect("cl");
+            const parsed = try parser.lits(allocator);
+            errdefer allocator.free(parsed);
+            try parser.expect(":rule");
+            try parser.expect("rup");
+            const suffix = parser.peek() orelse return error.InvalidFormat;
+            if (std.mem.eql(u8, suffix, ":premises")) {
+                _ = parser.next();
+                try parser.expect("(");
+                var has_premise = false;
+                while (true) {
+                    const premise = parser.next() orelse return error.InvalidFormat;
+                    if (std.mem.eql(u8, premise, ")")) break;
+                    if (!labels.contains(premise)) return error.InvalidFormat;
+                    has_premise = true;
+                }
+                if (!has_premise) return error.InvalidFormat;
+            }
+            // Reject all unknown/duplicate keywords and every trailing token,
+            // including extra parentheses or a second command on the same line.
+            try parser.end();
+            try labels.put(allocator, label, {});
             try steps_list.append(allocator, .{ .add = parsed });
+            finished = parsed.len == 0;
         } else {
             return error.InvalidFormat;
         }
     }
 
-    if (!saw_any) return error.InvalidFormat;
+    if (!finished) return error.InvalidFormat;
 
     const owned_clauses = try clauses_list.toOwnedSlice(allocator);
     errdefer {

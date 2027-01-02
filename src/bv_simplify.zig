@@ -823,6 +823,23 @@ pub const BvSimplifier = struct {
                     out.addTerm(id, s, mask);
                 }
             },
+            .bvnot => |a| {
+                // `~a === -a - 1 (mod 2^w)`
+                out.const_val = (out.const_val -% s) & mask;
+                self.collectLinear(a, (0 -% s) & mask, mask, out, depth + 1);
+            },
+            .bvor, .bvxor => |p| {
+                // When no bit position can be 1 in both operands simultaneously, bitwise OR/XOR has zero carry => exact `a + b`!
+                const may1_a = (~self.domainOf(p[0]).known_zero) & mask;
+                const may1_b = (~self.domainOf(p[1]).known_zero) & mask;
+                if ((may1_a & may1_b) == 0) {
+                    self.collectLinear(p[0], s, mask, out, depth + 1);
+                    self.collectLinear(p[1], s, mask, out, depth + 1);
+                } else {
+                    out.raw_leaves += 1;
+                    out.addTerm(id, s, mask);
+                }
+            },
             else => {
                 out.raw_leaves += 1;
                 out.addTerm(id, s, mask);
@@ -1542,6 +1559,43 @@ pub const BvSimplifier = struct {
                 return self.mkExtract(eh.arg, eh.hi, el.lo);
             }
         }
+        // Associative boundary coalescence for byte-packing trees:
+        // `concat(concat(a, extract(x, hi, m+1)), extract(x, m, lo)) -> concat(a, extract(x, hi, lo))`
+        if (self.nodes.items[hi].op == .concat) {
+            const hp = self.nodes.items[hi].op.concat;
+            if (self.isConst(hp[1]) != null and cl != null) {
+                self.stats.slice_rewrites += 1;
+                const merged = try self.mkConcat(hp[1], lo);
+                return self.mkConcat(hp[0], merged);
+            }
+            if (self.nodes.items[hp[1]].op == .extract and self.nodes.items[lo].op == .extract) {
+                const eh = self.nodes.items[hp[1]].op.extract;
+                const el = self.nodes.items[lo].op.extract;
+                if (eh.arg == el.arg and eh.lo == el.hi + 1) {
+                    self.stats.slice_rewrites += 1;
+                    const merged = try self.mkExtract(eh.arg, eh.hi, el.lo);
+                    return self.mkConcat(hp[0], merged);
+                }
+            }
+        }
+        // `concat(extract(x, hi, m+1), concat(extract(x, m, lo), b)) -> concat(extract(x, hi, lo), b)`
+        if (self.nodes.items[lo].op == .concat) {
+            const lp = self.nodes.items[lo].op.concat;
+            if (ch != null and self.isConst(lp[0]) != null) {
+                self.stats.slice_rewrites += 1;
+                const merged = try self.mkConcat(hi, lp[0]);
+                return self.mkConcat(merged, lp[1]);
+            }
+            if (self.nodes.items[hi].op == .extract and self.nodes.items[lp[0]].op == .extract) {
+                const eh = self.nodes.items[hi].op.extract;
+                const el = self.nodes.items[lp[0]].op.extract;
+                if (eh.arg == el.arg and eh.lo == el.hi + 1) {
+                    self.stats.slice_rewrites += 1;
+                    const merged = try self.mkExtract(eh.arg, eh.hi, el.lo);
+                    return self.mkConcat(merged, lp[1]);
+                }
+            }
+        }
         return self.internNode(out_w, .{ .concat = .{ hi, lo } }, BvDomain.evalConcat(self.domainOf(hi), self.domainOf(lo)));
     }
 
@@ -1731,18 +1785,38 @@ pub const BvSimplifier = struct {
                 self.stats.linear_cancellations += 1;
                 return self.mkConst(1, if (lf.const_val == 0) 1 else 0);
             }
-            // Check 2-adic GCD infeasibility: if `2^k | c_i` for all `i`, then `2^k` MUST divide `const_val`!
-            var min_tz: u8 = w;
+            // Generalized 2-adic residue infeasibility combining `ctz(c_i)` AND low known-bits of `domainOf(t_i)`:
+            // Each term `c_i * t_i` is fixed modulo `2^(min(w, ctz(c_i) + low_known(t_i)))`!
+            var min_k: u8 = w;
             for (lf.terms[0..lf.len]) |t| {
-                const tz: u8 = @min(w, @as(u8, @intCast(@ctz(t.coeff))));
-                if (tz < min_tz) min_tz = tz;
+                const c_tz: u8 = @min(w, @as(u8, @intCast(@ctz(t.coeff))));
+                const td = self.domainOf(t.id);
+                const kb = (td.known_zero | td.known_one) & m;
+                const low_kb: u8 = if (kb == m) w else @intCast(@ctz(~kb));
+                const eff: u8 = @intCast(@min(@as(u16, w), @as(u16, c_tz) + @as(u16, low_kb)));
+                if (eff < min_k) min_k = eff;
             }
-            if (min_tz > 0 and lf.const_val != 0) {
-                const c0_tz: u8 = @min(w, @as(u8, @intCast(@ctz(lf.const_val))));
-                if (c0_tz < min_tz) {
+            if (min_k > 0) {
+                const mod_mask = widthMask(min_k);
+                var residue: u128 = lf.const_val & mod_mask;
+                for (lf.terms[0..lf.len]) |t| {
+                    const td = self.domainOf(t.id);
+                    const kb = (td.known_zero | td.known_one) & m;
+                    const low_kb: u8 = if (kb == m) w else @intCast(@ctz(~kb));
+                    if (low_kb > 0) {
+                        const known_lo = td.known_one & widthMask(low_kb);
+                        residue = (residue +% (t.coeff *% known_lo)) & mod_mask;
+                    }
+                }
+                if (residue != 0) {
                     self.stats.linear_cancellations += 1;
                     return self.mkConst(1, 0);
                 }
+            }
+            // Non-wrapping exact modular interval zero-exclusion on `sum c_i * t_i + c0 === 0 (mod 2^w)`:
+            if (w >= 2 and self.linearFormExcludesInterval(w, &lf, 1, 1)) {
+                self.stats.domain_folds += 1;
+                return self.mkConst(1, 0);
             }
             // Single-term invertible equation `c * t + c0 === 0 (mod 2^w)` with odd `c` => `t == -c0 * c^-1`:
             if (lf.len == 1 and (lf.terms[0].coeff & 1) == 1) {
@@ -1775,9 +1849,183 @@ pub const BvSimplifier = struct {
             }
         }
 
+        // Structural slice/extension equality & disjointness reduction:
+        const oa = self.nodes.items[a].op;
+        const ob = self.nodes.items[b].op;
+        if (oa == .zero_extend and ob == .zero_extend and oa.zero_extend.extra == ob.zero_extend.extra) {
+            self.stats.slice_rewrites += 1;
+            return self.mkEq(oa.zero_extend.arg, ob.zero_extend.arg);
+        }
+        if (oa == .sign_extend and ob == .sign_extend and oa.sign_extend.extra == ob.sign_extend.extra) {
+            self.stats.slice_rewrites += 1;
+            return self.mkEq(oa.sign_extend.arg, ob.sign_extend.arg);
+        }
+        if (oa == .concat and ob == .concat) {
+            const pa = oa.concat;
+            const pb = ob.concat;
+            if (self.widthOf(pa[1]) == self.widthOf(pb[1])) {
+                const eq_lo = try self.mkEq(pa[1], pb[1]);
+                if (self.isConst(eq_lo)) |cv| {
+                    if (cv == 0) return self.mkConst(1, 0);
+                    return self.mkEq(pa[0], pb[0]);
+                }
+                const eq_hi = try self.mkEq(pa[0], pb[0]);
+                if (self.isConst(eq_hi)) |cv| {
+                    if (cv == 0) return self.mkConst(1, 0);
+                    return eq_lo;
+                }
+            }
+        }
+
         const x = if (a <= b) a else b;
         const y = if (a <= b) b else a;
         return self.internNode(1, .{ .bveq = .{ x, y } }, BvDomain.top(1));
+    }
+
+    pub const AddrRel = enum { equal, disjoint, unknown };
+
+    /// Exact non-wrapping `Z/2^w Z` interval exclusion test for `a - b` (`lf`) against
+    /// overlapping offsets `[-(len_a - 1), len_b - 1] (mod 2^w)`. Zero overflow for all `w in 2..128`.
+    fn linearFormExcludesInterval(self: *const BvSimplifier, w: u8, lf: *const LinearForm, len_a: u128, len_b: u128) bool {
+        if (w < 2 or lf.overflowed or len_a == 0 or len_b == 0) return false;
+        const m = widthMask(w);
+        if (len_a - 1 >= m or len_b - 1 >= m) return false;
+        if ((len_a - 1) > m - (len_b - 1)) return false;
+
+        const half_bit = signBitMask(w);
+        var pos_lo: u128 = 0;
+        var pos_hi: u128 = 0;
+        var neg_lo: u128 = 0;
+        var neg_hi: u128 = 0;
+
+        for (lf.terms[0..lf.len]) |t| {
+            const d = self.domainOf(t.id);
+            const c = t.coeff & m;
+            if ((c & half_bit) == 0) {
+                const p_lo = std.math.mul(u128, c, d.umin) catch return false;
+                const p_hi = std.math.mul(u128, c, d.umax) catch return false;
+                pos_lo = std.math.add(u128, pos_lo, p_lo) catch return false;
+                pos_hi = std.math.add(u128, pos_hi, p_hi) catch return false;
+            } else {
+                const cn = (0 -% c) & m;
+                const n_lo = std.math.mul(u128, cn, d.umin) catch return false;
+                const n_hi = std.math.mul(u128, cn, d.umax) catch return false;
+                neg_lo = std.math.add(u128, neg_lo, n_lo) catch return false;
+                neg_hi = std.math.add(u128, neg_hi, n_hi) catch return false;
+            }
+        }
+        const c0 = lf.const_val & m;
+        if (c0 != 0) {
+            if ((c0 & half_bit) == 0) {
+                pos_lo = std.math.add(u128, pos_lo, c0) catch return false;
+                pos_hi = std.math.add(u128, pos_hi, c0) catch return false;
+            } else {
+                const cn0 = (0 -% c0) & m;
+                neg_lo = std.math.add(u128, neg_lo, cn0) catch return false;
+                neg_hi = std.math.add(u128, neg_hi, cn0) catch return false;
+            }
+        }
+
+        // Case A: `S = pos - neg in [len_b, 2^w - len_a]` (cannot hit `[0, len_b - 1]` or `[2^w - (len_a - 1), 2^w - 1]`):
+        if (pos_lo > neg_hi) {
+            const s_min = pos_lo - neg_hi;
+            const s_max = pos_hi - neg_lo;
+            if (s_min >= len_b and s_max <= m - (len_a - 1)) return true;
+        }
+        // Case B: `-S = neg - pos in [len_a, 2^w - len_b]`:
+        if (neg_lo > pos_hi) {
+            const neg_s_min = neg_lo - pos_hi;
+            const neg_s_max = neg_hi - pos_lo;
+            if (neg_s_min >= len_a and neg_s_max <= m - (len_b - 1)) return true;
+        }
+        return false;
+    }
+
+    /// Sound word-level address relationship oracle over `Z/2^w Z` for `QF_ABV` / `QF_AUFBV`
+    /// select-over-store normalization and Nelson-Oppen EUF-BV pruning!
+    pub fn checkAddressRelation(self: *BvSimplifier, a: BvExprId, b: BvExprId) Allocator.Error!AddrRel {
+        if (a == b) return .equal;
+        if (self.widthOf(a) != self.widthOf(b)) return .unknown;
+        const da = self.domainOf(a);
+        const db = self.domainOf(b);
+        if (((da.known_zero & db.known_one) != 0) or
+            ((da.known_one & db.known_zero) != 0) or
+            da.umax < db.umin or db.umax < da.umin or
+            da.smax < db.smin or db.smax < da.smin)
+        {
+            return .disjoint;
+        }
+        const eq_id = try self.mkEq(a, b);
+        if (self.isConst(eq_id)) |cv| {
+            return if ((cv & 1) != 0) .equal else .disjoint;
+        }
+        return .unknown;
+    }
+
+    /// Sound word-level non-aliasing check for symbolic slices `[a, a + len_a)` and `[b, b + len_b)`
+    /// modulo `2^w` using wrapping linear cancellation, 2-adic bank residues, and modular interval bounds.
+    pub fn areAffineIntervalsDisjoint(
+        self: *BvSimplifier,
+        a: BvExprId,
+        len_a: u128,
+        b: BvExprId,
+        len_b: u128,
+    ) Allocator.Error!bool {
+        if (len_a == 0 or len_b == 0) return true;
+        const w = self.widthOf(a);
+        if (w != self.widthOf(b)) return false;
+        if (len_a == 1 and len_b == 1) {
+            return (try self.checkAddressRelation(a, b)) == .disjoint;
+        }
+        const m = widthMask(w);
+        if (len_a - 1 >= m or len_b - 1 >= m) return false;
+        if ((len_a - 1) > m - (len_b - 1)) return false;
+
+        var lf: LinearForm = .{};
+        self.collectLinear(a, 1, m, &lf, 0);
+        self.collectLinear(b, m, m, &lf, 0);
+        if (!lf.overflowed) {
+            if (lf.len == 0) {
+                const d = lf.const_val & m;
+                if (d == 0) return false;
+                const d_neg = (0 -% d) & m;
+                return d >= len_b and d_neg >= len_a;
+            }
+            // 2-adic residue exclusion modulo `2^k`:
+            var min_k: u8 = w;
+            for (lf.terms[0..lf.len]) |t| {
+                const c_tz: u8 = @min(w, @as(u8, @intCast(@ctz(t.coeff))));
+                const td = self.domainOf(t.id);
+                const kb = (td.known_zero | td.known_one) & m;
+                const low_kb: u8 = if (kb == m) w else @intCast(@ctz(~kb));
+                const eff: u8 = @intCast(@min(@as(u16, w), @as(u16, c_tz) + @as(u16, low_kb)));
+                if (eff < min_k) min_k = eff;
+            }
+            if (min_k > 0) {
+                const mod_mask = widthMask(min_k);
+                // Safe only when both `len_a` and `len_b` fit strictly inside `2^min_k`:
+                if (len_a - 1 <= mod_mask and len_b - 1 <= mod_mask and (len_a - 1) <= mod_mask - (len_b - 1)) {
+                    var residue: u128 = lf.const_val & mod_mask;
+                    for (lf.terms[0..lf.len]) |t| {
+                        const td = self.domainOf(t.id);
+                        const kb = (td.known_zero | td.known_one) & m;
+                        const low_kb: u8 = if (kb == m) w else @intCast(@ctz(~kb));
+                        if (low_kb > 0) {
+                            const known_lo = td.known_one & widthMask(low_kb);
+                            residue = (residue +% (t.coeff *% known_lo)) & mod_mask;
+                        }
+                    }
+                    if (residue != 0) {
+                        const res_neg = (0 -% residue) & mod_mask;
+                        if (residue >= len_b and res_neg >= len_a) return true;
+                    }
+                }
+            }
+            if (w >= 2 and self.linearFormExcludesInterval(w, &lf, len_a, len_b)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn mkUlt(self: *BvSimplifier, a: BvExprId, b: BvExprId) Allocator.Error!BvExprId {
@@ -2482,6 +2730,162 @@ test "bv_simplify: 64-bit randomized differential oracle (2,000 random DAGs x 8 
             var s_res = try solveBvPropWordFallback(a, &bp, &.{ eq1, ne_yz });
             defer s_res.deinit(a);
             try std.testing.expect(s_res == .sat);
+        }
+    }.run, .{});
+}
+test "bv_simplify v1.10: byte-slice concat fusion, 2-adic/interval address non-aliasing, exhaustive 4-bit oracle & OOM" {
+    const alloc = std.testing.allocator;
+
+    // 1. Associative byte-slice concat/extract coalescence (4-byte & 8-byte little-endian & left-nested):
+    {
+        var s = BvSimplifier.init(alloc);
+        defer s.deinit();
+        const w32 = try s.mkVar(32, 0);
+        const b0 = try s.mkExtract(w32, 7, 0);
+        const b1 = try s.mkExtract(w32, 15, 8);
+        const b2 = try s.mkExtract(w32, 23, 16);
+        const b3 = try s.mkExtract(w32, 31, 24);
+        // Right-nested:
+        const rn = try s.mkConcat(b3, try s.mkConcat(b2, try s.mkConcat(b1, b0)));
+        try std.testing.expectEqual(w32, rn);
+        // Left-nested:
+        const ln = try s.mkConcat(try s.mkConcat(try s.mkConcat(b3, b2), b1), b0);
+        try std.testing.expectEqual(w32, ln);
+        // Partial overwrite + boundary coalescence:
+        const custom = try s.mkVar(8, 1);
+        const mixed = try s.mkConcat(try s.mkConcat(b3, b2), try s.mkConcat(custom, b0));
+        try std.testing.expectEqual(try s.mkExtract(w32, 31, 16), try s.mkExtract(mixed, 31, 16));
+        try std.testing.expectEqual(custom, try s.mkExtract(mixed, 15, 8));
+        try std.testing.expectEqual(b0, try s.mkExtract(mixed, 7, 0));
+    }
+
+    // 2. 64-bit GPU TMA/SMEM/arena address relations:
+    {
+        var s = BvSimplifier.init(alloc);
+        defer s.deinit();
+        const base = try s.mkVar(64, 0);
+        const bank1 = try s.mkVar(64, 1);
+        const bank2 = try s.mkVar(64, 2);
+        const lane1_5 = try s.mkVar(5, 3);
+        const lane2_5 = try s.mkVar(5, 4);
+
+        // Aligned mask + disjoint-bit OR: `(base & ~63) | 8` vs `(base2 & ~63) | 12` -> disjoint (mod 64)!
+        const m64_align = try s.mkConst(64, ~@as(u128, 63));
+        const a1 = try s.mkOr(try s.mkAnd(bank1, m64_align), try s.mkConst(64, 8));
+        const a2 = try s.mkOr(try s.mkAnd(bank2, m64_align), try s.mkConst(64, 12));
+        try std.testing.expectEqual(BvSimplifier.AddrRel.disjoint, try s.checkAddressRelation(a1, a2));
+        // 4-byte intervals `[a1, a1+4)` and `[a2, a2+4)` are disjoint mod 64!
+        try std.testing.expect(try s.areAffineIntervalsDisjoint(a1, 4, a2, 4));
+        // 8-byte intervals `[a1, a1+8)` and `[a2, a2+8)` overlap at +12!
+        try std.testing.expect(!(try s.areAffineIntervalsDisjoint(a1, 8, a2, 8)));
+
+        // Same-base bounded warp-lane non-aliasing: `base + 4*zext(lane1_5)` vs `base + 4*zext(lane2_5) + 128`!
+        const l1 = try s.mkZeroExtend(lane1_5, 59);
+        const l2 = try s.mkZeroExtend(lane2_5, 59);
+        const p1 = try s.mkAdd(base, try s.mkShl(l1, try s.mkConst(64, 2)));
+        const p2 = try s.mkAdd(try s.mkAdd(base, try s.mkShl(l2, try s.mkConst(64, 2))), try s.mkConst(64, 128));
+        try std.testing.expectEqual(BvSimplifier.AddrRel.disjoint, try s.checkAddressRelation(p1, p2));
+        try std.testing.expect(try s.areAffineIntervalsDisjoint(p1, 4, p2, 4));
+        // Tight boundary: `base + 4*l1` in [0, 124] vs `base + 4*l2 + 124` CAN equal when l1=31, l2=0!
+        const p_touch = try s.mkAdd(try s.mkAdd(base, try s.mkShl(l2, try s.mkConst(64, 2))), try s.mkConst(64, 124));
+        try std.testing.expectEqual(BvSimplifier.AddrRel.unknown, try s.checkAddressRelation(p1, p_touch));
+
+        // Concat page+offset non-aliasing:
+        const page1 = try s.mkVar(56, 5);
+        const page2 = try s.mkVar(56, 6);
+        const c1 = try s.mkConcat(page1, try s.mkConst(8, 0x10));
+        const c2 = try s.mkConcat(page2, try s.mkConst(8, 0x18));
+        try std.testing.expectEqual(BvSimplifier.AddrRel.disjoint, try s.checkAddressRelation(c1, c2));
+        try std.testing.expect(try s.areAffineIntervalsDisjoint(c1, 8, c2, 8));
+    }
+
+    // 3. Exhaustive 4-bit soundness oracle for `checkAddressRelation` and `areAffineIntervalsDisjoint`!
+    {
+        var s = BvSimplifier.init(alloc);
+        defer s.deinit();
+        const x = try s.mkVar(4, 0);
+        const y = try s.mkVar(4, 1);
+        const z2 = try s.mkVar(2, 2);
+        const w2 = try s.mkVar(2, 3);
+        const z4 = try s.mkZeroExtend(z2, 2);
+        const w4 = try s.mkZeroExtend(w2, 2);
+
+        const exprs = [_]BvExprId{
+            x,
+            try s.mkAdd(x, try s.mkConst(4, 4)),
+            try s.mkAdd(x, try s.mkConst(4, 8)),
+            try s.mkOr(try s.mkAnd(x, try s.mkConst(4, 0b1100)), try s.mkConst(4, 1)),
+            try s.mkOr(try s.mkAnd(y, try s.mkConst(4, 0b1100)), try s.mkConst(4, 3)),
+            try s.mkAdd(x, z4),
+            try s.mkAdd(try s.mkAdd(x, w4), try s.mkConst(4, 4)),
+            try s.mkAdd(try s.mkAdd(x, w4), try s.mkConst(4, 8)),
+            try s.mkAdd(try s.mkNot(x), try s.mkConst(4, 1)),
+            try s.mkNeg(x),
+        };
+
+        for (exprs) |ea| {
+            for (exprs) |eb| {
+                const rel = try s.checkAddressRelation(ea, eb);
+                if (rel != .unknown) {
+                    for (0..16) |vx| {
+                        for (0..16) |vy| {
+                            for (0..4) |vz| {
+                                for (0..4) |vw| {
+                                    const env = [_]u128{ vx, vy, vz, vw };
+                                    const va = s.evalConcrete(ea, &env);
+                                    const vb = s.evalConcrete(eb, &env);
+                                    if (rel == .equal) try std.testing.expectEqual(va, vb);
+                                    if (rel == .disjoint) try std.testing.expect(va != vb);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ([_]u128{ 1, 2, 3, 4 }) |la| {
+                    for ([_]u128{ 1, 2, 3, 4 }) |lb| {
+                        if (try s.areAffineIntervalsDisjoint(ea, la, eb, lb)) {
+                            for (0..16) |vx| {
+                                for (0..16) |vy| {
+                                    for (0..4) |vz| {
+                                        for (0..4) |vw| {
+                                            const env = [_]u128{ vx, vy, vz, vw };
+                                            const va = s.evalConcrete(ea, &env);
+                                            const vb = s.evalConcrete(eb, &env);
+                                            for (0..@as(usize, @intCast(la))) |ia| {
+                                                for (0..@as(usize, @intCast(lb))) |ib| {
+                                                    try std.testing.expect(((va + ia) & 15) != ((vb + ib) & 15));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Exhaustive OOM check on new address relation & concat fusion paths:
+    try std.testing.checkAllAllocationFailures(alloc, struct {
+        fn run(a: Allocator) !void {
+            var s = BvSimplifier.init(a);
+            defer s.deinit();
+            const w32 = try s.mkVar(32, 0);
+            const b0 = try s.mkExtract(w32, 7, 0);
+            const b1 = try s.mkExtract(w32, 15, 8);
+            const b2 = try s.mkExtract(w32, 23, 16);
+            const b3 = try s.mkExtract(w32, 31, 24);
+            const ln = try s.mkConcat(try s.mkConcat(try s.mkConcat(b3, b2), b1), b0);
+            try std.testing.expectEqual(w32, ln);
+            const bank1 = try s.mkVar(64, 1);
+            const bank2 = try s.mkVar(64, 2);
+            const m64_a = try s.mkConst(64, ~@as(u128, 31));
+            const a1 = try s.mkOr(try s.mkAnd(bank1, m64_a), try s.mkConst(64, 4));
+            const a2 = try s.mkOr(try s.mkAnd(bank2, m64_a), try s.mkConst(64, 12));
+            try std.testing.expectEqual(BvSimplifier.AddrRel.disjoint, try s.checkAddressRelation(a1, a2));
+            try std.testing.expect(try s.areAffineIntervalsDisjoint(a1, 8, a2, 8));
         }
     }.run, .{});
 }

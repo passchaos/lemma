@@ -26,10 +26,17 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_fw.interface;
 
     var only_v19 = false;
+    var only_v110 = false;
     var arg_it = try init.minimal.args.iterateAllocator(gpa);
     defer arg_it.deinit();
     while (arg_it.next()) |a| {
         if (std.mem.eql(u8, a, "--v19")) only_v19 = true;
+        if (std.mem.eql(u8, a, "--v110")) only_v110 = true;
+    }
+    if (only_v110) {
+        try @import("v110.zig").run(io, gpa, out);
+        try out.flush();
+        return;
     }
     if (only_v19) {
         try runV19Benchmarks(io, gpa, out);
